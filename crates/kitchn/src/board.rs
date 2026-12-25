@@ -71,8 +71,7 @@ fn on_board(project: Option<&str>, m: &TaskMeta) -> bool {
 pub(crate) fn known_projects(home: &Home) -> Vec<String> {
     let mut names: Vec<String> = home
         .open_tasks()
-        .map(|(open, _)| open.iter().map(project_of).collect())
-        .unwrap_or_default();
+        .map_or_default(|(open, _)| open.iter().map(project_of).collect());
     if let Ok(dirs) = fs::read_dir(home.root().join("sous")) {
         names.extend(
             dirs.filter_map(std::result::Result::ok)
@@ -582,8 +581,7 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
             .latest(crate::util::now_secs())
             .copied(),
         load_threshold: kitchn_core::Config::load(home)
-            .map(|c| c.load_threshold_percent)
-            .unwrap_or_default(),
+            .map_or_default(|c| c.load_threshold_percent),
         queue: crate::queue::lines(&crate::queue::all(home), crate::util::now_secs()),
         ..Records::default()
     };
@@ -1303,8 +1301,7 @@ impl App {
     fn items(&self) -> Vec<Item<'_>> {
         self.snap
             .as_ref()
-            .map(|s| s.items(self.show, &self.query))
-            .unwrap_or_default()
+            .map_or_default(|s| s.items(self.show, &self.query))
     }
 
     /// The focused item.
@@ -2404,8 +2401,7 @@ impl App {
                 let questions = self
                     .snap
                     .as_ref()
-                    .map(|s| self.inbox.shown(&s.questions, &s.answered).to_vec())
-                    .unwrap_or_default();
+                    .map_or_default(|s| self.inbox.shown(&s.questions, &s.answered).to_vec());
                 self.inbox.select(i, &questions);
             }
             Some(Click::Pick(i)) => {
@@ -2523,8 +2519,7 @@ impl App {
         let questions = self
             .snap
             .as_ref()
-            .map(|s| self.inbox.shown(&s.questions, &s.answered).to_vec())
-            .unwrap_or_default();
+            .map_or_default(|s| self.inbox.shown(&s.questions, &s.answered).to_vec());
         match self.inbox.key(key, &questions) {
             InboxAction::None => {}
             InboxAction::Quit => return Step::Quit,
@@ -2876,13 +2871,10 @@ impl Hosting {
                 source: alias.and(found).map(crate::remote_host::Detected::source),
             },
             CodeHost::GitLab { .. } | CodeHost::Azure(_) | CodeHost::Local { .. } => {
-                let from = alias
-                    .map(|a| format!(", from the SSH alias {a}"))
-                    .unwrap_or_default();
+                let from = alias.map_or_default(|a| format!(", from the SSH alias {a}"));
                 let why = found
                     .and_then(crate::remote_host::Detected::reason)
-                    .map(|w| format!(". {w}"))
-                    .unwrap_or_default();
+                    .map_or_default(|w| format!(". {w}"));
                 Self {
                     note: Some(format!("{}{from}{why}", host.describe())),
                     source: None,
@@ -2909,7 +2901,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     let home = Home::from_env().unwrap_or_else(|_| Home::new("/"));
     let global = kitchn_core::Config::read(&home).unwrap_or_default();
     let shown = project.map_or_else(|| global.clone(), |p| global.for_project(p));
-    let hosting = project.map(|p| hosting(&home, p)).unwrap_or_default();
+    let hosting = project.map_or_default(|p| hosting(&home, p));
     let (accounts, unread) = match crate::account::accounts(&home) {
         Ok(all) => (all, None),
         Err(e) => (Vec::new(), Some(format!("{e:#}"))),
@@ -4506,15 +4498,12 @@ mod tests {
             let usage = drawn(&app, Hit::System).unwrap_or_else(|| unreachable!("at {width}"));
             assert!(usage.right() <= width, "at {width}: {usage:?}");
             // The tap target covers the usage text, and only it.
-            let row: String = lines
-                .get(usize::from(usage.y))
-                .map(|l| {
-                    l.chars()
-                        .skip(usize::from(usage.x))
-                        .take(usize::from(usage.width))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let row: String = lines.get(usize::from(usage.y)).map_or_default(|l| {
+                l.chars()
+                    .skip(usize::from(usage.x))
+                    .take(usize::from(usage.width))
+                    .collect()
+            });
             assert!(row.starts_with("claude ▕"), "at {width}: {row:?}");
             assert!(row.contains("codex ▕"), "at {width}: {row:?}");
             assert!(!row.ends_with(' '), "at {width}: {row:?}");
@@ -5639,7 +5628,7 @@ mod tests {
         assert_eq!(app.query, "x");
         app.switch(View::Tasks);
         press(&mut app, KeyCode::Esc);
-        assert!(app.query.is_empty());
+        assert_eq!(app.query, "");
         focus_task(&mut app, "acme-i37");
         press(&mut app, KeyCode::Enter);
         assert!(app.opened);
@@ -5768,7 +5757,7 @@ mod tests {
         );
         app.message = REFRESHING.into();
         app.take(Snapshot::default());
-        assert!(app.message.is_empty());
+        assert_eq!(app.message, "");
         app.message = "kept".into();
         app.take(Snapshot::default());
         assert_eq!(app.message, "kept");
@@ -5795,7 +5784,7 @@ mod tests {
     fn known_projects_lists_sous_chefs_and_rejects_nothing_known() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        assert!(known_projects(&home).is_empty());
+        assert_eq!(known_projects(&home), [] as [String; 0]);
         fs::create_dir_all(tmp.path().join("sous/eu-fstp")).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(known_projects(&home), ["eu-fstp"]);
         // A project the owner only remembered facts for so far.

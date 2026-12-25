@@ -139,7 +139,7 @@ pub fn context_rows(
     let mut out = vec![Row::Context { from, stale }];
     if let Some(d) = draft {
         out.push(Row::ContextDraft(Box::new(d.clone())));
-        let old = accepted.map(|c| c.draft.text.as_str()).unwrap_or_default();
+        let old = accepted.map_or_default(|c| c.draft.text.as_str());
         for line in line_diff(old, &d.text) {
             out.extend(
                 wrap(&format!("    {line}"), width, "      ")
@@ -1447,7 +1447,10 @@ mod tests {
             })
         ));
         assert!(matches!(head(49), Some(Row::Context { stale: None, .. })));
-        assert!(context_rows(None, None, &run(80), &Config::default(), (now, 80)).is_empty());
+        assert_eq!(
+            context_rows(None, None, &run(80), &Config::default(), (now, 80)),
+            [] as [Row; 0]
+        );
     }
 
     #[test]
@@ -1529,7 +1532,7 @@ mod tests {
         ));
         // Any other key keeps it.
         assert_eq!(t.key(KeyCode::Char('n')), Action::Say("kept".into()));
-        assert!(!mem(&t).read(MemoryFile::All).unwrap_or_default().is_empty());
+        assert_ne!(mem(&t).read(MemoryFile::All).unwrap_or_default(), "");
         t.key(KeyCode::Char('d'));
         assert_eq!(
             t.key(KeyCode::Char('y')),
@@ -1550,10 +1553,7 @@ mod tests {
         t.key(KeyCode::Char('d'));
         assert_eq!(
             t.key(KeyCode::Char('y')),
-            Action::Say(format!(
-                "rejected {}",
-                id.map(|i| i.to_string()).unwrap_or_default()
-            ))
+            Action::Say(format!("rejected {}", id.map_or_default(|i| i.to_string())))
         );
         assert_eq!(t.pending(), 0);
         assert_eq!(mem(&t).read(MemoryFile::Cook).unwrap_or_default(), "");

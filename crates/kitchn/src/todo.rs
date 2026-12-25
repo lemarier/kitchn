@@ -602,8 +602,7 @@ pub fn run_add(
     let due = todo
         .due
         .as_deref()
-        .map(|d| format!(" ({})", due_text(d, now_secs())))
-        .unwrap_or_default();
+        .map_or_default(|d| format!(" ({})", due_text(d, now_secs())));
     let whose = match todo.side {
         Side::Owner => project,
         Side::SousChef => format!("{project}'s sous-chef"),
@@ -1048,7 +1047,7 @@ mod tests {
         kitchn_core::private::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(dir.join("todos.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
         let (rows, errors) = rows(&home, Some("acme"));
-        assert!(rows.is_empty());
+        assert_eq!(rows, [] as [TodoRow; 0]);
         assert!(
             errors
                 .first()
@@ -1183,8 +1182,7 @@ mod tests {
         let ask = |id| {
             act(&home, &Caller::Owner, "acme", &Act::Ask(id), NOW)
                 .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!("{e:#}"))
         };
         assert!(ask(TodoId(1)).starts_with("not asked: acme has no sous-chef"));
         sous(&home);

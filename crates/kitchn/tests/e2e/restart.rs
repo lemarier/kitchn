@@ -71,10 +71,7 @@ fn agent_shows(k: &Kitchen, alive: bool) {
 
 /// Nothing was typed into `block`.
 fn untyped(k: &Kitchen, block: &str) -> bool {
-    k.pane(block)
-        .map(|p| p.input())
-        .unwrap_or_default()
-        .is_empty()
+    k.pane(block).map_or_default(|p| p.input()).is_empty()
 }
 
 /// The board's relaunch record.
@@ -220,7 +217,7 @@ fn a_board_that_exits_at_once_is_retried_with_a_back_off_not_in_a_loop() {
     assert_eq!(relaunches(&k)["told"], true);
     let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let told = wait_for("the sous-chef to be told", || {
-        let input = k.pane(&sous).map(|p| p.input()).unwrap_or_default();
+        let input = k.pane(&sous).map_or_default(|p| p.input());
         let queued = fs::read_dir(k.kr_home().join("sous").join(PROJECT).join("outbox"))
             .into_iter()
             .flatten()
@@ -299,8 +296,7 @@ fn ensures_with_a_dead_watcher_start_one_and_open_no_tab() {
     let command = std::process::Command::new("ps")
         .args(["-o", "command=", "-p", &second.to_string()])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     assert!(
         command.contains(" do ") && command.contains("watch.lua") && command.contains("--all"),
         "{command}"

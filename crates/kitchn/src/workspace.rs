@@ -21,15 +21,13 @@ pub fn members(dir: &Path) -> Vec<PathBuf> {
     if in_checkout(dir) {
         return Vec::new();
     }
-    let mut found: Vec<PathBuf> = fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(std::result::Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.join(".git").exists())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut found: Vec<PathBuf> = fs::read_dir(dir).map_or_default(|entries| {
+        entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.join(".git").exists())
+            .collect()
+    });
     found.sort();
     found
 }
@@ -415,8 +413,8 @@ mod tests {
     #[test]
     fn a_checkout_or_an_empty_folder_is_no_workspace() {
         let (_t, ws) = tree();
-        assert!(members(&ws.join("acme-api")).is_empty());
-        assert!(members(&ws.join("notes")).is_empty());
+        assert_eq!(members(&ws.join("acme-api")), [] as [PathBuf; 0]);
+        assert_eq!(members(&ws.join("notes")), [] as [PathBuf; 0]);
     }
 
     #[test]
@@ -436,12 +434,7 @@ mod tests {
     fn an_unnamed_unknown_or_ambiguous_repository_is_refused() {
         let (_t, ws) = tree();
         let m = members(&ws);
-        let err = |r: Option<&str>, w: &str| {
-            pick(&m, r, w)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
-        };
+        let err = |r: Option<&str>, w: &str| pick(&m, r, w).err().map_or_default(|e| e.to_string());
         assert!(err(None, "fix the login page").contains("name the repository"));
         assert!(err(Some("mobile"), "x").contains("no repository mobile"));
         assert!(err(Some("web"), "x").contains("fits several"));

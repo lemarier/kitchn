@@ -189,7 +189,7 @@ pub fn step_line(json: &str) -> Vec<String> {
     let short = |s: &str| -> String { s.replace('\n', " ").chars().take(140).collect() };
     v.pointer("/message/content")
         .and_then(serde_json::Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(
@@ -212,7 +212,6 @@ pub fn step_line(json: &str) -> Vec<String> {
                 )
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The final result in Claude's `stream-json` output: the last `result` record's text.
@@ -317,8 +316,7 @@ pub fn codex_step_line(json: &str) -> Vec<String> {
         )],
         Some("agent_message" | "reasoning") => field("text")
             .and_then(|t| t.lines().find(|l| !l.trim().is_empty()))
-            .map(|l| vec![short(l)])
-            .unwrap_or_default(),
+            .map_or_default(|l| vec![short(l)]),
         Some(other) => vec![other.replace('_', " ")],
         None => Vec::new(),
     }
@@ -887,8 +885,8 @@ mod tests {
     fn step_lines_come_from_tool_calls_and_text() {
         let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/main.rs"}},{"type":"text","text":"Looking at main\nmore"}]}}"#;
         assert_eq!(step_line(tool), ["Read src/main.rs", "Looking at main"]);
-        assert!(step_line(r#"{"type":"user"}"#).is_empty());
-        assert!(step_line("not json").is_empty());
+        assert_eq!(step_line(r#"{"type":"user"}"#), [] as [String; 0]);
+        assert_eq!(step_line("not json"), [] as [String; 0]);
     }
 
     #[test]
@@ -1161,8 +1159,11 @@ mod tests {
         assert_eq!(codex_step_line(msg), ["Verdict: sound"]);
         let other = r#"{"type":"item.completed","item":{"id":"3","type":"file_change"}}"#;
         assert_eq!(codex_step_line(other), ["file change"]);
-        assert!(codex_step_line(r#"{"type":"turn.started"}"#).is_empty());
-        assert!(codex_step_line("not json").is_empty());
+        assert_eq!(
+            codex_step_line(r#"{"type":"turn.started"}"#),
+            [] as [String; 0]
+        );
+        assert_eq!(codex_step_line("not json"), [] as [String; 0]);
     }
 
     /// A house with an inspection of `acme-i1` saved, its result written,

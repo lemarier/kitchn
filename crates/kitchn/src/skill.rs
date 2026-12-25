@@ -612,13 +612,11 @@ mod tests {
             Installed::Current,
             "twice is a no-op"
         );
-        let names: Vec<String> = fs::read_dir(&root)
-            .map(|d| {
-                d.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names: Vec<String> = fs::read_dir(&root).map_or_default(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
         assert_eq!(names.len(), 2, "the snapshot and current only: {names:?}");
     }
 
@@ -814,18 +812,16 @@ mod tests {
             Some("keep")
         );
         assert!(stray.is_dir(), "an unmarked .tmp folder is not kitchn's");
-        let marked = fs::read_dir(&root)
-            .map(|d| {
-                d.flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_str()
-                            .and_then(|n| owned(&root, n))
-                            .is_some()
-                    })
-                    .count()
-            })
-            .unwrap_or_default();
+        let marked = fs::read_dir(&root).map_or_default(|d| {
+            d.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|n| owned(&root, n))
+                        .is_some()
+                })
+                .count()
+        });
         assert_eq!(marked, 2, "the current and previous snapshots");
     }
 

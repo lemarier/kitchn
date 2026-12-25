@@ -322,8 +322,7 @@ impl<'a> Open<'a> {
     fn beside(&self, own: &str, on: Option<&StackInfo>) -> Vec<&'a Pull> {
         let line: BTreeSet<&str> = on
             .and_then(|s| self.all.get(s.branch.as_str()).copied())
-            .map(|p| self.down(p).iter().map(|p| p.branch.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|p| self.down(p).iter().map(|p| p.branch.as_str()).collect());
         self.counted()
             .filter(|p| !line.contains(p.branch.as_str()))
             // Its own pull request, and those on top of it.
@@ -1149,17 +1148,16 @@ fn follow(home: &Home, meta: &TaskMeta, status: &Status, confirm: bool) -> Resul
                 return Ok(());
             };
             let published = meta.pr.is_some() || crate::rebase::published(wt, branch);
-            let reviewers: Vec<String> = meta
-                .pr
-                .and_then(|own| status.pull(own))
-                .map(|p| {
-                    p.change
-                        .reviews
-                        .iter()
-                        .map(|(who, _)| who.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let reviewers: Vec<String> =
+                meta.pr
+                    .and_then(|own| status.pull(own))
+                    .map_or_default(|p| {
+                        p.change
+                            .reviews
+                            .iter()
+                            .map(|(who, _)| who.clone())
+                            .collect()
+                    });
             let owner = Config::load(home)?.owner;
             let text = restack_line(meta, n, &to, published, &owner, &reviewers);
             if !confirm {
@@ -1755,13 +1753,16 @@ mod tests {
             }
             ok(serde_json::from_value(m))
         };
-        assert!(marks(&meta(serde_json::json!({}))).is_empty());
+        assert_eq!(marks(&meta(serde_json::json!({}))), [] as [String; 0]);
         let on = serde_json::json!({"stack_on": {"pr": 7, "issue": 3, "branch": "b"}});
         assert_eq!(marks(&meta(on)), ["stacked on #7"]);
         assert_eq!(
             marks(&meta(serde_json::json!({"own_from": "abc"}))),
             ["to rebase onto origin/main"]
         );
-        assert!(marks(&meta(serde_json::json!({"stack_on": "odd"}))).is_empty());
+        assert_eq!(
+            marks(&meta(serde_json::json!({"stack_on": "odd"}))),
+            [] as [String; 0]
+        );
     }
 }

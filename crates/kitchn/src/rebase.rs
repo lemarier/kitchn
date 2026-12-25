@@ -1146,8 +1146,7 @@ mod tests {
             g(&r, &["config", "gpg.program", signer]);
             let e = replay(&wt, &head, &target, limit, &[], Sign::Always)
                 .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default();
+                .map_or_default(|e| format!("{e:#}"));
             assert!(e.contains("no file conflicts"), "{signer}: {e}");
             assert_eq!(g(&wt, &["rev-parse", "feat"]), head, "put back");
         }
@@ -1185,8 +1184,7 @@ mod tests {
         assert!(may_rebase(&home, &cook, Some("r-c1")).is_ok(), "itself");
         let err = may_rebase(&home, &cook, Some("r-c2"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("only r-c1 itself"), "{err}");
         assert!(may_rebase(&home, &cook, Some("nobody")).is_err());
     }

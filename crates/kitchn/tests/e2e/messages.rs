@@ -12,7 +12,7 @@ fn typed_into(k: &Kitchen, name: &str) -> String {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    k.pane(&block).map(|p| p.input()).unwrap_or_default()
+    k.pane(&block).map_or_default(|p| p.input())
 }
 
 /// The id in "… (message <id>)".
@@ -283,7 +283,7 @@ fn the_watchers_events_reach_the_sous_chef_as_kitchns_own_line() {
         "{input}"
     );
     // Not a message: nothing in the ledger to reply to.
-    assert!(messages(&k, &k.repo).is_empty());
+    assert_eq!(messages(&k, &k.repo), [] as [Value; 0]);
 
     // A source kitchn does not have is refused.
     let owner = k.watcher_kitchn(

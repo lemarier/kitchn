@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn an_empty_ledger_gives_no_rows_and_unreadable_lines_are_counted() {
-        assert!(compute(&[]).is_empty());
+        assert_eq!(compute(&[]), [] as [ModelStats; 0]);
         let stray = concat!(
             r#"{"event":"ended","at":"t","run":"x-i9#1","agent":"claude","exit":0}"#,
             "\n",

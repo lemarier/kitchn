@@ -125,14 +125,14 @@ fn orders_into_a_dialog_wait_and_are_typed_in_order_once_it_closes() {
             Given::Queued(Busy::Dialog)
         );
     }
-    assert!(typed(tmp.path()).is_empty());
+    assert_eq!(typed(tmp.path()), [] as [String; 0]);
     assert_eq!(texts(&home, &meta), ["first", "second"]);
     // The next order goes behind them.
     show(tmp.path(), PROMPT);
     let given = ok(tell(&home, &rex, &meta, Weight::Order, "third"));
     assert!(matches!(given, Given::Typed { .. }), "{given:?}");
     assert_eq!(typed(tmp.path()), ["first", "second", "third"]);
-    assert!(texts(&home, &meta).is_empty());
+    assert_eq!(texts(&home, &meta), [] as [String; 0]);
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn a_refused_order_is_an_error_and_not_kept_a_waiting_one_stays() {
     let refuse = "  'send -s'*) exit 1 ;;";
     let (home, rex, meta) = house(tmp.path(), PROMPT, refuse);
     assert!(tell(&home, &rex, &meta, Weight::Order, "rebase").is_err());
-    assert!(texts(&home, &meta).is_empty());
+    assert_eq!(texts(&home, &meta), [] as [String; 0]);
     assert!(ok(home.load(&meta.id)).done.is_some(), "nothing new to do");
     show(tmp.path(), CARD);
     let _ = ok(tell(&home, &rex, &meta, Weight::Order, "rebase"));
@@ -338,7 +338,7 @@ fn orders_told_while_one_is_typed_follow_it_in_order() {
         }
     });
     assert_eq!(typed(tmp.path()), ["first", "second"]);
-    assert!(texts(&home, &meta).is_empty());
+    assert_eq!(texts(&home, &meta), [] as [String; 0]);
 }
 
 #[test]

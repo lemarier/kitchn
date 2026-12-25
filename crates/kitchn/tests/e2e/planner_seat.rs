@@ -78,7 +78,7 @@ fn a_planner_that_waits_gives_its_seat_to_a_queued_cook() {
     // The house is full: an order still reaches it, and takes a seat.
     k.kitchn(&["tell", &id, "Split the export in two"])
         .ok("kitchn tell");
-    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let input = k.pane(&block).map_or_default(|p| p.input());
     assert!(input.contains("Split the export in two"), "{input}");
     assert_eq!(seats(&k), "3 of 2 agents at work");
     assert_eq!(listed(&k, &id), ("WORKING".into(), String::new()));

@@ -108,8 +108,7 @@ fn parse_gpg(text: &str) -> Vec<GpgKey> {
 fn gpg_keys_with(src: &impl Sources, query: &str, email: &str) -> Vec<GpgKey> {
     let email = email.to_lowercase();
     src.gpg_list(query)
-        .map(|t| parse_gpg(&t))
-        .unwrap_or_default()
+        .map_or_default(|t| parse_gpg(&t))
         .into_iter()
         .filter(|k| k.emails.contains(&email))
         .collect()
@@ -270,10 +269,7 @@ pub fn key_owner(src: &impl Sources) -> KeyOwner {
     };
     match format {
         SignFormat::Openpgp => {
-            let keys = src
-                .gpg_list(&key)
-                .map(|l| parse_gpg(&l))
-                .unwrap_or_default();
+            let keys = src.gpg_list(&key).map_or_default(|l| parse_gpg(&l));
             let Some(first) = keys.first() else {
                 return KeyOwner::Unreadable(format!(
                     "gpg lists no usable key for {key}, which git signs with"
@@ -297,8 +293,7 @@ pub fn key_owner(src: &impl Sources) -> KeyOwner {
             };
             let emails = src
                 .allowed_signers()
-                .map(|a| allowed_emails(&a, &id))
-                .unwrap_or_default();
+                .map_or_default(|a| allowed_emails(&a, &id));
             if emails.is_empty() {
                 return KeyOwner::Unsaid;
             }
@@ -492,7 +487,7 @@ uid:r::::1600000000::HASH3::Acme Dev <dev@acme.test>::::::::::0:
                 emails: vec!["dev@acme.test".into()],
             }]
         );
-        assert!(parse_gpg("").is_empty());
+        assert_eq!(parse_gpg(""), [] as [GpgKey; 0]);
         assert_eq!(uid_email("bot@acme.test"), Some("bot@acme.test".into()));
         assert_eq!(uid_email("No Email"), None);
     }

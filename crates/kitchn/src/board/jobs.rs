@@ -31,10 +31,7 @@ fn progress_text(p: Progress) -> String {
     let bar: String = (0..BAR)
         .map(|i| if i < filled { '█' } else { '░' })
         .collect();
-    let left = p
-        .eta_secs
-        .map(|s| format!(" ~{} left", span(s)))
-        .unwrap_or_default();
+    let left = p.eta_secs.map_or_default(|s| format!(" ~{} left", span(s)));
     format!("{}/{} {bar}{left}", p.count.done, p.count.total)
 }
 
@@ -351,6 +348,6 @@ mod tests {
         );
         // Exactly enough room: no such row.
         assert_eq!(lines(&rows, NOW, 100, 11, false).len(), 11);
-        assert!(lines(&[], NOW, 100, 5, false).is_empty());
+        assert_eq!(lines(&[], NOW, 100, 5, false), [] as [Line<'_>; 0]);
     }
 }

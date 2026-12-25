@@ -178,8 +178,7 @@ fn on_path(program: &str) -> bool {
 fn glab_hosts() -> Vec<String> {
     glab_config()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| hosts_in(&t))
-        .unwrap_or_default()
+        .map_or_default(|t| hosts_in(&t))
 }
 
 /// glab's config file: `$GLAB_CONFIG_DIR`, else `$XDG_CONFIG_HOME/glab-cli`,
@@ -280,9 +279,9 @@ mod tests {
     fn glab_config_hosts_are_read() {
         let config = "git_protocol: ssh\nhosts:\n    gitlab.com:\n        token: x\n        api_host: gitlab.com\n    git.example.org:\n        token: y\nno_prompt: false\n";
         assert_eq!(hosts_in(config), ["gitlab.com", "git.example.org"]);
-        assert!(hosts_in("hosts:\n").is_empty());
-        assert!(hosts_in("").is_empty());
-        assert!(hosts_in("other:\n    gitlab.com:\n").is_empty());
+        assert_eq!(hosts_in("hosts:\n"), [] as [String; 0]);
+        assert_eq!(hosts_in(""), [] as [String; 0]);
+        assert_eq!(hosts_in("other:\n    gitlab.com:\n"), [] as [String; 0]);
     }
 
     #[test]

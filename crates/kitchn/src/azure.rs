@@ -126,8 +126,7 @@ impl AzureRepo {
             "--expand",
             "relations",
         ])
-        .map(|v| related(&v, "System.LinkTypes.Dependency-Reverse"))
-        .unwrap_or_default()
+        .map_or_default(|v| related(&v, "System.LinkTypes.Dependency-Reverse"))
         .into_iter()
         .filter(|n| self.issue(*n).is_ok_and(|i| i.open))
         .collect()
@@ -520,8 +519,7 @@ fn azure_change(
     let reviewers: Vec<&serde_json::Value> = pr
         .get("reviewers")
         .and_then(serde_json::Value::as_array)
-        .map(|r| r.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|r| r.iter().collect());
     let vote = |r: &serde_json::Value| {
         r.get("vote")
             .and_then(serde_json::Value::as_i64)
@@ -563,8 +561,7 @@ fn azure_change(
             let link = p
                 .pointer("/context/buildId")
                 .and_then(serde_json::Value::as_u64)
-                .map(|b| format!("{project_url}/_build/results?buildId={b}"))
-                .unwrap_or_default();
+                .map_or_default(|b| format!("{project_url}/_build/results?buildId={b}"));
             (name, link)
         })
         .collect();
@@ -574,8 +571,7 @@ fn azure_change(
         url: pr
             .pointer("/repository/webUrl")
             .and_then(serde_json::Value::as_str)
-            .map(|u| format!("{u}/pullrequest/{number}"))
-            .unwrap_or_default(),
+            .map_or_default(|u| format!("{u}/pullrequest/{number}")),
         state: state.to_owned(),
         review: review.to_owned(),
         mergeable: match text(pr, "mergeStatus").as_str() {
@@ -784,8 +780,7 @@ mod tests {
         );
         let err = answer("<html>gateway</html>", &operation(&args), "Shop")
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(
             err.contains("az boards work-item create in project Shop"),
             "{err}"
@@ -803,16 +798,14 @@ mod tests {
             "u",
         )
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
         assert!(
             failed.contains("check Azure DevOps before retrying"),
             "{failed}"
         );
         let unnamed = create_outcome(Ok(json!({"message": "x"})), "u")
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(unnamed.contains("it may exist already"), "{unnamed}");
         assert_eq!(
             create_outcome(Ok(json!({"id": 3})), "https://dev.azure.com/acme/Shop").ok(),
@@ -856,8 +849,7 @@ mod tests {
         assert!(created(&json!({"id": 0}), "u").is_err());
         let err = create_outcome(Ok(json!({"id": 0})), "u")
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("check Azure DevOps before retrying"), "{err}");
         assert_eq!(
             create_outcome(Ok(json!({"id": 3})), "u").ok(),
@@ -905,7 +897,7 @@ mod tests {
             {"rel": "ArtifactLink", "url": "vstfs:///Git/Commit/p%2Fr%2Fabc"}]});
         assert_eq!(related(&v, "System.LinkTypes.Dependency-Reverse"), [40]);
         assert_eq!(linked_prs(&v), [1573]);
-        assert!(linked_prs(&json!({})).is_empty());
+        assert_eq!(linked_prs(&json!({})), [] as [u64; 0]);
     }
 
     #[test]

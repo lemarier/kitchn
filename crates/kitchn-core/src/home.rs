@@ -439,10 +439,10 @@ mod tests {
             ["MyApp-i7", "r-i1"]
         );
         assert_eq!(home.load(&legacy.id).ok().map(|m| m.issue), Some(Some(7)));
-        assert!(
+        assert_eq!(
             home.unlisted_task_folders()
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .is_empty()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            [] as [String; 0]
         );
     }
 
@@ -455,21 +455,20 @@ mod tests {
         fs::write(odd.join("meta.json"), "{}").unwrap_or_else(|e| unreachable!("{e}"));
         fs::create_dir_all(tmp.path().join("tasks/no record"))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(
-            home.task_ids()
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .is_empty()
+        assert_eq!(
+            home.task_ids().unwrap_or_else(|e| unreachable!("{e}")),
+            [] as [TaskId; 0]
         );
         assert_eq!(
             home.unlisted_task_folders()
                 .unwrap_or_else(|e| unreachable!("{e}")),
             ["my app-i7"]
         );
-        assert!(
+        assert_eq!(
             Home::new(tmp.path().join("missing"))
                 .unlisted_task_folders()
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .is_empty()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            [] as [String; 0]
         );
     }
 
@@ -477,10 +476,9 @@ mod tests {
     fn empty_home_has_no_tasks() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("missing"));
-        assert!(
-            home.task_ids()
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .is_empty()
+        assert_eq!(
+            home.task_ids().unwrap_or_else(|e| unreachable!("{e}")),
+            [] as [TaskId; 0]
         );
         let id = TaskId::new("nope").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(home.load(&id), Err(Error::NoTask(_))));

@@ -345,7 +345,7 @@ mod tests {
             "shop-i3 (#3 fix) · cook · working · claude · heard 34m ago\n  branch d/fix\n\n\
              ACTIVITY   newest last\n  34m  ping  tests green\n"
         );
-        let err = screen.err().map(|e| e.to_string()).unwrap_or_default();
+        let err = screen.err().map_or_default(|e| e.to_string());
         assert!(err.contains("refused"), "{err}");
     }
 

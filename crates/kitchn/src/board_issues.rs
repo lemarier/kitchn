@@ -701,7 +701,7 @@ pub mod tests {
             ]
         );
         assert_eq!(read.notes, ["d: no remote"]);
-        assert!(read.rows.is_empty());
+        assert_eq!(read.rows, [] as [IssueRow; 0]);
     }
 
     /// `tab` drawn at `width` x `height`, as text.

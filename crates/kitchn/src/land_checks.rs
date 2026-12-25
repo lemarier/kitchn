@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn a_clean_commit_passes_every_check() {
         let c = commit(GOOD, &[("src/a.rs", "let x = 1;")]);
-        assert!(rules(&c, &["Acme".into()]).is_empty());
+        assert_eq!(rules(&c, &["Acme".into()]), [] as [Rule; 0]);
     }
 
     #[test]
@@ -490,7 +490,7 @@ mod tests {
         }
         // The rule's own wording in a file is not a commit's attribution.
         let c = commit(GOOD, &[("rules.md", "- no Co-Authored-By trailer")]);
-        assert!(rules(&c, &[]).is_empty());
+        assert_eq!(rules(&c, &[]), [] as [Rule; 0]);
     }
 
     #[test]
@@ -507,8 +507,8 @@ mod tests {
         );
         assert!(p.iter().all(|p| p.rule == Rule::Name("Acme".into())));
         // An empty list, or blank names, refuse nothing.
-        assert!(rules(&c, &[]).is_empty());
-        assert!(rules(&c, &[String::new()]).is_empty());
+        assert_eq!(rules(&c, &[]), [] as [Rule; 0]);
+        assert_eq!(rules(&c, &[String::new()]), [] as [Rule; 0]);
     }
 
     #[test]
@@ -652,7 +652,7 @@ diff --git a/gone.rs b/gone.rs
                 ("src/a.rs", 11, "three")
             ]
         );
-        assert!(parse_diff("").is_empty());
+        assert_eq!(parse_diff(""), [] as [Added; 0]);
     }
 
     #[test]

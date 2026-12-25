@@ -269,7 +269,7 @@ mod tests {
     }
 
     fn why(r: Result<Since>) -> String {
-        r.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        r.err().map_or_default(|e| format!("{e:#}"))
     }
 
     #[test]

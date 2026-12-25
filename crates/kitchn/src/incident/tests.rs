@@ -114,7 +114,7 @@ fn a_start_failure_is_retried_once_then_the_owner_is_asked_once() {
     );
     // Seen failed again before the retry opened its pane: it waits.
     assert_eq!(settle(&home, &m.id, &model, T1), Act::Nothing);
-    assert!(asked(&home).is_empty());
+    assert_eq!(asked(&home), [] as [kitchn_core::Question; 0]);
     // The retry ran in a new pane and failed too: the owner is asked, once.
     moved(&home, &m.id, "block:2");
     let again = failure(CauseKind::Model, true);
@@ -509,8 +509,7 @@ fn the_owner_parks_or_closes_from_the_question_and_a_bad_answer_applies_nothing(
     // before anything is taken, the question open.
     let err = answer(&home, &rex, "acme", 3, "recover", "owner")
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("answer one of 1) park, 2) close"), "{err}");
     let qs = asked(&home);
     assert!(!qs[0].is_open() && !qs[1].is_open());
@@ -588,8 +587,7 @@ fn a_stuck_question_names_its_incident_and_acts_only_on_it() {
     assert_eq!(answered(&home, "acme", Some(n)), None);
     let err = answer(&home, &rex, "acme", n, "close", "owner")
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("is not about a stuck task"), "{err}");
     assert!(load(&home, &other.id).done.is_none());
     // The task's failure changed since it was asked (a later incident):
@@ -603,8 +601,7 @@ fn a_stuck_question_names_its_incident_and_acts_only_on_it() {
     .unwrap_or_else(|e| unreachable!("{e}"));
     let err = answer(&home, &rex, "acme", 1, "close", "owner")
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("no longer matches"), "{err}");
     assert!(load(&home, &a.id).done.is_none());
     assert!(asked(&home)[0].is_open());
@@ -649,8 +646,7 @@ fn a_task_of_another_project_is_never_acted_on() {
     .unwrap_or_else(|e| unreachable!("{e}"));
     let err = answer(&home, &rex, "acme", 1, "close", "owner")
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("zeta's, not acme's"), "{err}");
     assert!(load(&home, &theirs.id).done.is_none());
 }
@@ -669,8 +665,7 @@ fn a_second_answer_is_refused_while_the_first_holds_the_task() {
         let _first = claim_task(&home, &a.id).unwrap_or_else(|e| unreachable!("{e}"));
         let err = answer(&home, &rex, "acme", 1, "park", "owner")
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(
             err.contains("is being recovered, parked or closed"),
             "{err}"
@@ -691,8 +686,7 @@ fn a_second_answer_is_refused_while_the_first_holds_the_task() {
     .unwrap_or_else(|e| unreachable!("{e}"));
     let err = answer(&home, &rex, "acme", 1, "close", "owner")
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("is being applied as \"park\""), "{err}");
     assert!(load(&home, &a.id).done.is_none());
     assert!(answer(&home, &rex, "acme", 1, "park", "owner").is_ok());
@@ -819,7 +813,7 @@ fn a_failure_seen_before_a_restart_is_dropped() {
     .unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(settle_seen(&home, &m.id, &f, T1), Act::Nothing);
     assert_eq!(latest(&load(&home, &m.id)), None);
-    assert!(asked(&home).is_empty());
+    assert_eq!(asked(&home), [] as [kitchn_core::Question; 0]);
     // Seen in the run and pane it is in: settled.
     f.seen = Seen::of(&home, &load(&home, &m.id));
     assert!(matches!(settle_seen(&home, &m.id, &f, T1), Act::Retry(_)));
@@ -994,7 +988,7 @@ fn a_pane_held_at_a_prompt_is_asked_about_once_past_its_patience() {
     observe(&home, &m.id, &permission, T0);
     // Within its patience: the owner may answer it in the tab.
     look_held(&home, &m.id, &permission, T1);
-    assert!(asked(&home).is_empty());
+    assert_eq!(asked(&home), [] as [kitchn_core::Question; 0]);
     assert_eq!(latest(&load(&home, &m.id)), None);
     for _ in 0..3 {
         look_held(&home, &m.id, &permission, LATE);
@@ -1089,7 +1083,7 @@ fn a_held_pane_already_followed_or_set_aside_asks_nothing() {
     for m in [&retrying, &parked, &unseen] {
         look_held(&home, &m.id, &permission, LATE);
     }
-    assert!(asked(&home).is_empty());
+    assert_eq!(asked(&home), [] as [kitchn_core::Question; 0]);
     assert_eq!(latest(&load(&home, &parked.id)), None);
     assert_eq!(latest(&load(&home, &unseen.id)), None);
 }
@@ -1304,8 +1298,7 @@ fn a_restored_shell_is_closed_only_when_a_second_look_still_finds_it() {
     let claude = r#"{"child":{"pid":7},"foreground":{"pid":8,"name":"claude","argv0":"claude"}}"#;
     let refused = free_pane(&shell_then(tmp.path(), claude), &meta)
         .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string());
     assert!(refused.contains("no longer only a shell"), "{refused}");
     assert!(!tmp.path().join("closed").exists(), "nothing closed");
     // It stayed a shell.

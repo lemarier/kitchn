@@ -191,7 +191,7 @@ fn without_an_identity_a_push_is_not_asked_for() {
         "{}",
         refused.stderr
     );
-    assert!(k.questions("shop-sous").is_empty());
+    assert_eq!(k.questions("shop-sous"), [] as [Value; 0]);
 }
 
 #[test]

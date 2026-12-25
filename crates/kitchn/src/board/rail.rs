@@ -529,18 +529,14 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
             let tabs = tab_lines(&plan.rows, x, area.y, &mut hits);
             left.extend(tabs.into_iter().flat_map(|l| l.spans));
         }
-        let right = app
-            .snap
-            .as_ref()
-            .map(|s| {
-                head_right(
-                    app,
-                    s,
-                    width.saturating_sub(spans_width(&left) + 2),
-                    !plan.usage_row,
-                )
-            })
-            .unwrap_or_default();
+        let right = app.snap.as_ref().map_or_default(|s| {
+            head_right(
+                app,
+                s,
+                width.saturating_sub(spans_width(&left) + 2),
+                !plan.usage_row,
+            )
+        });
         if let Some((at, w)) = right.usage {
             // Against the right edge.
             let start = width.saturating_sub(spans_width(&right.spans)) + at;
@@ -590,8 +586,7 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
         let end = app
             .snap
             .as_ref()
-            .map(|s| phone_tail(s, width.saturating_sub(2)))
-            .unwrap_or_default();
+            .map_or_default(|s| phone_tail(s, width.saturating_sub(2)));
         lines.push(spread(Vec::new(), end, width));
     }
     app.hits.borrow_mut().extend(hits);
@@ -1219,8 +1214,7 @@ fn task_lines(
     let heard = r
         .heard
         .as_deref()
-        .map(|h| format!(" · heard {} ago", age(h, now)))
-        .unwrap_or_default();
+        .map_or_default(|h| format!(" · heard {} ago", age(h, now)));
     let mut lines = vec![spread(
         vec![
             Span::from(format!("{} ", p.glyph)).fg(p.color).bold(),
@@ -1503,16 +1497,15 @@ fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
     if let Some(b) = &r.branch {
         let size = read
             .and_then(|d| d.diff)
-            .map(|(add, del, files)| {
+            .map_or_default(|(add, del, files)| {
                 vec![Span::styled(
                     format!("+{add} −{del} in {files} file{}", look::plural(files)),
                     quiet(),
                 )]
-            })
-            .unwrap_or_default();
+            });
         lines.push(row("branch", vec![Span::from(b.clone())], size, room));
     }
-    lines.extend(read.map(|d| stack_lines(&d.meta, room)).unwrap_or_default());
+    lines.extend(read.map_or_default(|d| stack_lines(&d.meta, room)));
     match r.waiting {
         Some(Waiting::Push(n)) => lines.push(row(
             "",
@@ -1537,7 +1530,7 @@ fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
         )),
         None => {}
     }
-    let commits = read.map(|d| d.commits.as_slice()).unwrap_or_default();
+    let commits = read.map_or_default(|d| d.commits.as_slice());
     for (i, (hash, subject)) in commits.iter().enumerate().take(4) {
         lines.push(row(
             if i == 0 { "commits" } else { "" },
@@ -1630,11 +1623,7 @@ fn history_lines(
         .iter()
         .filter(|q| q.task == r.id || q.about.as_deref() == Some(r.id.as_str()))
     {
-        let answer = q
-            .answer
-            .as_ref()
-            .map(|a| a.text.clone())
-            .unwrap_or_default();
+        let answer = q.answer.as_ref().map_or_default(|a| a.text.clone());
         let answer_room = room.saturating_sub(LABEL) / 2;
         lines.push(row(
             "answered",
@@ -1649,7 +1638,7 @@ fn history_lines(
             room,
         ));
     }
-    let feed = read.map(|d| d.feed.as_slice()).unwrap_or_default();
+    let feed = read.map_or_default(|d| d.feed.as_slice());
     if !feed.is_empty() {
         lines.push(Line::default());
     }
@@ -1742,7 +1731,7 @@ mod tests {
                 .map(|l| l.to_string().trim().to_owned())
                 .collect()
         };
-        assert!(shown(&meta).is_empty());
+        assert_eq!(shown(&meta), [] as [String; 0]);
         meta.extra.extend([
             (
                 crate::stack::STACK_ON.to_owned(),

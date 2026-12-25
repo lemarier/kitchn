@@ -414,7 +414,7 @@ fn render_draft(home: &Home, repo: &Repo, id: &TaskId, title: &str) -> Result<St
     Ok(Briefs::new()?.render(
         "issue-draft.md",
         &IssueDraftBrief {
-            owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
+            owner: Config::load(home).map_or_default(|c| c.owner),
             slug: repo.slug.clone(),
             root: repo.root.display().to_string(),
             root_arg: shell_word(&repo.root.display().to_string()),
@@ -636,8 +636,7 @@ mod tests {
         let err = BodySource::File(tmp.path().join("nope.md"))
             .read(&b""[..])
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("nope.md"), "{err}");
     }
 
@@ -722,8 +721,7 @@ mod tests {
         };
         let err = post(&host, Some("acme/app"), "t", "b", &[])
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.contains("origin now resolves to acme/replacement, not acme/app"),
             "{err}"
@@ -770,8 +768,7 @@ mod tests {
         assert!(matches!(gate(worker("drafter")), Ok(Gate::Drafter(_))));
         let err = gate(worker("gardener"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("plan issues shop-w --create"), "{err}");
     }
 
@@ -819,7 +816,7 @@ mod tests {
     }
 
     fn refused(r: Result<()>) -> String {
-        r.err().map(|e| e.to_string()).unwrap_or_default()
+        r.err().map_or_default(|e| e.to_string())
     }
 
     #[test]
@@ -1003,8 +1000,7 @@ mod tests {
         };
         let err = render_draft(&home, &repo, &draft_id(), "t")
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("no code host"), "{err}");
         let lab = Repo {
             slug: "git.example.org/team/app".into(),

@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(lines.len(), 2, "the cut first line is dropped: {lines:?}");
         assert_eq!(lines.first().map(String::as_str), Some("end"));
         assert!(!lines.concat().contains(&token));
-        assert!(last_lines(&tmp.path().join("none"), 5).is_empty());
-        assert!(last_lines(&path, 0).is_empty());
+        assert_eq!(last_lines(&tmp.path().join("none"), 5), [] as [String; 0]);
+        assert_eq!(last_lines(&path, 0), [] as [String; 0]);
     }
 }

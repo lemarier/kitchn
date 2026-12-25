@@ -501,8 +501,8 @@ fn render_brief(
             subject_agent: subject.agent.to_string(),
             worktree: wt.display().to_string(),
             base: subject.extra_str("base").unwrap_or_default(),
-            base_sha: synced.map(|s| s.diff_base().to_owned()).unwrap_or_default(),
-            target_sha: synced.map(|s| s.target().to_owned()).unwrap_or_default(),
+            base_sha: synced.map_or_default(|s| s.diff_base().to_owned()),
+            target_sha: synced.map_or_default(|s| s.target().to_owned()),
             behind: synced.map_or(0, crate::rebase::Synced::behind),
             head: head.clone(),
             report_head,
@@ -859,8 +859,7 @@ mod tests {
         let rex = crate::test_rex::script(tmp.path(), "");
         let err = stay_current(&home, &rex, &cook, "r-c1", false)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.starts_with("not inspected: feat does not rebase cleanly onto main"),
             "{err}"
@@ -886,8 +885,7 @@ mod tests {
         let rex = crate::test_rex::script(tmp.path(), "");
         let err = stay_current(&home, &rex, &cook, "r-c1", false)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.starts_with("not inspected: fetching origin/main failed"),
             "{err}"
@@ -1157,8 +1155,7 @@ mod tests {
         let path = Path::new("/w/.kr-report.md");
         let err = self_checked(&cook, "Outcome: draft\n", path)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.contains("no self-check question for Base, Races"),
             "{err}"
@@ -1175,8 +1172,7 @@ mod tests {
         let partial = full.replace("- Load: nothing found", "- Load:");
         let err = self_checked(&cook, &partial, path)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("question for Load:"), "{err}");
         // Other roles have no self-check.
         let commis = commis(&home, "app-research-s");
@@ -1221,8 +1217,7 @@ mod tests {
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
         let err = inspectable(&saved, &out)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("last launch failed"), "{err}");
     }
 }

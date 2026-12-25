@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn role_card_drops_old_cli_paragraphs() {
         let card = role_card(Card::StationCook);
-        assert!(!card.is_empty());
+        assert_ne!(card, "");
         assert!(!card.contains("`kitchn "));
     }
 

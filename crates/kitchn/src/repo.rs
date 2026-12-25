@@ -531,7 +531,7 @@ mod tests {
     fn deps_in_body_reads_depends_on_lines_only() {
         let body = "Intro mentions #9\n**Depends on:** #103 and #7\ndepends on #12\nNot this #4";
         assert_eq!(deps_in_body(body), [103, 7, 12]);
-        assert!(deps_in_body("nothing here").is_empty());
+        assert_eq!(deps_in_body("nothing here"), [] as [u64; 0]);
     }
 
     #[test]

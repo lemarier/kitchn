@@ -54,8 +54,7 @@ fn told(k: &Kitchen, id: &str, head: &str) -> usize {
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let short: String = head.chars().take(8).collect();
     k.pane(&block)
-        .map(|p| p.input())
-        .unwrap_or_default()
+        .map_or_default(|p| p.input())
         .lines()
         .filter(|l| l.contains(&format!("{id} is ready to land:")) && l.contains(&short))
         .count()
@@ -192,7 +191,7 @@ fn work_that_goes_to_a_pull_request_is_never_sent_to_land() {
         )]
     );
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let input = k.pane(&block).map_or_default(|p| p.input());
     let line = input
         .lines()
         .find(|l| l.contains(&format!("{id} is ready for its pull request:")))
@@ -342,7 +341,7 @@ fn unsigned_work_is_ready_and_lands_once_the_sous_chef_folds_it() {
         (state(&k, &id) == "done").then_some(())
     });
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let input = k.pane(&block).map_or_default(|p| p.input());
     assert!(
         input.contains(&format!("once reviewed, kitchn fold {id} signs it")),
         "{input}"
@@ -407,7 +406,7 @@ fn an_overlap_is_advice_beside_the_ready_notice_and_holds_nothing_back() {
         "{found:?}"
     );
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let input = k.pane(&block).map_or_default(|p| p.input());
     let want = format!(
         "It overlaps #7 (basket.txt); consider stacking (kitchn rebase {id} --stack). Nothing waits on that."
     );
@@ -441,7 +440,7 @@ fn a_pull_request_whose_files_are_not_all_read_is_said_beside_the_notice() {
     let found = results(&k, &id, 1);
     assert!(found[0].ends_with("sous-chef told"), "{found:?}");
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let input = k.pane(&block).map_or_default(|p| p.input());
     let want = "Its comparison with the open pull requests is incomplete: only 100 of #7's 101 files are compared: ";
     assert!(input.contains(want), "{input}");
     assert!(input.contains("Nothing waits on that."), "{input}");
@@ -464,7 +463,7 @@ fn an_overlap_that_appears_after_the_notice_is_told_once() {
     assert!(found[0].ends_with("sous-chef told"), "{found:?}");
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let lines = |text: &str| {
-        let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+        let input = k.pane(&block).map_or_default(|p| p.input());
         input.lines().filter(|l| l.contains(text)).count()
     };
     let ready = format!("{id} is ready ");
@@ -517,7 +516,7 @@ fn a_cook_whose_lower_pull_request_closes_is_told_again_once() {
     results(&k, &id, 1);
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let lines = |text: &str| {
-        let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+        let input = k.pane(&block).map_or_default(|p| p.input());
         input.lines().filter(|l| l.contains(text)).count()
     };
     let ready = format!("{id} is ready ");

@@ -328,9 +328,7 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
 /// The machine's load when it is high, and what waits for room, as
 /// `kitchn status` ends with them; nothing when all is calm.
 fn load_lines(home: &Home) -> Vec<String> {
-    let threshold = kitchn_core::Config::load(home)
-        .map(|c| c.load_threshold_percent)
-        .unwrap_or_default();
+    let threshold = kitchn_core::Config::load(home).map_or_default(|c| c.load_threshold_percent);
     let now = crate::util::now_secs();
     let history = crate::load::History::read(home);
     let entries = crate::queue::all(home);
@@ -520,7 +518,7 @@ fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
         Cell::new(human::named(&r.meta)),
         Cell::new(r.meta.agent.to_string()),
         Cell::new(stands(r)).tone(tone),
-        Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
+        Cell::new(r.heard.as_deref().map_or_default(|h| look.ago(h))).right(),
     ];
     if paths {
         cells.push(Cell::new(look.path(&r.output)));
@@ -807,7 +805,7 @@ mod tests {
             let looked = look(home, &rex, &meta).unwrap_or_else(|e| unreachable!("{e:#}"));
             assert_eq!(looked.state, TaskState::Failed);
             assert_eq!(last_settled(home, &meta.id), Some(TaskState::Working));
-            assert!(events(home, &meta.id).is_empty());
+            assert_eq!(events(home, &meta.id), [] as [String; 0]);
             drop(release);
         });
     }

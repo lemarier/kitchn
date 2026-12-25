@@ -1545,7 +1545,7 @@ mod tests {
         // At once: even with no room for the others.
         let none = admit_waiting(&home, &mut full, &mut |_| Ok(7))
             .unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert!(none.is_empty());
+        assert_eq!(none, [] as [String; 0]);
         assert!(failed("queued-0001") && failed("queued-0002"));
         let events = crate::watch::recent_events(&home, 10);
         let told = events
@@ -1660,12 +1660,7 @@ mod tests {
     fn cancel_drops_what_waits_and_refuses_the_rest() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        let refused = |id: &str| {
-            cancel(&home, id)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
-        };
+        let refused = |id: &str| cancel(&home, id).err().map_or_default(|e| e.to_string());
         fixture(&home, "queued-00e1", 10);
         fixture(&home, "queued-00e2", 20);
         let dropped = cancel(&home, "queued-00e1").unwrap_or_else(|e| unreachable!("{e:#}"));
@@ -1711,7 +1706,7 @@ mod tests {
         fs::create_dir(tmp.path().join("watch.log")).unwrap_or_else(|e| unreachable!("{e}"));
         let dropped = cancel(&home, "queued-00e7").unwrap_or_else(|e| unreachable!("{e:#}"));
         assert_eq!(dropped.id, "queued-00e7");
-        assert!(waiting(&home).is_empty());
+        assert_eq!(waiting(&home), [] as [Entry; 0]);
     }
 
     #[test]
@@ -1870,6 +1865,6 @@ mod tests {
             state: State::Started { at: 1, task: None },
             ..e
         };
-        assert!(lines(&[done], 300).is_empty());
+        assert_eq!(lines(&[done], 300), [] as [String; 0]);
     }
 }

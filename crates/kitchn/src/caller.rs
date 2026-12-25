@@ -798,8 +798,7 @@ mod tests {
         let said = || {
             seats(&home, &rex)
                 .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!("{e:#}"))
         };
         assert_eq!(said(), "", "nothing kept yet: no pane but the owner's");
         for dir in ["tasks/acme-i7", "sous/acme"] {
@@ -926,8 +925,7 @@ mod tests {
         );
         let said = seats(&home, &rex)
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(
             said.contains("cannot tell who is calling: Rex does not list its panes"),
             "{said}"

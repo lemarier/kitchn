@@ -830,7 +830,7 @@ fn queued_keys(dir: &Path) -> Result<Waiting> {
         };
         match Key::of_queued(stem, queued.as_ref()) {
             Ok(key) => {
-                let at = queued.map(|q| q.at).unwrap_or_default();
+                let at = queued.map_or_default(|q| q.at);
                 keyed.push((at, stem.to_owned(), key));
             }
             Err(e) => unread.push(format!(
@@ -1923,8 +1923,8 @@ mod tests {
         };
         // No context in memory: the draft and stale notices are obsolete.
         assert_eq!(ok(drain(&home, &rex, &shop)), 0);
-        assert!(order(&calls(tmp.path())).is_empty());
-        assert!(ok(queued_keys(&shop.dir())).keys.is_empty());
+        assert_eq!(order(&calls(tmp.path())), [] as [String; 0]);
+        assert_eq!(ok(queued_keys(&shop.dir())).keys, [] as [Key; 0]);
 
         // Two live lines are delivered in the order they were queued.
         ok(queue(&home, &shop, &Key::News(v("0.5.0")), "first"));
@@ -1965,7 +1965,7 @@ mod tests {
             calls(tmp.path())
         );
         assert_eq!(crate::changes::announced(&shop), Some(v("0.4.0")));
-        assert!(ok(queued_keys(&shop.dir())).keys.is_empty());
+        assert_eq!(ok(queued_keys(&shop.dir())).keys, [] as [Key; 0]);
     }
 
     fn message_key() -> Key {
@@ -2003,8 +2003,7 @@ mod tests {
             let err = kitchn
                 .check(&message_key())
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+                .map_or_default(|e| e.to_string());
             assert!(
                 err.contains("only people and agents send messages"),
                 "{err}"
@@ -2334,7 +2333,7 @@ mod tests {
             Told::Already
         );
         assert_eq!(calls(tmp.path()), "");
-        assert!(ok(queued_keys(&shop.dir())).keys.is_empty());
+        assert_eq!(ok(queued_keys(&shop.dir())).keys, [] as [Key; 0]);
     }
 
     #[test]

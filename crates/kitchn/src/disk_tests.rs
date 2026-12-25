@@ -279,7 +279,7 @@ fn an_idle_protected_worktrees_build_output_goes_through_cargo_clean_and_its_sou
         "{events}"
     );
     // Nothing left: the next pass runs no command.
-    assert!(h.tend(&fake, 4 * H).is_empty());
+    assert_eq!(h.tend(&fake, 4 * H), [] as [crate::disk::Trimmed; 0]);
     assert_eq!(h.cleaned().lines().count(), 1);
 }
 
@@ -297,12 +297,12 @@ fn a_running_agent_or_work_attributed_to_the_task_keeps_its_output() {
         TaskState::Blocked("owner".into()),
     ] {
         fake.states.insert(cook.id.to_string(), state);
-        assert!(h.tend(&fake, 3 * H).is_empty());
+        assert_eq!(h.tend(&fake, 3 * H), [] as [crate::disk::Trimmed; 0]);
     }
     fake.states.clear();
     fake.held
         .insert(wt(&cook), Ok("cargo runs in it (pid 42)".into()));
-    assert!(h.tend(&fake, 3 * H).is_empty());
+    assert_eq!(h.tend(&fake, 3 * H), [] as [crate::disk::Trimmed; 0]);
     let shown = show(&h.home, &fake, &h.cargo, h.made + 3 * H).unwrap_or_default();
     assert!(
         shown.contains("app #89: ") && shown.contains("kept: cargo runs in it (pid 42)"),
@@ -311,7 +311,7 @@ fn a_running_agent_or_work_attributed_to_the_task_keeps_its_output() {
     // Processes that cannot be read keep it too.
     fake.held
         .insert(wt(&cook), Err("lsof could not read every process".into()));
-    assert!(h.tend(&fake, 3 * H).is_empty());
+    assert_eq!(h.tend(&fake, 3 * H), [] as [crate::disk::Trimmed; 0]);
     assert_eq!(h.cleaned(), "");
     assert!(wt(&cook).join("target/debug/app").is_file());
 }
@@ -324,7 +324,7 @@ fn a_recent_change_keeps_it_until_idle_long_enough() {
         disk: Some(ROOMY),
         ..Fake::default()
     };
-    assert!(h.tend(&fake, 30 * 60).is_empty());
+    assert_eq!(h.tend(&fake, 30 * 60), [] as [crate::disk::Trimmed; 0]);
     let shown = show(&h.home, &fake, &h.cargo, h.made + 30 * 60).unwrap_or_default();
     assert!(
         shown.contains("trimmed in 1 h (changed 30 min ago)"),
@@ -376,7 +376,7 @@ fn low_space_trims_after_fifteen_minutes_largest_first() {
         disk: Some(ROOMY),
         ..Fake::default()
     };
-    assert!(h.tend(&fake, 30 * 60).is_empty());
+    assert_eq!(h.tend(&fake, 30 * 60), [] as [crate::disk::Trimmed; 0]);
     fake.disk = disk(20, 500);
     let order: Vec<String> = h
         .tend(&fake, 30 * 60)
@@ -400,7 +400,7 @@ fn under_the_floor_each_sous_chef_and_the_owner_hear_of_the_biggest_once_in_a_wh
     };
     // Working: kept, and named among the biggest.
     fake.states.insert(a.id.to_string(), TaskState::Working);
-    assert!(h.tend(&fake, 60).is_empty());
+    assert_eq!(h.tend(&fake, 60), [] as [crate::disk::Trimmed; 0]);
     let told = fake.told.borrow().clone();
     let [(root, text)] = told.as_slice() else {
         unreachable!("one sous-chef told: {told:?}")
@@ -416,9 +416,9 @@ fn under_the_floor_each_sous_chef_and_the_owner_hear_of_the_biggest_once_in_a_wh
             .join("\n")
             .contains("under the 10 GB floor")
     );
-    assert!(h.tend(&fake, 2 * H).is_empty());
+    assert_eq!(h.tend(&fake, 2 * H), [] as [crate::disk::Trimmed; 0]);
     assert_eq!(fake.told.borrow().len(), 1, "not again within six hours");
-    assert!(h.tend(&fake, 7 * H).is_empty());
+    assert_eq!(h.tend(&fake, 7 * H), [] as [crate::disk::Trimmed; 0]);
     assert_eq!(fake.told.borrow().len(), 2);
 }
 
@@ -512,7 +512,7 @@ fn finished_cooks_whose_pr_ended_are_offered_once_per_project() {
     fake.ended.insert(open.id.to_string(), Ended::Closed);
     h.tend(&fake, 3 * H);
     let asked = kitchn_core::questions(&h.home, &sous);
-    let last = asked.last().map(|q| q.text.clone()).unwrap_or_default();
+    let last = asked.last().map_or_default(|q| q.text.clone());
     assert_eq!(asked.len(), 2);
     assert!(
         last.contains("#90 (PR closed)") && !last.contains("#89") && !last.contains("#91"),
@@ -568,7 +568,7 @@ fn only_kitchns_own_worktrees_are_trimmed() {
         }),
         ..Fake::default()
     };
-    assert!(h.tend(&fake, 3 * H).is_empty());
+    assert_eq!(h.tend(&fake, 3 * H), [] as [crate::disk::Trimmed; 0]);
     assert!(h.root.join("target/debug/app").is_file());
 }
 
@@ -626,7 +626,7 @@ fn a_plan_that_changed_before_the_trim_keeps_the_output_and_says_why() {
         write(&staged.join("node_modules/left-pad/patch.js"), 10);
         git(&staged, &["add", "node_modules/left-pad/patch.js"]);
     }));
-    assert!(h.tend(&fake, 3 * H).is_empty());
+    assert_eq!(h.tend(&fake, 3 * H), [] as [crate::disk::Trimmed; 0]);
     assert_eq!(*fake.held_calls.borrow(), 2, "judged again under the lock");
     assert_eq!(h.cleaned(), "");
     assert!(wt.join("node_modules/left-pad/patch.js").is_file());

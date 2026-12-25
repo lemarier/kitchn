@@ -54,7 +54,7 @@ fn facts_reach_the_next_brief_and_only_the_owner_accepts_a_cooks() {
     );
     let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     wait_for("the proposal in the sous-chef's pane", || {
-        let told = k.pane(&sous).map(|p| p.input()).unwrap_or_default();
+        let told = k.pane(&sous).map_or_default(|p| p.input());
         (told.contains(&id) && told.contains(COOK_FACT)).then_some(())
     });
 

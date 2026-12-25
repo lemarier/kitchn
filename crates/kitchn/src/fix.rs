@@ -1401,8 +1401,7 @@ mod tests {
         assert_eq!(note, "squash it");
         let err = gather(&home, &args(None), &cook, &cook.id, "b", None)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("no findings"), "{err}");
         // Findings named with a quick order are refused, not read.
         let named = FixArgs {
@@ -1411,8 +1410,7 @@ mod tests {
         };
         let err = gather(&home, &named, &cook, &cook.id, "b", None)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("reads no findings"), "{err}");
         let fix = FixArgs {
             quick: false,
@@ -1423,7 +1421,7 @@ mod tests {
     }
 
     fn refusal(r: Result<()>) -> String {
-        r.err().map(|e| e.to_string()).unwrap_or_default()
+        r.err().map_or_default(|e| e.to_string())
     }
 
     #[test]
@@ -1611,7 +1609,7 @@ mod tests {
     }
 
     fn refused(r: Result<Kept>) -> String {
-        r.err().map(|e| e.to_string()).unwrap_or_default()
+        r.err().map_or_default(|e| e.to_string())
     }
 
     #[test]

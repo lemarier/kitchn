@@ -245,10 +245,7 @@ fn the_owners_own_pull_request_waits_then_starts_once() {
 
     // --start launches it once, through the cook's launch.
     let run = k.kitchn(&["adopt", "77", "--start"]).ok("adopt --start");
-    let block = adopted(&run.stdout)
-        .first()
-        .map(|l| l.1.clone())
-        .unwrap_or_default();
+    let block = adopted(&run.stdout).first().map_or_default(|l| l.1.clone());
     assert_ne!(block, "-", "{}", run.stdout);
     k.settle();
     assert_eq!(k.pane(&block).map(|p| p.label), Some("cook PR #77".into()));
@@ -332,7 +329,7 @@ fn stack_adopts_the_chain_one_task_each() {
     let again: Vec<String> = adopted(&run.stdout).into_iter().map(|l| l.0).collect();
     assert_eq!(again, ["shop-pr80", "shop-pr81"]);
     assert!(k.task("shop-pr80-2").is_null() && k.task("shop-pr81-2").is_null());
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.gh_writes(), [] as [Value; 0]);
 }
 
 #[test]
@@ -367,8 +364,8 @@ fn a_fork_kitchn_cannot_write_takes_no_push() {
         "{}",
         run.stderr
     );
-    assert!(k.questions(id).is_empty());
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.questions(id), [] as [Value; 0]);
+    assert_eq!(k.gh_writes(), [] as [Value; 0]);
 }
 
 #[test]
@@ -463,7 +460,7 @@ fn the_palette_lists_open_requests_not_yet_adopted() {
     let palette = include_str!("../../../../skills/kitchn-rex/rex/kitchn.lua");
     assert!(palette.contains(r#"{ KITCHN, "adopt", "-C", root, "--list", "--json" }"#));
     assert!(palette.contains(r#"local args = { "adopt", "-C", root, pr }"#));
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.gh_writes(), [] as [Value; 0]);
 }
 
 #[test]

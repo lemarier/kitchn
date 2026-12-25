@@ -398,13 +398,11 @@ pub fn archive_previous(tdir: &Path, pdir: &Path, now: &str) -> Result<Option<Pa
                 }
                 vec![(from, to.join(name))]
             }
-            Previous::PlanDir => fs::read_dir(pdir)
-                .map(|rd| {
-                    rd.filter_map(std::result::Result::ok)
-                        .map(|e| (e.path(), to.join("worktree-plan").join(e.file_name())))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            Previous::PlanDir => fs::read_dir(pdir).map_or_default(|rd| {
+                rd.filter_map(std::result::Result::ok)
+                    .map(|e| (e.path(), to.join("worktree-plan").join(e.file_name())))
+                    .collect()
+            }),
         };
         for (from, dest) in entries {
             if let Some(parent) = dest.parent() {
@@ -498,10 +496,7 @@ fn print_research(home: &Home, research: &[String]) -> Result<()> {
         let r = home.load(&TaskId::new(rid)?)?;
         println!(
             "{rid}\t{}\t{}",
-            r.block
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            r.block.as_ref().map_or_default(ToString::to_string),
             kitchn_core::output_path(home, &r).display()
         );
     }
@@ -666,7 +661,7 @@ mod tests {
         let one = ResearchSet::from_str(" codex ").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(one.agents(), [Agent::Codex]);
         let none = ResearchSet::from_str("none").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(none.agents().is_empty());
+        assert_eq!(none.agents(), []);
     }
 
     #[test]
@@ -1156,8 +1151,7 @@ mod tests {
         git(&["add", "-f", ".kr-plan/plan.md"]);
         let err = refuse_tracked_plan(tmp.path())
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains(".kr-plan/plan.md"), "{err}");
         assert!(refuse_tracked_plan(&tmp.path().join("nowhere")).is_err());
     }
@@ -1179,8 +1173,7 @@ mod tests {
         };
         let err = open_tab(&home, &ops, research, &mut meta, &go, tab_place())
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert_eq!(err, "rex refused the split");
         assert_eq!(
             ops.log.borrow().last().cloned(),

@@ -1164,8 +1164,7 @@ fn memory() -> (Vec<MemoryFileState>, Vec<Proposal>) {
             let entries = held
                 .iter()
                 .position(|(f, _)| *f == file)
-                .map(|i| held.swap_remove(i).1)
-                .unwrap_or_default();
+                .map_or_default(|i| held.swap_remove(i).1);
             MemoryFileState {
                 file,
                 bytes: bytes(&entries),
@@ -1309,8 +1308,7 @@ impl Demo {
     #[must_use]
     pub(super) fn memory_tab(&self) -> crate::board_memory::MemoryTab {
         self.opened()
-            .map(crate::board_memory::MemoryTab::over)
-            .unwrap_or_default()
+            .map_or_default(crate::board_memory::MemoryTab::over)
     }
 
     fn write_memory(&self, m: &kitchn_core::Memory) -> anyhow::Result<()> {
@@ -1364,12 +1362,11 @@ impl Demo {
                     lines: r.lines,
                 })
             }),
-            feed: extra.map(|e| e.feed.clone()).unwrap_or_default(),
+            feed: extra.map_or_default(|e| e.feed.clone()),
             tab_open: row.state.is_live(),
             mid_turn: row.state == TaskState::Working,
             runs: extra
-                .map(|e| e.running.as_slice())
-                .unwrap_or_default()
+                .map_or_default(|e| e.running.as_slice())
                 .iter()
                 .zip(1..)
                 .map(|((minutes, what), n)| crate::hook::OpenRun {
@@ -1383,7 +1380,7 @@ impl Demo {
             helpers: Vec::new(),
             busy: Vec::new(),
             pr: extra.and_then(|e| e.pr.clone()),
-            commits: extra.map(|e| e.commits.clone()).unwrap_or_default(),
+            commits: extra.map_or_default(|e| e.commits.clone()),
             diff: extra.and_then(|e| e.diff),
             time: None,
         })

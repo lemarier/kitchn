@@ -392,7 +392,7 @@ fn a_new_comment_after_the_question_stops_the_replies() {
         "{}",
         run.stderr
     );
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.gh_writes(), [] as [Value; 0]);
     let q = k
         .questions("shop-sous")
         .first()
@@ -454,7 +454,7 @@ fn a_fix_that_left_the_pull_request_after_the_question_stops_the_replies() {
         "{}",
         run.stderr
     );
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.gh_writes(), [] as [Value; 0]);
 }
 
 #[test]
@@ -470,7 +470,7 @@ fn a_new_point_after_the_question_stops_the_replies() {
     assert_ne!(run.code, Some(0));
     let why = "point 2 was not in the question: nothing posted";
     assert!(run.stderr.contains(why), "{}", run.stderr);
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.gh_writes(), [] as [Value; 0]);
 
     // Settled too, both are asked about again.
     cook.review(&k, &["reject", "2", "--why", "It is freed on drop."]);

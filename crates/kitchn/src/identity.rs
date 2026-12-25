@@ -668,8 +668,7 @@ fn git_settings(id: &CommitIdentity) -> Vec<(&'static str, String)> {
     all.extend(
         id.signing
             .as_ref()
-            .map(crate::signing::git_settings)
-            .unwrap_or_default(),
+            .map_or_default(crate::signing::git_settings),
     );
     all
 }
@@ -773,8 +772,7 @@ fn env_for(cwd: &Path, id: &CommitIdentity) -> TabGit {
     let config = id
         .signing
         .as_ref()
-        .map(crate::signing::git_settings)
-        .unwrap_or_default()
+        .map_or_default(crate::signing::git_settings)
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
@@ -1433,7 +1431,7 @@ mod tests {
             root: home.root().to_path_buf(),
             home,
         };
-        assert!(src.accounts().is_empty());
+        assert_eq!(src.accounts(), [] as [GhAccount; 0]);
         assert_eq!(src.api("acme-a", "user"), None);
         assert_eq!(src.api("acme;id", "user"), None);
     }
@@ -1769,7 +1767,7 @@ mod tests {
                 "c3 docs: rebased · author Acme Dev <dev@acme.test>, committer Other <other@acme.test>",
             ]
         );
-        assert!(foreign_in("", &id(), |_| true).is_empty());
+        assert_eq!(foreign_in("", &id(), |_| true), [] as [Foreign; 0]);
         // Git signs here, and the first has no signature.
         let found = foreign_in(log, &id(), |sha| sha == "a1");
         assert_eq!(
@@ -1962,8 +1960,7 @@ mod tests {
                 .map(|f| {
                     f.line()
                         .split_once(' ')
-                        .map(|(_, l)| l.to_owned())
-                        .unwrap_or_default()
+                        .map_or_default(|(_, l)| l.to_owned())
                 })
                 .collect::<Vec<_>>()
         };

@@ -534,8 +534,7 @@ fn empty_and_recover(k: &Kitchen, cook: &Cook, trash: &std::path::Path, head: &s
     );
     let name = trash
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let preview = k
         .kitchn(&["dishwash", "--empty"])
         .ok("kitchn dishwash --empty");

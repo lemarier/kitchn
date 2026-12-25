@@ -303,8 +303,7 @@ fn a_line_rex_refused_is_reported_and_not_typed_again() {
     let refusing = rex(tmp.path(), "  send-key*enter) exit 1 ;;");
     let err = compact(&home, &refusing, &sous, 60)
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("it may stand unsent in the prompt"), "{err}");
     let again = rex(tmp.path(), "");
     assert_eq!(ok(compact(&home, &again, &sous, 60)), Some(Wait::Asked));

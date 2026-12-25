@@ -1014,8 +1014,7 @@ fn row(home: &Home, job: &Job, st: Option<JobState>, now: u64, quiet_after: Opti
         id: job.id,
         owner: job.owner.to_string(),
         project: owner_root(home, &job.owner)
-            .map(|r| crate::workspace::project_of(home, &r))
-            .unwrap_or_default(),
+            .map_or_default(|r| crate::workspace::project_of(home, &r)),
         name: job.name.clone(),
         // Records from before kitchn redacted them show none either.
         command: kitchn_core::redact(&job.command.join(" ")).into_owned(),
@@ -1762,7 +1761,7 @@ fn listing(home: &Home, json: bool) -> Result<String> {
             r.owner,
             r.name,
             if r.quiet { "  (quiet)" } else { "" },
-            r.progress.map(progress_text).unwrap_or_default(),
+            r.progress.map_or_default(progress_text),
             r.started_at
         );
         if let Some(line) = &r.last_line {
@@ -1781,8 +1780,7 @@ fn listing(home: &Home, json: bool) -> Result<String> {
 fn progress_text(p: Progress) -> String {
     let left = p
         .eta_secs
-        .map(|s| format!(", ~{} left", span(s)))
-        .unwrap_or_default();
+        .map_or_default(|s| format!(", ~{} left", span(s)));
     format!("  {}/{}{left}", p.count.done, p.count.total)
 }
 
@@ -3220,7 +3218,7 @@ mod tests {
         assert!(rows.iter().all(|r| r.project == "shop"), "{rows:?}");
         assert_eq!(rows.get(2).and_then(|r| r.exit), Some(0));
         assert_eq!(super::rows(&home, Some("shop")).0.len(), 3);
-        assert!(super::rows(&home, Some("other")).0.is_empty());
+        assert_eq!(super::rows(&home, Some("other")).0, [] as [JobRow; 0]);
     }
 
     #[test]

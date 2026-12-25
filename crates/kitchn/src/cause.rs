@@ -327,15 +327,12 @@ pub fn printed(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> String {
     if !text.trim().is_empty() {
         return text;
     }
-    meta.block
-        .as_ref()
-        .map(|b: &BlockId| {
-            rex.screen_tail(b, SCREEN_LINES)
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
+    meta.block.as_ref().map_or_default(|b: &BlockId| {
+        rex.screen_tail(b, SCREEN_LINES)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    })
 }
 
 #[cfg(test)]

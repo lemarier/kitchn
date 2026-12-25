@@ -65,14 +65,11 @@ fn writes(k: &Kitchen) -> Vec<Vec<String>> {
     k.gh_writes()
         .iter()
         .map(|w| {
-            w["argv"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
+            w["argv"].as_array().map_or_default(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
         })
         .collect()
 }
@@ -301,7 +298,7 @@ fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
     let text = asked[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("\"Add the CSV export\""), "{text}");
     assert!(!text.contains("Link the export"), "{text}");
-    assert!(writes(&k).is_empty());
+    assert_eq!(writes(&k), [] as [Vec<String>; 0]);
 
     owner_answers(&k, &id, "1", "do all of it");
     k.kitchn_as(&id, &["plan", "issues", &id, "--create"])

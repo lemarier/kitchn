@@ -378,7 +378,7 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
         before,
         "the unnumbered relay typed into the sous pane"
     );
-    assert!(open().is_empty());
+    assert_eq!(open(), [] as [u32; 0]);
     let answered = k.questions("shop-sous");
     let by: Vec<(&str, &str)> = answered
         .iter()

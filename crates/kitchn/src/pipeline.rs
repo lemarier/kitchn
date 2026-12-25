@@ -87,13 +87,12 @@ pub fn checks_line(job: &Job, state: JobState, last: Option<&str>) -> String {
     let last = last
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(|l| {
+        .map_or_default(|l| {
             format!(
                 "; last line: {}",
                 crate::board_detail::clip(&kitchn_core::redact(l), LINE_CHARS)
             )
-        })
-        .unwrap_or_default();
+        });
     let log = job.log.display();
     match state {
         JobState::Ended(EndedBy::Exit) => format!("{what} passed (exit 0). Log: {log}."),

@@ -65,7 +65,7 @@ fn asking(k: &Kitchen) -> (String, String) {
 
 /// What was typed into `block`.
 fn typed(k: &Kitchen, block: &str) -> String {
-    k.pane(block).map(|p| p.input()).unwrap_or_default()
+    k.pane(block).map_or_default(|p| p.input())
 }
 
 /// The sous-chef's pane.

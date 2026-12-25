@@ -85,7 +85,7 @@ fn an_inspected_branch_lands_through_the_pass() {
     );
     let dry = k.kitchn(&["land", &id, "--dry-run"]);
     assert_eq!(dry.code, Some(1), "a refused dry run fails: {}", dry.stderr);
-    assert!(pass_runs(&k).is_empty());
+    assert_eq!(pass_runs(&k), [] as [Value; 0]);
 
     // An inspection records nothing: only the sous-chef says it was reviewed.
     let insp = k.kitchn_as(&id, &["inspect", &id]).ok("kitchn inspect");

@@ -592,8 +592,7 @@ fn second_read(
         text: quoted(&text),
         posted: review
             .and_then(desk::posted)
-            .map(|p| format!("review {} {}", p.id, p.url).trim_end().to_owned())
-            .unwrap_or_default(),
+            .map_or_default(|p| format!("review {} {}", p.id, p.url).trim_end().to_owned()),
         delta,
     })
 }
@@ -752,8 +751,7 @@ fn review_guide(home: &Home, config: &kitchn_core::Config, repo: &Repo, agent: A
         .projects
         .get(&crate::workspace::project_of(home, &repo.root))
         .and_then(|p| p.review_guide.as_ref())
-        .map(|g| g.instruction(agent))
-        .unwrap_or_default()
+        .map_or_default(|g| g.instruction(agent))
 }
 
 /// Starts the review of change `number` in `repo` at its live head: a
@@ -813,8 +811,7 @@ pub fn start(
         },
         due: opts
             .due
-            .map(|d| desk::due::said(d, crate::util::now_secs()))
-            .unwrap_or_default(),
+            .map_or_default(|d| desk::due::said(d, crate::util::now_secs())),
         guide,
         ask: quoted(&kitchn_core::redact(
             opts.note.as_deref().unwrap_or_default(),
@@ -886,8 +883,7 @@ mod tests {
     fn a_request_picked_from_another_repository_is_refused() {
         let err = same_repo("acme/app", Some("acme/other"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.starts_with("origin resolves to acme/app, not acme/other"),
             "{err}"

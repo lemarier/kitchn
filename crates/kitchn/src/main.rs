@@ -2732,8 +2732,7 @@ mod tests {
         // The usage says the reason is required, as kitchn enforces.
         let usage = Cli::try_parse_from(["kitchn", "done", "--help"])
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             usage.contains("Usage: kitchn done <TASK> <WHY>..."),
             "{usage}"

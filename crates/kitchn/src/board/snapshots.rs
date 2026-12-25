@@ -316,8 +316,7 @@ fn on_a_phone_the_key_bar_shows_each_entry_whole_once_where_it_is_tapped() {
         for (r, row) in rows.iter().enumerate() {
             let line: Vec<String> = frame
                 .get(top + r)
-                .map(|l| l.chars().map(String::from).collect())
-                .unwrap_or_default();
+                .map_or_default(|l| l.chars().map(String::from).collect());
             let mut x = 1;
             for k in row {
                 let entry: Vec<char> = k.to_string().chars().collect();

@@ -836,7 +836,7 @@ echo "$who"
     }
 
     fn refusal(r: Result<()>) -> String {
-        r.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        r.err().map_or_default(|e| format!("{e:#}"))
     }
 
     #[test]

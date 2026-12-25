@@ -385,7 +385,7 @@ fn a_project_folder_that_leads_to_another_house_is_refused_untouched() {
             hand_next(&home, &rex).err(),
             crate::todo::mark_handed(&home, "shop", id(1), STARTED).err(),
         ] {
-            let err = err.map(|e| format!("{e:#}")).unwrap_or_default();
+            let err = err.map_or_default(|e| format!("{e:#}"));
             assert!(err.contains("is a link"), "{err}");
         }
         assert_eq!(ok(fs::read_to_string(there.join("todos.json"))), list);

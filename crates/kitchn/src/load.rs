@@ -839,7 +839,7 @@ mod tests {
         }))
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(Priority::of(&m), Priority::Normal);
-        assert!(marks(&m).is_empty());
+        assert_eq!(marks(&m), [] as [String; 0]);
         m.extra.insert(PRIORITY.into(), "high".into());
         assert_eq!(Priority::of(&m), Priority::High);
         m.extra.insert(PRIORITY.into(), "urgent".into());

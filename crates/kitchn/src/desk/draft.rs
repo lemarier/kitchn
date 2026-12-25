@@ -602,7 +602,7 @@ mod tests {
             "Verdict: blocked\nFindings:\n1. see file a b.rs:3: x\n2. a.rs:0: y\n3. a.rs:z: w\n",
         );
         assert_eq!(d.event, Event::Comment);
-        assert!(d.comments.is_empty());
+        assert_eq!(d.comments, [] as [Comment; 0]);
         assert_eq!(d.general.len(), 3);
     }
 

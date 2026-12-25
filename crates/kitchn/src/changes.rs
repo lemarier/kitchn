@@ -712,26 +712,24 @@ fn sous_names(home: &Home, report_links: bool) -> Result<Vec<String>> {
             resolved.display()
         );
     }
-    let mut names: Vec<String> = fs::read_dir(&resolved)
-        .map(|dirs| {
-            dirs.filter_map(std::result::Result::ok)
-                .filter(|d| match d.file_type() {
-                    Ok(t) if t.is_symlink() => {
-                        if report_links {
-                            eprintln!(
-                                "kitchn: {} is a link: not told what's new",
-                                d.path().display()
-                            );
-                        }
-                        false
+    let mut names: Vec<String> = fs::read_dir(&resolved).map_or_default(|dirs| {
+        dirs.filter_map(std::result::Result::ok)
+            .filter(|d| match d.file_type() {
+                Ok(t) if t.is_symlink() => {
+                    if report_links {
+                        eprintln!(
+                            "kitchn: {} is a link: not told what's new",
+                            d.path().display()
+                        );
                     }
-                    Ok(t) => t.is_dir(),
-                    Err(_) => false,
-                })
-                .filter_map(|d| d.file_name().to_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+                    false
+                }
+                Ok(t) => t.is_dir(),
+                Err(_) => false,
+            })
+            .filter_map(|d| d.file_name().to_str().map(str::to_owned))
+            .collect()
+    });
     names.sort();
     Ok(names)
 }
@@ -1101,7 +1099,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         // Its start gives the notes: nothing typed, nothing queued.
         assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (0, Vec::new()));
-        assert!(typed(tmp.path(), "block:1").is_empty());
+        assert_eq!(typed(tmp.path(), "block:1"), [] as [String; 0]);
         assert!(!shop.dir().join("outbox").join("news.0.4.0.json").exists());
         // Once started, it is told.
         shop.save(&SousMeta {
@@ -1616,8 +1614,7 @@ mod tests {
         let _ = announce(&home, &rex, &c, v("0.4.0"), false);
         let retry = crate::test_rex::calls(tmp.path())
             .strip_prefix(first.as_str())
-            .map(str::to_owned)
-            .unwrap_or_default();
+            .map_or_default(str::to_owned);
         assert_eq!(
             retry.matches("send -s block:1 -b block:1 kitchn").count(),
             0,

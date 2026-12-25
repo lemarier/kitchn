@@ -278,7 +278,7 @@ mod tests {
             host_counts(&hosts),
             ["2 on Azure DevOps · az", "1 on git only"]
         );
-        assert!(host_counts(&[]).is_empty());
+        assert_eq!(host_counts(&[]), [] as [String; 0]);
     }
 
     #[test]

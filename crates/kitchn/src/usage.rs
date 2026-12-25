@@ -220,8 +220,7 @@ fn claude_payload_windows(payload: &str, at: u64) -> Vec<Window> {
     serde_json::from_str::<StatusPayload>(payload)
         .ok()
         .and_then(|p| p.rate_limits)
-        .map(|l| l.windows(at))
-        .unwrap_or_default()
+        .map_or_default(|l| l.windows(at))
 }
 
 /// A `claude -p --output-format stream-json` line (the rate-limit kind).
@@ -300,8 +299,7 @@ fn read_claude_file(path: &Path) -> Vec<Window> {
     fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<ClaudeFile>(&t).ok())
-        .map(|f| f.windows)
-        .unwrap_or_default()
+        .map_or_default(|f| f.windows)
 }
 
 /// The saved windows with each of `new` in place of the same limit's,
@@ -547,8 +545,7 @@ pub fn run_status_line() {
     }
     let out = claude_dir()
         .and_then(|d| user_status_command(&d))
-        .map(|c| run_user_line(&c, &payload, USER_LINE_LIMIT, USER_LINE_GRACE))
-        .unwrap_or_default();
+        .map_or_default(|c| run_user_line(&c, &payload, USER_LINE_LIMIT, USER_LINE_GRACE));
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
     let _ = stdout.flush();
@@ -765,7 +762,7 @@ fn shared_codex(home: &Home, sessions: Option<&Path>, now: u64) -> Vec<Window> {
     if let Some(c) = fresh() {
         return c.windows;
     }
-    let windows = sessions.map(read_codex).unwrap_or_default();
+    let windows = sessions.map_or_default(read_codex);
     let _ = share_codex(
         &path,
         &CodexShared {
@@ -1414,9 +1411,12 @@ mod tests {
     #[test]
     fn claude_payload_without_rate_limits_gives_none() {
         let p = r#"{"session_id":"s","model":{"id":"m"},"cost":{"total_cost_usd":1}}"#;
-        assert!(claude_payload_windows(p, NOW).is_empty());
-        assert!(claude_payload_windows(r#"{"rate_limits":{}}"#, NOW).is_empty());
-        assert!(claude_payload_windows("not json", NOW).is_empty());
+        assert_eq!(claude_payload_windows(p, NOW), [] as [Window; 0]);
+        assert_eq!(
+            claude_payload_windows(r#"{"rate_limits":{}}"#, NOW),
+            [] as [Window; 0]
+        );
+        assert_eq!(claude_payload_windows("not json", NOW), [] as [Window; 0]);
         let half = r#"{"rate_limits":{"seven_day":{"used_percentage":2,"resets_at":9}}}"#;
         assert_eq!(
             claude_payload_windows(half, NOW),
@@ -1456,9 +1456,12 @@ mod tests {
         let first = got.first().copied().unwrap_or(w(0, 0.0, 0, 0));
         assert_eq!(first.minutes, SEVEN_DAYS);
         assert!((first.used_percent - 19.0).abs() < 1e-9);
-        assert!(claude_stream_windows(r#"{"type":"assistant","message":{}}"#, NOW).is_empty());
+        assert_eq!(
+            claude_stream_windows(r#"{"type":"assistant","message":{}}"#, NOW),
+            [] as [Window; 0]
+        );
         let no_windows = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#;
-        assert!(claude_stream_windows(no_windows, NOW).is_empty());
+        assert_eq!(claude_stream_windows(no_windows, NOW), [] as [Window; 0]);
     }
 
     #[test]
@@ -1580,16 +1583,22 @@ mod tests {
 
     #[test]
     fn a_failing_or_hanging_user_line_prints_nothing_in_time() {
-        assert!(run_user_line("exit 3", b"{}", ROOM, READ).is_empty());
+        assert_eq!(run_user_line("exit 3", b"{}", ROOM, READ), [] as [u8; 0]);
         assert_eq!(
             run_user_line("echo partial; exit 3", b"{}", ROOM, READ),
             b"partial\n"
         );
         let began = Instant::now();
-        assert!(run_user_line("sleep 30", b"{}", LIMIT, USER_LINE_GRACE).is_empty());
+        assert_eq!(
+            run_user_line("sleep 30", b"{}", LIMIT, USER_LINE_GRACE),
+            [] as [u8; 0]
+        );
         // A command that never reads a payload larger than a pipe holds.
         let big = vec![b'x'; 4 * 1024 * 1024];
-        assert!(run_user_line("sleep 30", &big, LIMIT, USER_LINE_GRACE).is_empty());
+        assert_eq!(
+            run_user_line("sleep 30", &big, LIMIT, USER_LINE_GRACE),
+            [] as [u8; 0]
+        );
         // Far below one child's 30 s, with room for a loaded machine.
         assert!(
             began.elapsed() < Duration::from_secs(10),
@@ -1608,10 +1617,13 @@ mod tests {
             pid_file.display()
         );
         // Long enough for the pipeline to record its pid when loaded.
-        assert!(run_user_line(&cmd, b"{}", Duration::from_secs(5), USER_LINE_GRACE).is_empty());
+        assert_eq!(
+            run_user_line(&cmd, b"{}", Duration::from_secs(5), USER_LINE_GRACE),
+            [] as [u8; 0]
+        );
         let pid = fs::read_to_string(&pid_file).unwrap_or_default();
         let pid = pid.trim();
-        assert!(!pid.is_empty());
+        assert_ne!(pid, "");
         let alive = || {
             Command::new("kill")
                 .args(["-0", pid])
@@ -1674,9 +1686,9 @@ mod tests {
     fn codex_log_without_limits_gives_none() {
         let none = r#"{"timestamp":"2026-12-18T15:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}
 {"timestamp":"2026-12-18T15:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#;
-        assert!(codex_windows(none, 1).is_empty());
-        assert!(codex_windows("", 1).is_empty());
-        assert!(codex_windows("{broken", 1).is_empty());
+        assert_eq!(codex_windows(none, 1), [] as [Window; 0]);
+        assert_eq!(codex_windows("", 1), [] as [Window; 0]);
+        assert_eq!(codex_windows("{broken", 1), [] as [Window; 0]);
     }
 
     #[test]
@@ -1693,7 +1705,7 @@ mod tests {
         );
         let got = read_codex(dir.path());
         assert_eq!(got.len(), 2);
-        assert!(read_codex(&dir.path().join("missing")).is_empty());
+        assert_eq!(read_codex(&dir.path().join("missing")), [] as [Window; 0]);
     }
 
     /// Writes a session log under `sessions/<day>` changed `age` seconds
@@ -1801,8 +1813,11 @@ mod tests {
     #[test]
     fn no_codex_logs_share_no_windows() {
         let (dir, home) = scratch_home();
-        assert!(shared_codex(&home, None, NOW).is_empty());
-        assert!(shared_codex(&home, Some(&dir.path().join("missing")), NOW + 60).is_empty());
+        assert_eq!(shared_codex(&home, None, NOW), [] as [Window; 0]);
+        assert_eq!(
+            shared_codex(&home, Some(&dir.path().join("missing")), NOW + 60),
+            [] as [Window; 0]
+        );
     }
 
     #[test]
@@ -1863,10 +1878,13 @@ mod tests {
         fs::write(&f, ROLLOUT.trim_end()).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(last_codex_windows(&f, 1, 50), whole);
         fs::write(&f, "{\"type\":\"x\"}\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(last_codex_windows(&f, 1, 50).is_empty());
+        assert_eq!(last_codex_windows(&f, 1, 50), [] as [Window; 0]);
         fs::write(&f, "").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(last_codex_windows(&f, 1, 50).is_empty());
-        assert!(last_codex_windows(&dir.path().join("missing"), 1, 50).is_empty());
+        assert_eq!(last_codex_windows(&f, 1, 50), [] as [Window; 0]);
+        assert_eq!(
+            last_codex_windows(&dir.path().join("missing"), 1, 50),
+            [] as [Window; 0]
+        );
     }
 
     fn readings(claude_5h: f64, at: u64) -> Vec<Reading> {

@@ -106,7 +106,7 @@ fn the_fake_gh_refuses_a_write_to_another_repository() {
         "{}",
         out.stderr
     );
-    assert!(k.gh_writes().is_empty());
+    assert_eq!(k.gh_writes(), [] as [serde_json::Value; 0]);
     k.shell("gh issue create -R github.com/acme/shop --title t --body b")
         .ok("a write to the fixture's repository");
     assert_eq!(k.gh_writes().len(), 1);

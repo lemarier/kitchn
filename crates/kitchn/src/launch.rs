@@ -1218,8 +1218,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"))
             .discard();
         let left: Vec<_> = std::fs::read_dir(tmp.path())
-            .map(|d| d.filter_map(std::result::Result::ok).collect())
-            .unwrap_or_default();
+            .map_or_default(|d| d.filter_map(std::result::Result::ok).collect());
         assert!(
             left.is_empty(),
             "an earlier fallback must not label this run"
@@ -1244,7 +1243,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let missing = tmp.path().join("review.md");
         let aside = SetAside::new(&[&missing]).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(aside.0.is_empty());
+        assert_eq!(aside.0, [] as [(PathBuf, PathBuf); 0]);
         aside.restore();
         assert!(!missing.exists());
     }

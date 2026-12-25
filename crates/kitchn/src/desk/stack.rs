@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn an_empty_or_repeated_list_and_a_cycle_still_end() {
-        assert!(bottom_first(&[], |_| None).is_empty());
+        assert_eq!(bottom_first(&[], |_| None), [] as [u64; 0]);
         assert_eq!(bottom_first(&[5, 5, 6], |_| None), [5, 6]);
         let cycle = |n| Some(if n == 1 { 2 } else { 1 });
         assert_eq!(bottom_first(&[1, 2], cycle), [2, 1]);

@@ -319,7 +319,7 @@ mod tests {
     fn proc_environ_splits_on_nul() {
         let found = proc_environ(b"HOME=/h\0KR_TASK=shop-sous\0\0");
         assert_eq!(found, env(&["HOME=/h", "KR_TASK=shop-sous"]));
-        assert!(proc_environ(b"").is_empty());
+        assert_eq!(proc_environ(b""), [] as [String; 0]);
     }
 
     #[test]

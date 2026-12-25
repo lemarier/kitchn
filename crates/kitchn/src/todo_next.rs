@@ -95,8 +95,7 @@ fn line(todo: &Todo) -> String {
     let about = todo
         .about
         .as_ref()
-        .map(|a| format!(" (about {a})"))
-        .unwrap_or_default();
+        .map_or_default(|a| format!(" (about {a})"));
     format!(
         "kitchn todo: next on your list, to-do {id}: {}{about}. Do it within your authority; what needs the owner's yes goes through kitchn ask. Tick it once it is done: kitchn todo done {id}",
         todo.text,

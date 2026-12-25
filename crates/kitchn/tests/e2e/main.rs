@@ -32,6 +32,7 @@ mod messages;
 mod new_project;
 mod pr_review;
 mod questions;
+mod queued_work;
 mod ready;
 mod refresh;
 mod release;

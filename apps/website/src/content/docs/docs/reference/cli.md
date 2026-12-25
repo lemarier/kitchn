@@ -392,6 +392,16 @@ kitchn reopen [--say <text>] <task>
 
 `--say` is the first message the reopened cook gets.
 
+### `kitchn cancel`
+
+Drop a command that [waits for room](/docs/reference/settings/) before it
+starts, and say which it was. `kitchn status` lists the ids. One already
+started is refused. You and the sous-chef only.
+
+```sh
+kitchn cancel <queued-id>
+```
+
 ### `kitchn pause`
 
 Pause a cook for load: kitchn waits for a turn boundary, telling a cook that

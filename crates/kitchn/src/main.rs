@@ -403,6 +403,13 @@ enum Command {
         #[arg(long)]
         now: bool,
     },
+    /// Drop a command that waits for room (`queued-…` in kitchn status). One
+    /// already started is refused.
+    Cancel {
+        /// The queued command's id.
+        #[arg(value_name = "QUEUED-ID")]
+        id: String,
+    },
     /// The points of the review on a cook's pull request, from people and
     /// bots: list them, record what became of each, ask to post the replies.
     /// GitHub only.
@@ -1837,6 +1844,7 @@ fn run(mut cli: Cli) -> Result<()> {
 
 fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Cancel { id } => queue::run_cancel(&id),
         cmd @ (Command::Load { .. }
         | Command::Priority { .. }
         | Command::Pause { .. }

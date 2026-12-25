@@ -395,6 +395,7 @@ pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way 
                     held,
                     host,
                     number,
+                    &[],
                     wt,
                     &ready.head,
                 )
@@ -1469,6 +1470,7 @@ mod tests {
         let mut meta = cook(&wt);
         let head = git_in(&wt, &["rev-parse", "dana/feature"]);
         let main = git_in(&wt, &["rev-parse", "main"]);
+        git_in(&wt, &["update-ref", "refs/remotes/origin/main", &main]);
         let ready = Ready {
             head: head.clone(),
             target: "origin/main".into(),

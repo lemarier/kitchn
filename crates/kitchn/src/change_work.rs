@@ -4,7 +4,9 @@
 //! A pull request's head is often not the cook's own commit: the sous-chef
 //! folds the fixups before the push, and a squash merge leaves neither on
 //! the target. So heads are compared by their files (their git trees), not
-//! by their commits.
+//! by their commits. A head that was rebased, or that the target was merged
+//! into, has the target's files too: it holds the work when it contains the
+//! cook's commit, or when that work moved onto its base gives its files.
 
 use std::path::Path;
 use std::process::Command;
@@ -33,14 +35,19 @@ pub fn reason(why: &str) -> String {
     crate::board_detail::clip(&kitchn_core::redact(&plain), REASON_CHARS)
 }
 
-/// How a change request's head compares with a commit.
+/// Whether a change request's head holds a commit's work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Files {
-    /// The same commit, or another one with exactly the same files.
+    /// All of it: the same files, the commit itself in its history, or the
+    /// same change on another base.
     Same,
-    /// Other files.
+    /// Not all of it, as far as git can tell.
     Differ,
 }
+
+/// Origin's branch tips as it lists them now (full ref name, commit), their
+/// objects fetched; empty when the caller did not ask it.
+pub type Tips = [(String, String)];
 
 /// Where a change request stands against a commit of its cook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,11 +58,12 @@ pub struct Standing {
     pub state: ChangeState,
     /// The commit it is at.
     pub head: String,
-    /// How that commit's files compare.
+    /// Whether that commit holds the cook's work.
     pub files: Files,
 }
 
-fn git(wt: &Path, args: &[&str]) -> Result<Option<String>> {
+/// Runs git in `wt`: its exit code and output.
+fn git_code(wt: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
     let out = kitchn_core::child::output(
         Command::new("git")
             .arg("-C")
@@ -65,10 +73,14 @@ fn git(wt: &Path, args: &[&str]) -> Result<Option<String>> {
         GIT_LIMIT,
     )
     .with_context(|| format!("running git {}", args.first().copied().unwrap_or_default()))?;
-    Ok(out
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((out.status.code(), text))
+}
+
+/// What git printed in `wt`; `None` when it failed.
+fn git(wt: &Path, args: &[&str]) -> Result<Option<String>> {
+    let (code, text) = git_code(wt, args)?;
+    Ok((code == Some(0)).then_some(text))
 }
 
 /// The tree of commit `sha`, when `wt`'s repository has it.
@@ -84,10 +96,68 @@ fn tree_of(wt: &Path, sha: &str) -> Result<Option<String>> {
     )
 }
 
-/// How a change request's head `theirs` compares with commit `head` in
-/// `wt`. A head the repository lacks is fetched as `from`, with no ref
-/// written.
-fn compare(theirs: &CommitSha, from: &str, wt: &Path, head: &str) -> Result<Files> {
+/// Whether commit `theirs` has commit `head` in its history.
+fn contains(wt: &Path, theirs: &str, head: &str) -> Result<bool> {
+    match git_code(wt, &["merge-base", "--is-ancestor", head, theirs])?.0 {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        code => bail!("git merge-base exited with {code:?}"),
+    }
+}
+
+/// Whether `head`'s own change since it left origin's `base`, moved to where
+/// `theirs` left it, gives exactly the files `tree` of `theirs`. A conflict
+/// means it does not. `target` is `base`'s tip, a commit or a ref: an older
+/// one can only make a rebased head differ.
+fn same_change(
+    wt: &Path,
+    base: &str,
+    target: &str,
+    theirs: &str,
+    tree: &str,
+    head: &str,
+) -> Result<Files> {
+    let left = |commit: &str| {
+        git(wt, &["merge-base", target, commit])?
+            .with_context(|| format!("git finds no commit it shares with origin/{base}"))
+    };
+    let onto = left(theirs)?;
+    if onto == theirs {
+        // The target has the head itself, by a merge commit: what the change
+        // was is no longer the difference between the two.
+        return Ok(Files::Differ);
+    }
+    let from = format!("--merge-base={}", left(head)?);
+    let (code, moved) = git_code(
+        wt,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &from,
+            &onto,
+            head,
+        ],
+    )?;
+    match code {
+        Some(0) if moved == tree => Ok(Files::Same),
+        Some(0 | 1) => Ok(Files::Differ),
+        code => bail!("git merge-tree exited with {code:?}"),
+    }
+}
+
+/// Whether a change request's head `theirs`, into origin's `base`, holds the
+/// work of commit `head` in `wt`. A head the repository lacks is fetched as
+/// `from`, with no ref written. `base` is where `tips` has it, else where it
+/// was last fetched.
+fn compare(
+    theirs: &CommitSha,
+    from: &str,
+    base: &str,
+    tips: &Tips,
+    wt: &Path,
+    head: &str,
+) -> Result<Files> {
     let theirs = theirs.as_str();
     if theirs == head {
         return Ok(Files::Same);
@@ -112,11 +182,15 @@ fn compare(theirs: &CommitSha, from: &str, wt: &Path, head: &str) -> Result<File
         tree = tree_of(wt, theirs)?;
     }
     let tree = tree.with_context(|| format!("origin did not give its head {theirs}"))?;
-    Ok(if tree == ours {
-        Files::Same
-    } else {
-        Files::Differ
-    })
+    if tree == ours || contains(wt, theirs, head)? {
+        return Ok(Files::Same);
+    }
+    let name = format!("refs/heads/{base}");
+    let target = tips.iter().find(|(tip, _)| *tip == name).map_or_else(
+        || format!("refs/remotes/origin/{base}"),
+        |(_, sha)| sha.clone(),
+    );
+    same_change(wt, base, &target, theirs, &tree, head)
 }
 
 /// The copy of `host`'s repository every reader shares, a minute old at
@@ -129,13 +203,22 @@ pub fn shared(home: &Home, host: &CodeHost) -> Option<Status> {
 
 /// Where pull request `number` stands as `copy` has it; `None` when the copy
 /// does not say.
-fn in_copy(copy: &Status, number: u64, wt: &Path, head: &str) -> Option<Standing> {
-    let change = &copy.pull(number)?.change;
+fn in_copy(copy: &Status, number: u64, tips: &Tips, wt: &Path, head: &str) -> Option<Standing> {
+    let pull = copy.pull(number)?;
+    let change = &pull.change;
     let theirs = CommitSha::new(&change.head).ok()?;
     Some(Standing {
         number,
         state: ChangeState::of_github(&change.state).ok()?,
-        files: compare(&theirs, &format!("refs/pull/{number}/head"), wt, head).ok()?,
+        files: compare(
+            &theirs,
+            &format!("refs/pull/{number}/head"),
+            &pull.base,
+            tips,
+            wt,
+            head,
+        )
+        .ok()?,
         head: theirs.as_str().to_owned(),
     })
 }
@@ -151,22 +234,31 @@ pub fn standing_from(
     settles: impl FnOnce(&Standing) -> bool,
     host: &CodeHost,
     number: u64,
+    tips: &Tips,
     wt: &Path,
     head: &str,
 ) -> Result<Standing> {
-    match copy.and_then(|c| in_copy(c, number, wt, head)) {
+    match copy.and_then(|c| in_copy(c, number, tips, wt, head)) {
         Some(s) if settles(&s) => Ok(s),
-        Some(_) | None => standing(host, number, wt, head),
+        Some(_) | None => standing(host, number, tips, wt, head),
     }
 }
 
 /// Where change request `number` stands against commit `head` in `wt`.
 ///
 /// # Errors
-/// When the code host does not answer, or its head cannot be had.
-pub fn standing(host: &CodeHost, number: u64, wt: &Path, head: &str) -> Result<Standing> {
+/// When the code host does not answer, its head cannot be had, or git cannot
+/// compare the two.
+pub fn standing(
+    host: &CodeHost,
+    number: u64,
+    tips: &Tips,
+    wt: &Path,
+    head: &str,
+) -> Result<Standing> {
     let change = host.change_head(number)?;
-    let files = compare(&change.head, &host.change_ref(&change)?, wt, head)?;
+    let from = host.change_ref(&change)?;
+    let files = compare(&change.head, &from, &change.base_branch, tips, wt, head)?;
     Ok(Standing {
         number,
         state: change.state,
@@ -190,7 +282,7 @@ pub fn of_cook(
     let head = crate::pipeline::branch_head(wt, cook.branch.as_deref())
         .context("its branch names no commit")?;
     let host = crate::ci::host_for(home, cook);
-    standing_from(copy, |_| true, &host, number, wt, &head)
+    standing_from(copy, |_| true, &host, number, &[], wt, &head)
 }
 
 /// The change request of `cook`: the one its record names, else the latest
@@ -385,7 +477,7 @@ mod tests {
         let (wt, head, fold) = folded(tmp.path());
         let refs = sh(&wt, &["for-each-ref"]);
         let host = fake::github(tmp.path(), ChangeState::Merged, &fold, "");
-        let seen = standing(&host, 12, &wt, &head).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let seen = standing(&host, 12, &[], &wt, &head).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert_eq!(
             seen,
             Standing {
@@ -404,18 +496,122 @@ mod tests {
         let (wt, head, fold) = folded(tmp.path());
         let more = commit(&wt, "c.txt", "more");
         let host = fake::github(tmp.path(), ChangeState::Open, &fold, "");
-        let files = |head: &str| standing(&host, 12, &wt, head).ok().map(|s| s.files);
+        let files = |head: &str| standing(&host, 12, &[], &wt, head).ok().map(|s| s.files);
         assert_eq!(files(&more), Some(Files::Differ));
         assert_eq!(files(&head), Some(Files::Same));
         assert_eq!(files(&"0".repeat(40)), None);
         // A head origin does not have either.
         let host = fake::github(tmp.path(), ChangeState::Open, &"1".repeat(40), "");
-        let why = standing(&host, 12, &wt, &head).map_or_else(|e| e.to_string(), |_| String::new());
+        let why =
+            standing(&host, 12, &[], &wt, &head).map_or_else(|e| e.to_string(), |_| String::new());
         assert!(
             why.starts_with("origin did not give its head 1111"),
             "{why}"
         );
-        assert!(standing(&host, 13, &wt, &head).is_err(), "no such change");
+        assert!(
+            standing(&host, 13, &[], &wt, &head).is_err(),
+            "no such change"
+        );
+    }
+
+    /// [`folded`], then main moved on by `file` holding `text`, which the
+    /// cook's checkout fetched, and #12's head is the fold rebased onto it,
+    /// its `b.txt` holding `ours`. Returns the checkout, its head and #12's.
+    fn rebased(
+        dir: &Path,
+        file: &str,
+        text: &str,
+        ours: &str,
+    ) -> (std::path::PathBuf, String, String) {
+        let (wt, head, _) = folded(dir);
+        let sous = dir.join("sous");
+        sh(&sous, &["reset", "-q", "--hard", "origin/main"]);
+        commit(&sous, file, text);
+        sh(&sous, &["push", "-q", "origin", "HEAD:main"]);
+        let theirs = commit(&sous, "b.txt", ours);
+        sh(&sous, &["push", "-qf", "origin", "HEAD:refs/pull/12/head"]);
+        sh(&wt, &["fetch", "-q", "origin"]);
+        (wt, head, theirs)
+    }
+
+    /// How #12, merged at `theirs`, compares with `head`.
+    fn files_at(dir: &Path, wt: &Path, theirs: &str, head: &str) -> Result<Files> {
+        let host = fake::github(dir, ChangeState::Merged, theirs, "");
+        standing(&host, 12, &[], wt, head).map(|s| s.files)
+    }
+
+    #[test]
+    fn a_rebased_head_holds_the_work_until_the_cook_goes_on() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (wt, head, theirs) = rebased(tmp.path(), "m.txt", "main's", "final");
+        let files = |head: &str| files_at(tmp.path(), &wt, &theirs, head).ok();
+        assert_eq!(files(&head), Some(Files::Same));
+        let spaced = commit(&wt, "b.txt", "  final");
+        assert_eq!(files(&spaced), Some(Files::Differ), "only an indent");
+        sh(&wt, &["rm", "-q", "b.txt"]);
+        sh(&wt, &["commit", "-qm", "undo"]);
+        let undone = sh(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(files(&undone), Some(Files::Differ), "its work undone");
+    }
+
+    #[test]
+    fn a_rebase_that_changed_the_work_differs() {
+        // Main took the same new file with other words: a conflict.
+        for (file, text) in [("b.txt", "main's"), ("m.txt", "main's")] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (wt, head, theirs) = rebased(tmp.path(), file, text, "resolved");
+            assert_eq!(
+                files_at(tmp.path(), &wt, &theirs, &head).ok(),
+                Some(Files::Differ),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rebased_head_is_not_compared_without_its_target() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (wt, head, theirs) = rebased(tmp.path(), "m.txt", "main's", "final");
+        sh(&wt, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let why = files_at(tmp.path(), &wt, &theirs, &head)
+            .map_or_else(|e| e.to_string(), |f| format!("{f:?}"));
+        assert!(why.contains("origin/main"), "{why}");
+    }
+
+    #[test]
+    fn a_head_main_was_merged_into_holds_the_work_it_contains() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (wt, head, _) = rebased(tmp.path(), "m.txt", "main's", "final");
+        let sous = tmp.path().join("sous");
+        sh(&wt, &["push", "-q", "origin", "HEAD:refs/heads/cook"]);
+        sh(&sous, &["fetch", "-q", "origin"]);
+        sh(&sous, &["reset", "-q", "--hard", "origin/cook"]);
+        sh(&sous, &["merge", "-q", "--no-edit", "origin/main"]);
+        sh(&sous, &["push", "-qf", "origin", "HEAD:refs/pull/12/head"]);
+        let theirs = sh(&sous, &["rev-parse", "HEAD"]);
+        let files = |head: &str| files_at(tmp.path(), &wt, &theirs, head).ok();
+        assert_eq!(files(&head), Some(Files::Same));
+        let more = commit(&wt, "c.txt", "more");
+        assert_eq!(files(&more), Some(Files::Differ));
+    }
+
+    #[test]
+    fn work_undone_after_a_merge_commit_took_the_change_differs() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (wt, _, theirs) = rebased(tmp.path(), "m.txt", "main's", "final");
+        // The target holds the head itself, so its fork from it is itself.
+        sh(
+            &tmp.path().join("sous"),
+            &["push", "-q", "origin", "HEAD:main"],
+        );
+        sh(&wt, &["fetch", "-q", "origin"]);
+        sh(&wt, &["rm", "-q", "b.txt"]);
+        sh(&wt, &["commit", "-qm", "undo"]);
+        let undone = sh(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            files_at(tmp.path(), &wt, &theirs, &undone).ok(),
+            Some(Files::Differ)
+        );
     }
 
     /// A copy in which #12 is in `state` at `head`.
@@ -442,7 +638,7 @@ mod tests {
         let base = sh(&wt, &["rev-parse", "main~1"]);
         let same = |s: &Standing| s.files == Files::Same;
         let at = |copy: Option<&Status>| {
-            standing_from(copy, same, &host, 12, &wt, &head)
+            standing_from(copy, same, &host, 12, &[], &wt, &head)
                 .map_or_else(|e| unreachable!("{e:#}"), |s| (s.state, s.files))
         };
         let asked = (ChangeState::Merged, Files::Same);

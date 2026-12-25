@@ -59,8 +59,8 @@ pub use pane_server::RexServer;
 pub use question::{
     AskAction, Asking, IncidentRef, Pick, Question, answer, answer_open as answer_open_questions,
     ask, ask_held, claim as claim_answer, delivered as answer_delivered, not_answered,
-    open_questions, questions, questions_checked, record as record_question,
-    record_held as record_question_held,
+    open_questions, questions, questions_checked, read as read_questions,
+    record as record_question, record_held as record_question_held,
 };
 pub use redact::{REDACTED, redact};
 pub use rex::{

@@ -5,7 +5,9 @@
 //! room", in `<home>/queue/<id>.json`, and the watcher's minute
 //! (`kitchn load --confirm`) runs it once there is room, oldest first. A
 //! cook's `--from` file is read as it is queued and its text kept in the
-//! entry: the file may change or go before the cook starts.
+//! entry: the file may change or go before the cook starts. A paused cook
+//! keeps its slot and resumes before anything here starts, and nothing
+//! starts in the minutes after a pause for load ([`crate::pause`]).
 //!
 //! Every start, the queue's and a command's own, reserves its slot under
 //! one lock: the count, the decision and an entry marked starting with the
@@ -358,10 +360,11 @@ fn last_line(home: &Home, id: &str) -> Option<String> {
     Some(crate::watch::redact(line))
 }
 
-/// Agents at work in the house: open tasks with a pane that start or work,
-/// but an inspection a working task asked for (it runs on that task's
-/// slot), plus starts under way whose task is not among them yet. Hold
-/// the admission lock, after [`settle_ended`].
+/// Agent slots taken in the house: open tasks with a pane that start or
+/// work, and paused cooks (each keeps its slot until it resumes), but not an
+/// inspection one of them asked for (it runs on that task's slot), plus
+/// starts under way whose task is not among them yet. Hold the admission
+/// lock, after [`settle_ended`].
 ///
 /// # Errors
 /// When the tasks cannot be listed.
@@ -370,7 +373,7 @@ pub fn active(home: &Home, rex: &impl Rex) -> Result<u16> {
     let live: Vec<&TaskMeta> = open
         .iter()
         .filter(|m| m.block.is_some() && m.done.is_none())
-        .filter(|m| crate::status::at_work(home, m, rex))
+        .filter(|m| crate::pause::comes_back(m).is_some() || crate::status::at_work(home, m, rex))
         .collect();
     let starting = all(home)
         .iter()
@@ -596,6 +599,8 @@ fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<Reserved
     settle_ended(home, read.alive)?;
     let full = if ask.now {
         Ok(())
+    } else if let Some(held) = crate::pause::hold(home, now_secs())? {
+        Err(held)
     } else {
         let sample = (read.sample)();
         room((read.count)()?, read.max, sample.as_ref(), read.threshold)
@@ -842,6 +847,10 @@ pub fn tick(home: &Home, config: &Config, sample: Option<&Sample>) -> Result<()>
     let rex = RexCli::from_env();
     let max = max_agents(config);
     let mut room_now = || {
+        // Tasks that cannot be read start nothing, as below.
+        if let Some(held) = crate::pause::hold(home, now_secs()).unwrap_or(Some(Full::Unknown)) {
+            return Err(held);
+        }
         let n = active(home, &rex).unwrap_or(u16::MAX);
         room(n, max, sample, config.load_threshold_percent)
     };
@@ -1198,6 +1207,50 @@ mod tests {
         assert_eq!(slots.iter().filter(|s| **s).count(), 1, "{slots:?}");
         assert_eq!(waiting(&home).len(), 3);
         assert_eq!(active(&home, &NoRex).unwrap_or_default(), 3);
+    }
+
+    #[test]
+    fn a_paused_cook_keeps_its_slot_and_goes_before_a_new_start() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut cook = task("acme-i7", "cook", None);
+        cook.block = kitchn_core::BlockId::new("block:1").ok();
+        cook.extra.insert(
+            kitchn_core::PAUSED.into(),
+            serde_json::json!({"at": "2026-12-24T14:10:00Z", "why": "load", "auto": true}),
+        );
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(active(&home, &NoRex).unwrap_or_default(), 1);
+        let by = Caller::Owner;
+        let read = Reading {
+            max: 6,
+            threshold: 150,
+            sample: &|| Some(calm()),
+            count: &|| active(&home, &NoRex),
+            alive: &|_| true,
+        };
+        let ask = |now| {
+            let ask = Asking {
+                kind: Kind::Cook,
+                now,
+                by: &by,
+                pid: 7,
+                task_text: None,
+            };
+            reserve(&home, &ask, &read).map_or_else(|e| unreachable!("{e:#}"), |(door, _)| door)
+        };
+        assert_eq!(
+            ask(false),
+            Door::Queue("1 paused cook resumes first".into())
+        );
+        assert_eq!(ask(true), Door::Go, "--now still starts");
+        // Parked, it gives its slot back: only the --now start holds one.
+        cook.extra.insert(
+            crate::lane::PARKED.into(),
+            serde_json::json!({"at": "2026-12-24T15:00:00Z", "why": "later"}),
+        );
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(active(&home, &NoRex).unwrap_or_default(), 1);
     }
 
     #[test]

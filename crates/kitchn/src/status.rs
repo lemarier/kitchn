@@ -271,6 +271,7 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("state".into(), state.to_string().into());
                     obj.insert("cause".into(), cause.into());
+                    obj.insert("short_name".into(), human::event_name(m).into());
                     obj.insert(
                         "output".into(),
                         output_path(&home, m).display().to_string().into(),

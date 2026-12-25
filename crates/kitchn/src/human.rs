@@ -566,8 +566,26 @@ pub fn id_named(meta: &TaskMeta) -> String {
     format!("{} ({})", meta.id, named(meta))
 }
 
-/// A task's title in words: a cook's branch read as words, a plan's goal,
-/// research's question, what an inspection or review looks at.
+/// The longest title of a task, in characters.
+pub const TITLE_CHARS: usize = 80;
+
+/// The title of a task named by free text: the first line of `text` that
+/// says something, redacted, in at most [`TITLE_CHARS`] characters. An
+/// ellipsis ends it when anything was left out; `None` when `text` is blank.
+#[must_use]
+pub fn short_title(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = kitchn_core::redact(lines.next()?);
+    let more = if lines.next().is_some() { "…" } else { "" };
+    Some(crate::board_detail::clip(
+        &format!("{first}{more}"),
+        TITLE_CHARS,
+    ))
+}
+
+/// A task's title in words, as [`short_title`] cuts it: a cook's branch read
+/// as words, a plan's goal, research's question, what an inspection or
+/// review looks at; its id when it has none.
 #[must_use]
 pub fn title(meta: &TaskMeta) -> String {
     let words = match meta.role {
@@ -579,18 +597,32 @@ pub fn title(meta: &TaskMeta) -> String {
         Role::Drafter => meta.extra_str("title").map(|t| format!("issue draft: {t}")),
     };
     words
-        .map(|w| w.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|w| !w.is_empty())
-        .unwrap_or_else(|| meta.role.to_string())
+        .and_then(|w| short_title(&w))
+        .unwrap_or_else(|| meta.id.to_string())
+}
+
+/// What the watcher's events call a task: its kind, then its number or its
+/// [`title`]: `cook #45`, `plan split the onboarding epic`.
+#[must_use]
+pub fn event_name(meta: &TaskMeta) -> String {
+    match (meta.role, meta.issue, meta.pr) {
+        (Role::Cook, Some(n), _) => format!("cook #{n}"),
+        (Role::Cook, None, _) => format!("cook: {}", title(meta)),
+        (Role::Gardener, _, _) => format!("plan {}", title(meta)),
+        (Role::Commis, _, _) => format!("research {}", title(meta)),
+        (Role::Expediter, _, Some(n)) => format!("review #{n}"),
+        (Role::Expediter, _, None) | (Role::Inspector | Role::Drafter, _, _) => title(meta),
+    }
 }
 
 /// A branch read as words: `dana/retry-failed-webhooks` → `retry failed
-/// webhooks`.
+/// webhooks`. Redacted first: a token without its dashes and underscores is
+/// no longer recognised.
 fn branch_title(branch: &str) -> String {
-    branch
+    kitchn_core::redact(branch)
         .rsplit('/')
         .next()
-        .unwrap_or(branch)
+        .unwrap_or_default()
         .replace(['-', '_'], " ")
 }
 
@@ -875,14 +907,110 @@ mod tests {
         }));
         assert_eq!(
             (reference(&plan), title(&plan)),
-            ("shop-plan-1".into(), "split the onboarding epic".into())
+            ("shop-plan-1".into(), "split the…".into())
         );
         let bare = meta(serde_json::json!({
             "id": "shop-c1", "role": "cook", "repo": "acme/shop", "root": "/r", "agent": "codex",
         }));
         assert_eq!(
             (reference(&bare), title(&bare)),
-            ("shop-c1".into(), "cook".into())
+            ("shop-c1".into(), "shop-c1".into())
+        );
+    }
+
+    #[test]
+    fn a_short_title_is_the_first_line_cut_on_a_character() {
+        assert_eq!(
+            short_title("Export  orders as CSV\n").as_deref(),
+            Some("Export orders as CSV"),
+            "nothing left out, no ellipsis"
+        );
+        assert_eq!(
+            short_title("\n \r\n Export orders\r\n\nWith a header row").as_deref(),
+            Some("Export orders…")
+        );
+        let full = "é".repeat(TITLE_CHARS);
+        assert_eq!(short_title(&full).as_deref(), Some(full.as_str()));
+        let cut = format!("{}…", "é".repeat(TITLE_CHARS - 1));
+        assert_eq!(short_title(&format!("{full}é")).as_deref(), Some(&*cut));
+        assert_eq!(
+            short_title(&format!("{full}\nmore")).as_deref(),
+            Some(&*cut)
+        );
+        assert_eq!(short_title(""), None);
+        assert_eq!(short_title(" \n\t\n"), None);
+        // Redacted before the cut, so no part of a token is left.
+        let token = crate::util::fake_github_token();
+        let leak = format!("{} {token}", "x".repeat(TITLE_CHARS - 12));
+        assert!(!short_title(&leak).unwrap_or_default().contains("ghp_"));
+    }
+
+    #[test]
+    fn a_token_in_a_branch_is_redacted_before_it_becomes_words() {
+        let token = crate::util::fake_github_token();
+        for branch in [format!("dana/{token}"), token] {
+            let cook = meta(serde_json::json!({
+                "id": "shop-c1", "role": "cook", "repo": "acme/shop", "root": "/r",
+                "agent": "claude", "branch": branch,
+            }));
+            assert_eq!(title(&cook), "[redacted]");
+            assert_eq!(event_name(&cook), "cook: [redacted]");
+        }
+    }
+
+    #[test]
+    fn events_name_every_kind_of_task_shortly() {
+        let named = |role: &str, extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "id": "shop-t1", "role": role, "repo": "acme/shop", "root": "/r", "agent": "codex",
+            });
+            if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+                m.extend(e.clone());
+            }
+            event_name(&meta(v))
+        };
+        let long = format!("{}\nand more", "word ".repeat(600));
+        let cut = format!("{}word…", "word ".repeat(15));
+        for (role, key, kind) in [
+            ("gardener", "goal", "plan"),
+            ("commis", "question", "research"),
+        ] {
+            assert_eq!(
+                named(role, serde_json::json!({ key: "Split it" })),
+                format!("{kind} Split it")
+            );
+            assert_eq!(
+                named(role, serde_json::json!({ key: long })),
+                format!("{kind} {cut}")
+            );
+            for blank in ["", " \n "] {
+                assert_eq!(
+                    named(role, serde_json::json!({ key: blank })),
+                    format!("{kind} shop-t1")
+                );
+            }
+        }
+        assert_eq!(named("cook", serde_json::json!({"issue": 8})), "cook #8");
+        assert_eq!(
+            named(
+                "cook",
+                serde_json::json!({"branch": "dana/drop-the-header"})
+            ),
+            "cook: drop the header"
+        );
+        assert_eq!(named("cook", serde_json::json!({})), "cook: shop-t1");
+        assert_eq!(
+            named("expediter", serde_json::json!({"pr": 7})),
+            "review #7"
+        );
+        assert_eq!(named("expediter", serde_json::json!({})), "shop-t1");
+        assert_eq!(
+            named("inspector", serde_json::json!({"subject": "shop-i8"})),
+            "inspection of shop-i8"
+        );
+        assert_eq!(
+            named("drafter", serde_json::json!({"title": "Add a till"})),
+            "issue draft: Add a till"
         );
     }
 

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskState, output_path, state_of};
 
 use crate::orders::{Given, Line, Weight};
+use crate::pane_lock::LineLock;
 use crate::screen::Busy;
 use crate::status;
 use crate::util::{Exit, human_kb, now_utc, say};
@@ -80,8 +81,14 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
                 return Err(Exit(10).into());
             }
             Poll::Settled { failed } => {
-                if let Ok(caller) = std::env::var("KR_TASK") {
-                    shown_to(&home, &caller, &ids);
+                let left = limit.map(|l| Duration::from_secs(l).saturating_sub(started.elapsed()));
+                if let Ok(caller) = std::env::var("KR_TASK")
+                    && !shown_to(&home, &caller, &ids, left)?
+                {
+                    eprintln!(
+                        "the result is ready but not yet shown: kitchn is busy with {caller}'s tab; run kitchn wait again"
+                    );
+                    return Err(Exit(124).into());
                 }
                 status::run(
                     false,
@@ -115,11 +122,36 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
 /// Marks each finished inspection in `ids` that `caller`, its cook, asked
 /// for itself as delivered: its `kitchn wait` is about to show the result,
 /// so kitchn never types it into the cook's tab as well. A pipelined one is
-/// left to its delivery, which carries the checks' result.
-fn shown_to(home: &Home, caller: &str, ids: &[TaskId]) {
-    let Ok(lock) = home.lock() else {
-        return;
+/// left to its delivery, which carries the checks' result. False when the
+/// locks were not free within `patience` (none: no limit), so nothing was
+/// marked and the result is not to be shown.
+///
+/// # Errors
+/// When a lock cannot be taken or a mark not saved: a result shown unmarked
+/// would be typed into the cook's tab again. The marks saved before that one
+/// are taken back, as nothing is shown.
+fn shown_to(home: &Home, caller: &str, ids: &[TaskId], patience: Option<Duration>) -> Result<bool> {
+    let Ok(cook) = TaskId::new(caller) else {
+        return Ok(true);
     };
+    let unmarked = "the result is ready but could not be marked as read, so it is not shown";
+    let began = Instant::now();
+    // One being typed into the cook's tab is marked by then.
+    let lines = match patience {
+        None => LineLock::take(home, &cook).map(Some),
+        Some(p) => LineLock::take_within(home, &cook, p),
+    };
+    let Some(_lines) = lines.context(unmarked)? else {
+        return Ok(false);
+    };
+    let house = match patience {
+        None => home.lock().map(Some),
+        Some(p) => home.try_lock(p.saturating_sub(began.elapsed())),
+    };
+    let Some(lock) = house.context(unmarked)? else {
+        return Ok(false);
+    };
+    let mut marked = Vec::new();
     for id in ids {
         let Ok(insp) = home.load(id) else {
             continue;
@@ -131,13 +163,22 @@ fn shown_to(home: &Home, caller: &str, ids: &[TaskId]) {
             && insp.extra_str("delivered_at").is_none();
         if own {
             let at = now_utc();
-            if let Err(e) = home.update_held(&lock, id, |m| {
+            let saved = home.update_held(&lock, id, |m| {
                 m.extra.insert("delivered_at".into(), at.into());
-            }) {
-                eprintln!("kitchn: {id} could not be marked as read: {e}");
+            });
+            if let Err(e) = saved {
+                for id in marked {
+                    if let Err(e) = home.update_held(&lock, id, |m| m.extra.remove("delivered_at"))
+                    {
+                        eprintln!("kitchn: {id} stays marked as read, though not shown: {e}");
+                    }
+                }
+                return Err(e).context(unmarked);
             }
+            marked.push(id);
         }
     }
+    Ok(true)
 }
 
 /// Why a finished inspection its cook asked for itself is not typed into
@@ -231,11 +272,10 @@ fn tell_held(home: &Home, cook: &kitchn_core::TaskMeta, insp: &str) -> Result<()
     Ok(())
 }
 
-/// [`deliver`] in `home`, under the house lock from the first look to the
-/// saved `delivered_at`: a hold either came before it and stops it, or comes
-/// after it was delivered.
+/// [`deliver`] in `home`, under the cook's line lock from the first look to
+/// the saved `delivered_at`: a hold either came before it and stops it, or
+/// comes after it was delivered. The house lock is let go before it is typed.
 fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
-    let lock = home.lock()?;
     let insp = home.load(id)?;
     if insp.role != Role::Inspector {
         bail!("{id} is not an inspection");
@@ -244,6 +284,10 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
         .subject
         .clone()
         .with_context(|| format!("{id} names no subject"))?;
+    let lines = LineLock::take(home, &subject_id)?;
+    let lock = home.lock()?;
+    // As it is now: another kitchn may have delivered it meanwhile.
+    let insp = home.load(id)?;
     let subject = home.load(&subject_id)?;
     if subject.role != Role::Cook {
         return Ok(Delivery::Skipped(format!(
@@ -314,12 +358,13 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
     if !rex.pane_exists(&block)? {
         bail!("{subject_id}'s tab is gone; run kitchn fix {subject_id} instead");
     }
+    drop(lock);
     // New work for the cook, as `kitchn tell` gives it: tidy keeps its tab
     // and it reads working until it reports again.
-    let given = crate::orders::give(home, rex, &lock, &subject, Line::new(Weight::Order, msg))
+    let given = crate::orders::give(home, rex, &lines, &subject, Line::new(Weight::Order, msg))
         .with_context(|| format!("{id} was not typed into {subject_id}'s tab"))?;
     let at = now_utc();
-    home.update_held(&lock, id, |m| {
+    home.update(id, |m| {
         m.extra.insert("delivered_at".into(), at.clone().into());
     })?;
     Ok(match given {
@@ -452,6 +497,8 @@ fn hold_in(
             cook.role
         );
     }
+    // Not while an inspection is typed: it is delivered, or held.
+    let lines = LineLock::take(home, task)?;
     let (cook, ()) = home.update(task, |m| {
         if off {
             m.extra.remove(HELD_AT);
@@ -459,6 +506,7 @@ fn hold_in(
             m.extra.insert(HELD_AT.into(), now_utc().into());
         }
     })?;
+    drop(lines);
     let word = if off {
         "hold lifted"
     } else {
@@ -903,6 +951,39 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_and_the_cooks_own_wait_come_after_an_inspection_being_typed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let cases = format!(
+            "{}\n  *) exit 0 ;;",
+            crate::test_rex::slow_enter(tmp.path())
+        );
+        let rex = crate::test_rex::script(tmp.path(), &cases);
+        let (cook, insp) = cook_and_inspection(&home);
+        let delivered_first = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let delivery = s.spawn(|| deliver_in(&home, &rex, &insp));
+            crate::test_rex::typing(tmp.path());
+            // The house is free, the cook's lines are not: a hold waits.
+            assert!(matches!(home.try_lock(Duration::from_secs(1)), Ok(Some(_))));
+            assert!(LineLock::try_take(&home, &cook).is_ok_and(|l| l.is_none()));
+            let hold = s.spawn(|| {
+                let held = hold_in(&home, &rex, false, &cook).is_ok();
+                delivered_first.store(delivered(&home, &insp), std::sync::atomic::Ordering::SeqCst);
+                held
+            });
+            crate::test_rex::let_go(tmp.path());
+            assert!(matches!(delivery.join(), Ok(Ok(Delivery::Sent(_)))));
+            assert!(hold.join().unwrap_or(false));
+        });
+        assert!(delivered_first.into_inner(), "held before it was marked");
+        assert!(
+            home.load(&cook)
+                .is_ok_and(|m| m.extra_str(HELD_AT).is_some())
+        );
+    }
+
+    #[test]
     fn a_delivery_that_fails_on_lifting_the_hold_still_waits_and_retries() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
@@ -979,21 +1060,114 @@ mod tests {
     }
 
     #[test]
+    fn a_cook_s_own_wait_ends_at_its_limit_while_its_tab_is_busy() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp) = cook_and_inspection(&home);
+        home.update(&insp, |m| {
+            m.extra.insert("requested_by".into(), cook.as_str().into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let shown = |patience: Option<Duration>| {
+            let insp = std::slice::from_ref(&insp);
+            shown_to(&home, cook.as_str(), insp, patience).unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let short = Some(Duration::from_millis(100));
+        let lines = LineLock::take(&home, &cook).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(!shown(Some(Duration::ZERO)));
+        assert!(!shown(short));
+        drop(lines);
+        // So does a busy house.
+        std::thread::scope(|s| {
+            let house = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(!s.spawn(|| shown(short)).join().unwrap_or(true));
+            drop(house);
+        });
+        assert!(!delivered(&home, &insp), "not shown, so still to deliver");
+        // Both free: marked, also with no time left.
+        assert!(shown(Some(Duration::ZERO)));
+        assert!(delivered(&home, &insp));
+    }
+
+    #[test]
+    fn a_cook_s_own_wait_that_cannot_take_the_line_lock_shows_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp) = cook_and_inspection(&home);
+        home.update(&insp, |m| {
+            m.extra.insert("requested_by".into(), cook.as_str().into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let shown = |patience| {
+            shown_to(&home, cook.as_str(), std::slice::from_ref(&insp), patience)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let lines = home.root().join("lines");
+        fs::write(&lines, "not a folder").unwrap_or_else(|e| unreachable!("{e}"));
+        for patience in [None, Some(Duration::from_millis(100))] {
+            let err = shown(patience).err().unwrap_or_default();
+            assert!(err.contains("not shown") && err.contains("lines"), "{err}");
+        }
+        assert!(!delivered(&home, &insp), "still to deliver");
+        // Repaired: shown and marked.
+        fs::remove_file(&lines).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(shown(None), Ok(true));
+        assert!(delivered(&home, &insp));
+    }
+
+    #[test]
+    fn a_cook_s_own_wait_that_cannot_mark_one_inspection_marks_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, first) = cook_and_inspection(&home);
+        let (mut meta, ()) = home
+            .update(&first, |m| {
+                m.extra.insert("requested_by".into(), cook.as_str().into());
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        meta.id = TaskId::new("r-c1-inspect-2").unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let both = [first, meta.id];
+        let [first, second] = &both;
+        let writable = |mode| {
+            fs::set_permissions(home.task_dir(second), fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        writable(0o500);
+        let shown = shown_to(&home, cook.as_str(), &both, None);
+        writable(0o700);
+        assert!(shown.is_err());
+        assert!(!delivered(&home, first) && !delivered(&home, second));
+        // Both can be marked again: shown.
+        assert!(shown_to(&home, cook.as_str(), &both, None).is_ok_and(|shown| shown));
+        assert!(delivered(&home, first) && delivered(&home, second));
+    }
+
+    #[test]
     fn a_cook_s_own_wait_marks_the_inspection_it_showed() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
         let (cook, insp) = cook_and_inspection(&home);
         // One the sous-chef started is delivered as before, never marked.
-        shown_to(&home, cook.as_str(), std::slice::from_ref(&insp));
+        assert!(
+            shown_to(&home, cook.as_str(), std::slice::from_ref(&insp), None)
+                .is_ok_and(|shown| shown)
+        );
         assert!(!delivered(&home, &insp));
         home.update(&insp, |m| {
             m.extra.insert("requested_by".into(), cook.as_str().into());
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
         // Another task's wait shows it to nobody it belongs to.
-        shown_to(&home, "r-c2", std::slice::from_ref(&insp));
+        assert!(
+            shown_to(&home, "r-c2", std::slice::from_ref(&insp), None).is_ok_and(|shown| shown)
+        );
         assert!(!delivered(&home, &insp));
-        shown_to(&home, cook.as_str(), std::slice::from_ref(&insp));
+        assert!(
+            shown_to(&home, cook.as_str(), std::slice::from_ref(&insp), None)
+                .is_ok_and(|shown| shown)
+        );
         assert!(delivered(&home, &insp));
         let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
         result_written(&home, &insp, OWN_GRACE + Duration::from_secs(10));

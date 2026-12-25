@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::keepalive::SousLock;
 use crate::orders::{Given, Line, Turn, Weight};
 use crate::outbox::{Key, Sender};
+use crate::pane_lock::LineLock;
 use crate::screen::{Busy, Look};
 use crate::sous::{Delivery, Sous};
 
@@ -837,11 +838,9 @@ fn send_to_task(
     {
         crate::orders::await_prompt(rex, &block)?;
     }
-    // Under the house lock, as `kitchn tell`: tidy never closes the pane
-    // between this look and the line.
-    let house = home
-        .lock()
-        .context("the house is busy (another kitchn holds its lock): try again in a moment")?;
+    // Under the task's line lock, as `kitchn tell`: tidy never closes the
+    // pane between this look and the line.
+    let lines = LineLock::take(home, task)?;
     let meta = match home.load(task) {
         Ok(m) => m,
         Err(kitchn_core::Error::NoTask(_)) => bail!("task {task} is gone: nothing to reply into"),
@@ -862,7 +861,7 @@ fn send_to_task(
         message: Some(id.clone()),
         ..Line::new(Weight::News, message.line())
     };
-    let given = match crate::orders::give(home, rex, &house, &meta, line) {
+    let given = match crate::orders::give(home, rex, &lines, &meta, line) {
         Ok(given) => given,
         Err(e) => {
             ledger.remove(&id)?;

@@ -66,6 +66,7 @@ use crate::change_head::ChangeState;
 use crate::change_work::{Files, Standing};
 use crate::code_host::CodeHost;
 use crate::launch::{kitchn_exe, spawn_detached};
+use crate::pane_lock::LineLock;
 use crate::repo::{self, Repo};
 use crate::util::{now_utc, say};
 
@@ -118,6 +119,8 @@ pub enum Keep {
     Locked,
     /// Rex did not answer clearly about its pane.
     Rex(String),
+    /// Another kitchn is giving it a line.
+    Typing,
     /// Its HEAD could not be pinned before the effects.
     Unpinned(String),
     /// Moving the worktree to the trash failed; it is where it was.
@@ -159,6 +162,7 @@ impl fmt::Display for Keep {
             Self::Changed(what) => write!(f, "{what} changed since it was judged"),
             Self::Locked => f.write_str("git has the worktree locked (git worktree unlock)"),
             Self::Rex(why) => write!(f, "Rex did not answer clearly about its pane: {why}"),
+            Self::Typing => f.write_str("another kitchn is giving it a line"),
             Self::Unpinned(why) => write!(f, "could not pin its HEAD: {why}"),
             Self::NotMoved(why) => write!(f, "could not move the worktree to the trash: {why}"),
             Self::Job(why) => f.write_str(why),
@@ -1479,6 +1483,12 @@ fn release(
         }
     } else {
         None
+    };
+    // From the last look to the release: no line is typed into its pane.
+    let _lines = match LineLock::try_take(home, id) {
+        Ok(Some(lines)) => lines,
+        Ok(None) => return Ok(Outcome::Kept(Keep::Typing)),
+        Err(e) => return unknown("holding its lines", &format!("{e:#}")),
     };
     match final_check(home, rex, planned, removal.as_ref()) {
         Ok(None) => {}
@@ -4064,6 +4074,21 @@ mod tests {
         assert_eq!(kept, Outcome::Kept(Keep::Unshared(1)));
         assert!(k.wt.is_dir());
         assert!(!calls(&k.dir).contains("block close"));
+    }
+
+    #[test]
+    fn a_task_being_given_a_line_is_kept_until_it_is_typed() {
+        let k = kitchen();
+        let rex = fake_rex(&k.dir, 0, 0);
+        let lines =
+            LineLock::take(&k.home, &task_id("r-c1")).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(out.contains("another kitchn is giving it a line"), "{out}");
+        assert!(k.wt.is_dir());
+        assert!(!calls(&k.dir).contains("block close"));
+        drop(lines);
+        let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(out.contains("released r-c1"), "{out}");
     }
 
     #[test]

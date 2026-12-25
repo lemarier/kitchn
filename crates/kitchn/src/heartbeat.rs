@@ -124,7 +124,8 @@ fn beat(
         }
         Step::Escalate if !confirm => println!("would tell the sous-chef {label} is still quiet"),
         Step::Request => {
-            let held = home.lock()?;
+            // Tidy closes no pane under the line.
+            let lines = crate::pane_lock::LineLock::take(home, &meta.id)?;
             let text = format!(
                 "Status check from the sous-chef: nothing from you in {quiet} min. Run kitchn ping \"<one line: where you are>\" --next \"<what you do next>\" now, then carry on. If you are stuck, say so with kitchn ask."
             );
@@ -133,7 +134,7 @@ fn beat(
                 // Not asked, so not counted as asked: the next beat tries.
                 Typed::Busy(_) => return Ok(()),
             }
-            drop(held);
+            drop(lines);
             note(
                 home,
                 meta,

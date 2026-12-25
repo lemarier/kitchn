@@ -7,7 +7,7 @@ use kitchn_core::{BlockId, Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
 
 use crate::message::Waits;
 use crate::orders::{Given, Line, Turn, Weight};
-use crate::pane_lock::PaneLock;
+use crate::pane_lock::{LineLock, PaneLock};
 use crate::screen::{Busy, Typed};
 use crate::steps::{self, Step};
 use crate::util::now_utc;
@@ -390,16 +390,19 @@ fn takes_no_order(meta: &TaskMeta) -> Option<String> {
     ))
 }
 
-/// [`run_tell`] in `home`. Under the house lock, so a dishwash pass never
-/// closes a pane between this order and its own last look at the worker; an
-/// earlier `kitchn done` no longer stands once the worker has new work.
+/// [`run_tell`] in `home`. Under the task's line lock, so neither tidy nor a
+/// dishwash closes its pane under the order, and looked at under the house
+/// lock, so a dishwash pass under way ends first; an earlier `kitchn done` no longer stands once the worker has new work.
 fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<Given> {
     let text = unsigned(&one_line(text)).to_owned();
     if text.is_empty() {
         bail!("an empty order says nothing");
     }
+    let id = TaskId::new(task)?;
+    let lines = LineLock::take(home, &id)?;
     let lock = home.lock()?;
-    let meta = home.load(&TaskId::new(task)?)?;
+    let meta = home.load(&id)?;
+    drop(lock);
     if let Some(why) = takes_no_order(&meta) {
         bail!(why);
     }
@@ -411,7 +414,7 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<Given> {
         bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
     }
     let line = Line::new(Weight::Order, format!("Order from the sous-chef: {text}"));
-    let given = crate::orders::give(home, rex, &lock, &meta, line)?;
+    let given = crate::orders::give(home, rex, &lines, &meta, line)?;
     let said = match &given {
         Given::Typed { .. } => format!("order: {text}"),
         Given::Queued(busy) => format!("order queued ({busy}): {text}"),
@@ -792,7 +795,8 @@ struct Asked<'a> {
 /// [`answer_in`] for a question of the sous-chef `sous`, answered by
 /// `who`: kitchn's own questions are acted on; any other is claimed, its
 /// copy typed into the sous-chef's tab or queued, and marked delivered, in
-/// one hold of the house lock.
+/// one hold of the asker's [`LineLock`]; the house lock is let go while it
+/// is typed.
 fn answer_sous(
     home: &Home,
     rex: &RexCli,
@@ -816,29 +820,39 @@ fn answer_sous(
     } else {
         None
     };
+    let _lines = steps::timed(Step::LineLock, || LineLock::take(home, task))?;
     let held = steps::timed(Step::HouseLock, || home.lock())?;
     let pick = crate::keepalive::pick_others(home, &sous.name, only);
     let answered = steps::timed(Step::Record, || {
         kitchn_core::claim_answer(home, &held, task, pick, text, by.recorded(), &now_utc())
     })?;
+    drop(held);
     steps::resolved(task.as_str(), &answered);
     let qs = numbered(&answered);
     say_recorded(home, task, &answered);
     let line = format!("Answer from {who} ({qs}): {text}");
     let echo = give_echo(home, rex, &sous.name, (task, &answered), &line, echo)?;
-    steps::timed(Step::Record, || {
-        kitchn_core::answer_delivered(home, &held, task, &answered)
-    })?;
+    mark_delivered(home, task, &answered)?;
     say_sous_answered(&qs, text, echo.and_then(Echo::waits).as_deref());
+    Ok(())
+}
+
+/// Marks the answers to `task`'s questions `ns`, typed or queued, delivered.
+fn mark_delivered(home: &Home, task: &TaskId, ns: &[u32]) -> Result<()> {
+    let held = steps::timed(Step::HouseLock, || home.lock())?;
+    steps::timed(Step::Record, || {
+        kitchn_core::answer_delivered(home, &held, task, ns)
+    })?;
     Ok(())
 }
 
 /// [`run_answer`] in `home`, for `caller` (`KR_TASK`). A question whose
 /// answer was delivered is refused first, with its answer, and nothing is
 /// typed. Otherwise the answer is claimed (marked as being delivered),
-/// typed, and marked delivered, all in one hold of the house lock: of two
-/// answers to one question exactly one is delivered, and a delivery that
-/// failed is delivered by the next try.
+/// typed, and marked delivered, all in one hold of the asker's [`LineLock`]:
+/// of two answers to one question exactly one is delivered, and a delivery
+/// that failed is delivered by the next try. The house lock is held only to
+/// claim it and to mark it.
 fn answer_in(
     home: &Home,
     rex: &RexCli,
@@ -880,7 +894,7 @@ fn answer_in(
         };
         return answer_sous(home, rex, &sous, &asked, &who);
     }
-    let mut meta = home.load(&task)?;
+    let meta = home.load(&task)?;
     let block = meta.block.clone().context("the task has no tab")?;
     if !steps::timed(Step::Pane, || rex.pane_exists(&block))? {
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
@@ -892,10 +906,7 @@ fn answer_in(
     if in_dialog.is_none() {
         steps::timed(Step::Prompt, || crate::orders::await_prompt(rex, &block))?;
     }
-    let held = steps::timed(Step::HouseLock, || home.lock())?;
-    let pick = steps::timed(Step::Check, || {
-        pick_under_lock(home, &held, &meta, only, caller, by)
-    })?;
+    let lines = steps::timed(Step::LineLock, || LineLock::take(home, &task))?;
     // The dialog stays as read until its keys are pressed.
     let pane = in_dialog
         .map(|_| {
@@ -904,6 +915,11 @@ fn answer_in(
             })
         })
         .transpose()?;
+    let held = steps::timed(Step::HouseLock, || home.lock())?;
+    let mut meta = still_in(home, &task, &block)?;
+    let pick = steps::timed(Step::Check, || {
+        pick_under_lock(home, &held, &meta, only, caller, by)
+    })?;
     // Read, and refused, before anything is recorded.
     let plan = in_dialog
         .map(|q| crate::dialog::plan_answer(rex, &meta, q, &text))
@@ -919,6 +935,7 @@ fn answer_in(
             &now_utc(),
         )
     })?;
+    drop(held);
     steps::resolved(task.as_str(), &answered);
     let qs = numbered(&answered);
     say_recorded(home, &task, &answered);
@@ -932,7 +949,7 @@ fn answer_in(
                 answers: answered.first().copied(),
                 ..Line::new(Weight::News, format!("{heading}: {text}"))
             };
-            crate::orders::give(home, rex, &held, &meta, line).map(|g| {
+            crate::orders::give(home, rex, &lines, &meta, line).map(|g| {
                 given = Some(g);
                 None
             })
@@ -940,18 +957,26 @@ fn answer_in(
     })
     .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
     drop(pane);
-    steps::timed(Step::Record, || {
-        kitchn_core::answer_delivered(home, &held, &task, &answered)
-    })?;
-    drop(held);
+    mark_delivered(home, &task, &answered)?;
+    drop(lines);
     // The order follows its option once the dialog has closed: waited for
-    // without the house lock, and never typed into another dialog.
+    // without a lock, and never typed into another dialog.
     if let (Some(order), Some((_, asked))) = (order, &plan) {
         order_after(home, rex, &block, &task, asked, &order, &heading);
     }
     let landing = given.and_then(|g| landing(home, &task, &g));
     say_answered(home, &meta, (&who, by), &qs, &text, landing.as_deref());
     Ok(())
+}
+
+/// `task` as it is now, refused when its tab is no longer `block`: it may
+/// have closed or changed while the locks were awaited.
+fn still_in(home: &Home, task: &TaskId, block: &BlockId) -> Result<TaskMeta> {
+    let meta = home.load(task)?;
+    if meta.block.as_ref() != Some(block) || meta.extra_str("closed_at").is_some() {
+        bail!("{task}'s tab closed or changed meanwhile: answer again");
+    }
+    Ok(meta)
 }
 
 /// The question an answer to `meta`'s questions gives in its agent's own
@@ -1038,9 +1063,9 @@ fn order_after(
     match crate::dialog::closed(rex, block, asked) {
         Ok(crate::dialog::Closing::Closed) => {
             let line = Line::new(Weight::News, format!("{heading}: {order}"));
-            let given = home.lock().map_err(anyhow::Error::from).and_then(|held| {
+            let given = LineLock::take(home, task).and_then(|lines| {
                 let meta = home.load(task)?;
-                crate::orders::give(home, rex, &held, &meta, line)
+                crate::orders::give(home, rex, &lines, &meta, line)
             });
             match given {
                 Ok(given) => {
@@ -2231,6 +2256,69 @@ mod tests {
         assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
         drop(lock);
         assert!(told.join().unwrap_or(false));
+    }
+
+    /// Whether the house lock is free while a line `give` types stands at
+    /// its Enter.
+    fn house_is_free_while(
+        dir: &std::path::Path,
+        home: &Home,
+        give: impl FnOnce() -> bool + Send,
+    ) -> bool {
+        std::thread::scope(|s| {
+            let given = s.spawn(give);
+            crate::test_rex::typing(dir);
+            let free = home.try_lock(std::time::Duration::from_secs(1));
+            let free = free.unwrap_or_else(|e| unreachable!("{e}")).is_some();
+            crate::test_rex::let_go(dir);
+            assert!(given.join().unwrap_or(false), "the line was not given");
+            free
+        })
+    }
+
+    #[test]
+    fn the_house_lock_is_free_while_an_order_is_typed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let meta = marked_cook(&home);
+        let cases = format!(
+            "{}\n  *) exit 0 ;;",
+            crate::test_rex::slow_enter(tmp.path())
+        );
+        let rex = crate::test_rex::script(tmp.path(), &cases);
+        assert!(house_is_free_while(tmp.path(), &home, || {
+            tell_in(&home, &rex, "r-c1", "go").is_ok()
+        }));
+        assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_none()));
+    }
+
+    #[test]
+    fn the_house_lock_is_free_while_an_answer_is_typed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let meta = marked_cook(&home);
+        let asking = kitchn_core::Asking::text("With tax?");
+        kitchn_core::record_question(&home, &meta.id, asking, "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let cases = format!(
+            "{}\n  *) exit 0 ;;",
+            crate::test_rex::slow_enter(tmp.path())
+        );
+        let rex = crate::test_rex::script(tmp.path(), &cases);
+        assert!(house_is_free_while(tmp.path(), &home, || {
+            answer_in(
+                &home,
+                &rex,
+                "r-c1",
+                None,
+                "yes",
+                AnswerBy::SousChef,
+                Some("r-sous"),
+            )
+            .is_ok()
+        }));
+        let kept = kitchn_core::questions(&home, &meta.id);
+        assert_eq!(kept[0].delivered(), Some("yes"));
     }
 
     #[test]

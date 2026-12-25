@@ -403,17 +403,26 @@ fn refresh_with(
 /// # Errors
 /// When the task cannot be read or written.
 pub fn attach(id: &str, pr: u64) -> anyhow::Result<()> {
-    let home = Home::from_env()?;
-    let (meta, ()) = home.update(&id.parse()?, |meta| {
+    attach_in(&Home::from_env()?, &id.parse()?, pr)
+}
+
+/// [`attach`] in `home`, under the task's line lock: an alert about the pull
+/// request it replaces is typed before, or never.
+pub(crate) fn attach_in(home: &Home, id: &kitchn_core::TaskId, pr: u64) -> anyhow::Result<()> {
+    // Only an existing task is given a lock.
+    home.load(id)?;
+    let lines = crate::pane_lock::LineLock::take(home, id)?;
+    let (meta, ()) = home.update(id, |meta| {
         meta.pr = Some(pr);
         for key in ["ci_state", "ci_head", "ci_told", "ci_checked_at"] {
             meta.extra.remove(key);
         }
     })?;
-    let _ = std::fs::remove_file(saved_path(&home, &meta.id));
-    let _ = std::fs::remove_file(legacy_path(&home, &meta.id));
+    let _ = std::fs::remove_file(saved_path(home, &meta.id));
+    let _ = std::fs::remove_file(legacy_path(home, &meta.id));
+    drop(lines);
     note(
-        &home,
+        home,
         &meta,
         ActivityKind::Event,
         &format!("PR #{pr} attached"),

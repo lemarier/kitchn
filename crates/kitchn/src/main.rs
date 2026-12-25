@@ -94,6 +94,7 @@ mod research;
 mod resume;
 mod review;
 mod run_notice;
+mod sandbox;
 mod screen;
 mod setup;
 mod setup_tui;

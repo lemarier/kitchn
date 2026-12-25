@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for /usr/bin/sandbox-exec in tests that are not about the sandbox:
+# drops its options (-p profile, -D name=value) and runs the command.
+while [ "$1" = -p ] || [ "$1" = -D ]; do
+    shift 2
+done
+exec "$@"

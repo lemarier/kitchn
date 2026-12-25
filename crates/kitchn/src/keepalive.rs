@@ -854,7 +854,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, rex) = house_with_open_sous(tmp.path(), "999999999");
         let _watcher =
-            crate::watch::test_kitchn::live_watcher(&home, &crate::build::Build::current());
+            crate::watch::test_kitchn::live_watcher(&home, &crate::test_rex::installed(&home));
         let exe = crate::watch::test_kitchn::stand_in(tmp.path());
         assert!(matches!(house_watcher(&home, &rex, &exe), Ok(true)));
         assert_eq!(crate::test_rex::calls(tmp.path()), "");

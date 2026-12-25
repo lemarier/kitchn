@@ -618,6 +618,7 @@ fn settle(chain: &mut Chain<'_>, onto: &str, alone: bool) -> std::result::Result
             task: &r.cook.id,
             wt: &r.checked.wt,
             env: &policy.env,
+            sandbox: &policy.sandbox,
             until: policy.until,
         };
         let check = |len: usize| {

@@ -1148,7 +1148,7 @@ mod tests {
         fs::write(pidfile(&home), std::process::id().to_string())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(watcher(&home), None);
-        let live = live_watcher(&home, &Build::current());
+        let live = live_watcher(&home, &installed(&home));
         let live_pid = live.id().to_string();
         assert!(matches!(
             watcher(&home),
@@ -1166,7 +1166,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         assert_eq!(watcher(&home), None, "no watch.pid");
-        let live = live_watcher(&home, &Build::current());
+        let live = live_watcher(&home, &installed(&home));
         let live_pid = live.id().to_string();
         assert!(matches!(
             watcher(&home),
@@ -1236,6 +1236,7 @@ mod tests {
     }
 
     use super::test_kitchn::{live_watcher, stand_in, starts};
+    use crate::test_rex::installed;
 
     /// A home whose watch.pid names a dead process, and a stand-in kitchn.
     fn dead_watcher(dir: &std::path::Path) -> (Home, String) {
@@ -1306,7 +1307,7 @@ exec '{exe}' \"$@\"\n"
     fn a_running_watcher_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = dead_watcher(tmp.path());
-        let _old = live_watcher(&home, &Build::current());
+        let _old = live_watcher(&home, &installed(&home));
         assert!(start_with(&home, &exe).is_ok());
         assert!(!starting_file(&home).exists());
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1319,13 +1320,14 @@ exec '{exe}' \"$@\"\n"
         let (home, exe) = dead_watcher(tmp.path());
         let kitchn = tmp.path().join("other").join("kitchn");
         fs::create_dir_all(tmp.path().join("other")).unwrap_or_else(|e| unreachable!("{e}"));
-        crate::test_exe::write(&kitchn, "#!/bin/sh\nread -r _\n");
+        // A file of its own: `ps` must name it `kitchn`.
+        crate::test_exe::write_file(&kitchn, "#!/bin/sh\nread -r _\n");
         let mut starting = Command::new(&kitchn)
             .args(["watch", "--relay"])
             .stdin(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| unreachable!("{e}"));
-        record(&home, starting.id(), &Build::current()).unwrap_or_else(|e| unreachable!("{e}"));
+        record(&home, starting.id(), &installed(&home)).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(start_with(&home, &exe).is_ok());
         assert!(starts(tmp.path(), 0).is_empty(), "nothing started");
         assert!(matches!(starting.try_wait(), Ok(None)), "it goes on");
@@ -1338,7 +1340,7 @@ exec '{exe}' \"$@\"\n"
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = dead_watcher(tmp.path());
         // This test's own process has the pid now; it also has a record.
-        record(&home, std::process::id(), &Build::current())
+        record(&home, std::process::id(), &installed(&home))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(held(&home).ok(), Some(false));
 
@@ -1349,7 +1351,7 @@ exec '{exe}' \"$@\"\n"
             .unwrap_or_default();
         assert!(err.contains("kitchn watch --background"), "{err}");
 
-        record(&home, std::process::id(), &Build::current())
+        record(&home, std::process::id(), &installed(&home))
             .unwrap_or_else(|e| unreachable!("{e}"));
         watching_stand_in(tmp.path(), &home);
         assert!(start_with(&home, &exe).is_ok());
@@ -1400,7 +1402,8 @@ exec '{exe}' \"$@\"\n"
         watching_stand_in(tmp.path(), &home);
         let other = tmp.path().join("other").join("kitchn");
         fs::create_dir_all(tmp.path().join("other")).unwrap_or_else(|e| unreachable!("{e}"));
-        crate::test_exe::write(&other, "#!/bin/sh\nread -r _\n");
+        // A file of its own: `ps` must name it `kitchn`.
+        crate::test_exe::write_file(&other, "#!/bin/sh\nread -r _\n");
         let mut other = Command::new(&other)
             .args(["watch", "--relay"])
             .stdin(Stdio::piped())
@@ -1477,7 +1480,7 @@ exec '{exe}' \"$@\"\n"
         watching_stand_in(tmp.path(), &home);
         fs::write(starting_file(&home), "t").unwrap_or_else(|e| unreachable!("{e}"));
         // A live pid from the start, however slowly the new one claims.
-        record(&home, std::process::id(), &Build::current())
+        record(&home, std::process::id(), &installed(&home))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let mut child = spawn(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
         let err = confirm(&home, &mut child, Duration::from_secs(2), |_, _| {
@@ -1514,7 +1517,8 @@ exec '{exe}' \"$@\"\n"
     fn watching_stand_in(dir: &std::path::Path, home: &Home) {
         let rex = dir.join("watching-rex");
         crate::test_exe::write(&rex, "#!/bin/sh\nwhile :; do sleep 1; done\n");
-        crate::test_exe::write(
+        // A file of its own: an install puts another one at this path.
+        crate::test_exe::write_file(
             &dir.join("kitchn"),
             &format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\necho $$ > '{}'\nexec '{}' do '{}' --all\n",
@@ -1665,7 +1669,8 @@ pub(crate) mod test_kitchn {
     /// and `REX_BLOCK`) to `dir/starts` and exits.
     pub fn stand_in(dir: &Path) -> String {
         let exe = dir.join("kitchn");
-        crate::test_exe::write(
+        // A file of its own: tests put another one at its path.
+        crate::test_exe::write_file(
             &exe,
             &format!(
                 "#!/bin/sh\necho \"$* $KR_HOME ${{REX_BLOCK:-none}}\" >> '{}'\n",

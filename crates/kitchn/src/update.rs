@@ -595,7 +595,7 @@ mod tests {
             ("echo kitchn 0.0.2", "says it is"),
             ("exit 1", "does not run"),
         ] {
-            crate::test_exe::write(&new, &format!("#!/bin/sh\n{body}\n"));
+            crate::test_exe::write_file(&new, &format!("#!/bin/sh\n{body}\n"));
             let refused = said_by(replace(&exe, &new, v("0.0.3")));
             assert!(refused.contains(why), "{refused}");
             assert_eq!(fs::read_to_string(&exe).ok().as_deref(), Some("old"));

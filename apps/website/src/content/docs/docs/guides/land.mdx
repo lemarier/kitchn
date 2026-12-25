@@ -116,8 +116,8 @@ must stay in the house, such as client names. It is empty by default.
 ### 2. Your project's checks
 
 If nothing was refused so far, kitchn checks out the head in a clean
-worktree under the task's folder and runs your checks there, with a
-reduced environment. It uses `just check` when the repository's justfile
+worktree under the task's folder and runs your checks there, in a
+[sandbox](#what-the-checks-can-reach). It uses `just check` when the repository's justfile
 has a `check` recipe. Otherwise it runs the `checkCommand` setting with
 `sh -c`. With neither, the cook does not land:
 
@@ -128,6 +128,23 @@ globally or under projects.<name>)
 ```
 
 A failing command, or one that cannot start, refuses the landing.
+
+#### What the checks can reach
+
+The checks run code a cook wrote, so kitchn puts them in a macOS sandbox:
+
+- They read toolchains and build caches in your home, and nothing else
+  there: no logins, no Keychain.
+- They write to the checkout, build caches and temporary folders.
+- They reach no socket such as ssh-agent, Rex or Docker. The network stays
+  open.
+- They get a short list of variables (`PATH`, `HOME`, `CARGO_HOME`,
+  `RUSTFLAGS` and the like), and not your git or npm settings. A check that
+  needs another variable sets it itself.
+
+The sandbox does not hide what your running programs have in their
+environment, so keep logins in files. When it cannot be applied, nothing
+lands.
 
 When everything about to land changes only documents (`*.md`, `*.mdx`),
 kitchn runs `just check-docs` instead, if the justfile has that recipe. Put

@@ -707,7 +707,7 @@ mod tests {
             nonce: nonce.into(),
             pid,
             at,
-            build: Some(Build::current()),
+            build: Some(crate::test_rex::installed(home)),
         };
         let path = board_beat_path(home, "shop", &block(b)).unwrap_or_else(|| unreachable!());
         write_beat(&path, &beat).unwrap_or_else(|e| unreachable!("{e}"));

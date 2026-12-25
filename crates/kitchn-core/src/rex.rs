@@ -1562,7 +1562,7 @@ mod tests {
             });
             let ran: Vec<_> = (0..10)
                 .map(|n| {
-                    crate::test_exe::write(&bin, &format!("#!/bin/sh\nprintf %s '{n} %s'\n"));
+                    crate::test_exe::write_file(&bin, &format!("#!/bin/sh\nprintf %s '{n} %s'\n"));
                     std::process::Command::new(&bin)
                         .output()
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())

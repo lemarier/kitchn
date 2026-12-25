@@ -1286,7 +1286,7 @@ mod tests {
     fn a_brief_longer_than_any_argument_reaches_the_agent_whole() {
         let (tmp, _home, mut run) = inspection("", Agent::Claude);
         let bin = tmp.path().join("agent");
-        crate::test_exe::write(
+        crate::test_exe::write_file(
             &bin,
             "#!/bin/sh\ncat > \"$0.in\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n",
         );

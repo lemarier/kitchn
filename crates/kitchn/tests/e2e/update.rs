@@ -24,7 +24,7 @@ fn install(k: &Kitchen) -> PathBuf {
 
 /// Puts a copy of `from` at `exe` as an install does: written beside it,
 /// then renamed over it. `cp` writes it, so that no other test's child
-/// holds it open ([`test_exe::write`]).
+/// holds it open ([`test_exe::write_file`]).
 fn copy_over(from: &Path, exe: &Path) {
     let new = exe.with_extension("new");
     let out = output_within(Command::new("cp").arg(from).arg(&new));
@@ -78,7 +78,7 @@ fn release(k: &Kitchen) -> PathBuf {
         } else {
             "exit 1".to_owned()
         };
-        test_exe::write(&folder.join("kitchn"), &format!("#!/bin/sh\n{body}\n"));
+        test_exe::write_file(&folder.join("kitchn"), &format!("#!/bin/sh\n{body}\n"));
         let packed = output_within(
             Command::new("tar")
                 .arg("-C")

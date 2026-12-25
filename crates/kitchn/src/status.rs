@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::human::{self, Cell, Glyph, Look, Table, Tone};
 use crate::lane::Lane;
+use crate::planner::Stand;
 use kitchn_core::{
     Cause, Home, Observation, RexCli, TaskId, TaskMeta, TaskState, output_path, state_of, state_why,
 };
@@ -128,9 +129,10 @@ pub fn steady_state(
     }
 }
 
-/// Whether `meta`'s agent counts as at work: its state is live, or its
-/// pane is only a shell and the watcher has not settled that yet, since Rex
-/// may still bring the agent back ([`doubted`]).
+/// Whether `meta`'s agent counts as at work, and so holds a seat: its state
+/// is live and it is no planner that waits ([`crate::planner`]), or its pane
+/// is only a shell and the watcher has not settled that yet, since Rex may
+/// still bring the agent back ([`doubted`]).
 pub fn at_work(home: &Home, meta: &TaskMeta, rex: &impl kitchn_core::Rex) -> bool {
     let read = kitchn_core::observe_why(home, meta, rex);
     if let Ok(seen) = &read
@@ -139,7 +141,8 @@ pub fn at_work(home: &Home, meta: &TaskMeta, rex: &impl kitchn_core::Rex) -> boo
     {
         return last_settled(home, &meta.id) != Some(TaskState::Failed);
     }
-    steady_state(home, meta, read.map(|seen| seen.state)).is_ok_and(|s| s.is_live())
+    steady_state(home, meta, read.map(|seen| seen.state))
+        .is_ok_and(|s| crate::planner::holds_seat(home, rex, meta, &s))
 }
 
 /// How long a failed look waits for the house lock before it is left to
@@ -267,8 +270,12 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
                 } else {
                     m
                 };
+                let stand = crate::planner::stand(&home, &rex, m, &state);
                 let mut v = serde_json::to_value(m)?;
                 if let Some(obj) = v.as_object_mut() {
+                    if let Some(on) = stand.as_ref().and_then(Stand::waits_for) {
+                        obj.insert("waiting_for".into(), on.to_string().into());
+                    }
                     obj.insert("state".into(), state.to_string().into());
                     obj.insert("cause".into(), cause.into());
                     obj.insert("short_name".into(), human::event_name(m).into());
@@ -341,7 +348,8 @@ fn read_rows(home: &Home, rex: &RexCli, tasks: &[TaskMeta], open: &[TaskMeta]) -
         .iter()
         .map(|meta| {
             let state = steady_state(home, meta, state_of(home, meta, rex))?;
-            let lane = crate::lane::of_task(home, rex, open, meta, &state);
+            let stand = crate::planner::stand(home, rex, meta, &state);
+            let lane = crate::lane::of_task(home, rex, open, meta, &state, stand.as_ref());
             let heard = kitchn_core::recent_activity(home, &meta.id, 1)
                 .pop()
                 .map(|a| a.at)
@@ -353,6 +361,7 @@ fn read_rows(home: &Home, rex: &RexCli, tasks: &[TaskMeta], open: &[TaskMeta]) -
                 state,
                 heard,
                 lane,
+                stand,
             })
         })
         .collect()
@@ -432,6 +441,8 @@ struct Row {
     lane: Lane,
     /// What a finished cook's branch was found ready for.
     ready: Option<crate::ready::ReadyFor>,
+    /// Where a planner whose turn ended stands.
+    stand: Option<Stand>,
 }
 
 /// A group's heading and count in plain `status`. The group is the task's
@@ -460,9 +471,13 @@ fn count(lane: Lane, n: usize) -> String {
     }
 }
 
-/// Where a task stands: the job of its own it waits for, what its finished
-/// branch is ready for, its pull request in review, else its state.
+/// Where a task stands: what a planner waits for, the job of its own it
+/// waits for, what its finished branch is ready for, its pull request in
+/// review, else its state.
 fn stands(r: &Row) -> String {
+    if let Some(stand) = &r.stand {
+        return stand.to_string();
+    }
     let in_review = r.lane == Lane::Settled
         && r.state == TaskState::Done
         && r.meta.role == kitchn_core::Role::Cook
@@ -493,7 +508,11 @@ fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
         Lane::Parked | Lane::Paused => Tone::Dim,
     };
     let mut cells = vec![
-        look.glyph_cell(Glyph::of_state(&r.state)),
+        look.glyph_cell(match &r.stand {
+            Some(Stand::Waiting(_)) => Glyph::Asks,
+            Some(Stand::Working) => Glyph::Working,
+            None => Glyph::of_state(&r.state),
+        }),
         Cell::new(r.meta.id.as_str()),
         Cell::new(human::named(&r.meta)),
         Cell::new(r.meta.agent.to_string()),
@@ -912,6 +931,7 @@ mod tests {
             state,
             heard: Some(heard.into()),
             ready: None,
+            stand: None,
         }
     }
 

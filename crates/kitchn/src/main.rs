@@ -79,6 +79,7 @@ mod pipe;
 mod pipeline;
 mod plan;
 mod plan_issues;
+mod planner;
 mod proc_env;
 mod procs;
 mod push;

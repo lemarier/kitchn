@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::activity::note;
 use crate::hook::{RunStart, run_starts};
+use crate::own_waits::OwnWait;
 use crate::repo::run;
 use crate::util::{now_utc, unix_from_utc};
 
@@ -389,6 +390,45 @@ pub fn pane_work_of(rex: &impl Rex, meta: &TaskMeta) -> Result<Vec<Proc>> {
         bail!("lsof could not read every process");
     }
     Ok(task_work(&m.procs, &m.cwds, root, orphans_in))
+}
+
+/// The work `meta`'s pane runs now, but kitchn's own waits (`kitchn wait`):
+/// what they wait on is judged by itself. An error when Rex or `ps` does
+/// not show the pane's program, whose work is then unknown.
+pub fn own_work_of(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Vec<Proc>> {
+    let pane = match meta.block.as_ref() {
+        Some(block) => rex.pane_process(block)?,
+        None => None,
+    };
+    let root = program_pid(pane).ok_or_else(|| anyhow!("its pane runs no program"))?;
+    let waits: Vec<OwnWait> = crate::own_waits::all(home)?
+        .into_iter()
+        .map(|(_, wait)| wait)
+        .collect();
+    let procs = parse_ps(&ps_all()?);
+    let at = unix_now();
+    if !procs.iter().any(|p| p.pid == root) {
+        bail!("ps does not list its pane's program (pid {root})");
+    }
+    let work = task_work(&procs, &BTreeMap::new(), Some(root), None);
+    Ok(without_waits(&work, &waits, at))
+}
+
+/// `work` without the `waits` in it (read at `at`), what they run
+/// themselves, and the shells that only run them.
+fn without_waits(work: &[Proc], waits: &[OwnWait], at: u64) -> Vec<Proc> {
+    let is_wait = |p: &Proc| waits.iter().any(|w| w.is(p, at));
+    let of_waits: Vec<Vec<&Proc>> = work
+        .iter()
+        .filter(|p| is_wait(p))
+        .map(|p| lineage(p, work))
+        .collect();
+    let runs_a_wait = |p: &Proc| of_waits.iter().flatten().any(|q| q.pid == p.pid);
+    work.iter()
+        .filter(|p| !lineage(p, work).into_iter().any(is_wait))
+        .filter(|p| !(is_shell(p) && runs_a_wait(p)))
+        .cloned()
+        .collect()
 }
 
 /// What runs for a worktree: its tasks' live agents, and the work that
@@ -1448,6 +1488,31 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn kitchn_s_own_waits_are_no_work_but_what_runs_beside_them_is() {
+        let wait = [OwnWait {
+            pid: 301,
+            start: NOW - 60,
+        }];
+        let waiting = vec![
+            proc(300, 200, 60, "/bin/zsh -c eval 'kitchn wait acme-i7'"),
+            proc(301, 300, 60, "kitchn wait acme-i7"),
+            proc(302, 301, 0, "rex block call"),
+        ];
+        assert_eq!(without_waits(&waiting, &wait, NOW), []);
+        assert_eq!(without_waits(&[], &wait, NOW), []);
+        // Not recorded as a wait, or another process with its pid.
+        assert_eq!(without_waits(&waiting, &[], NOW).len(), 3);
+        assert_eq!(without_waits(&waiting, &wait, NOW + 60).len(), 3);
+        let mut busy = waiting;
+        busy.push(proc(303, 300, 60, "just bench"));
+        let left: Vec<u32> = without_waits(&busy, &wait, NOW)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(left, [303]);
     }
 
     #[test]

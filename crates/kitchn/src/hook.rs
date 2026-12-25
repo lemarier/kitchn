@@ -726,7 +726,19 @@ pub fn task_helpers(home: &Home, id: &TaskId) -> Vec<Helper> {
 /// A task's run log (`runs.jsonl`); empty when it has none.
 #[must_use]
 pub fn task_log(home: &Home, id: &TaskId) -> String {
-    fs::read_to_string(home.task_dir(id).join("runs.jsonl")).unwrap_or_default()
+    task_log_checked(home, id).unwrap_or_default()
+}
+
+/// [`task_log`], for a caller that must not take a log it cannot read for
+/// an empty one.
+///
+/// # Errors
+/// When the log is there and cannot be read.
+pub fn task_log_checked(home: &Home, id: &TaskId) -> std::io::Result<String> {
+    match fs::read_to_string(home.task_dir(id).join("runs.jsonl")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    }
 }
 
 /// A task's open runs.

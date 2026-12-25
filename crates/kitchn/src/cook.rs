@@ -66,52 +66,21 @@ impl Order {
         }
     }
 
-    /// From `kitchn cook`'s arguments: the task in a file, else the words given.
-    ///
-    /// # Errors
-    /// When the file cannot be read or the order is empty.
-    pub fn from_cli(what: Option<String>, from: Option<&Path>) -> Result<Self> {
-        let what = match from {
-            Some(path) => fs::read_to_string(path).with_context(|| {
-                format!(
-                    "cannot read the task from {} (check the path given to --from)",
-                    path.display()
-                )
-            })?,
-            None => what.unwrap_or_default(),
-        };
-        Self::parse(&what)
-    }
-
-    /// [`Self::from_cli`] run from `dir`: in a workspace, the repository
+    /// [`Self::parse`] run from `dir`: in a workspace, the repository
     /// comes from `--repo` or a `<repo>: ` prefix, and its checkout is the
     /// folder to cook in.
     ///
     /// # Errors
-    /// As [`Self::from_cli`] and [`crate::workspace::pick`], and when
+    /// As [`Self::parse`] and [`crate::workspace::pick`], and when
     /// `--repo` is not exactly a member's folder name.
-    pub fn in_dir(
-        dir: &Path,
-        repo: Option<&str>,
-        what: Option<String>,
-        from: Option<&Path>,
-    ) -> Result<(PathBuf, Self)> {
+    pub fn in_dir(dir: &Path, repo: Option<&str>, what: &str) -> Result<(PathBuf, Self)> {
         let members = crate::workspace::members(dir);
         if members.is_empty() {
             if repo.is_some() {
                 bail!("--repo is for a workspace (a folder of repositories)");
             }
-            return Ok((dir.to_path_buf(), Self::from_cli(what, from)?));
+            return Ok((dir.to_path_buf(), Self::parse(what)?));
         }
-        let text = match from {
-            Some(path) => fs::read_to_string(path).with_context(|| {
-                format!(
-                    "cannot read the task from {} (check the path given to --from)",
-                    path.display()
-                )
-            })?,
-            None => what.unwrap_or_default(),
-        };
         // --repo names a member exactly: a part of a name could pick another
         // repository (`api` for `api-tools` once `api` is gone).
         if let Some(r) = repo {
@@ -126,7 +95,7 @@ impl Order {
                 );
             }
         }
-        let (checkout, rest) = crate::workspace::pick(&members, repo, text.trim())?;
+        let (checkout, rest) = crate::workspace::pick(&members, repo, what.trim())?;
         Ok((checkout, Self::parse(&rest)?))
     }
 
@@ -162,6 +131,21 @@ impl Order {
             Self::Written(text) => crate::launch::tab_label("cook", text),
         }
     }
+}
+
+/// The task `kitchn cook --from` names, from its file.
+///
+/// # Errors
+/// When the file cannot be read or holds nothing to cook.
+pub fn read_task(path: &Path) -> Result<String> {
+    let text = fs::read_to_string(path).with_context(|| {
+        format!(
+            "cannot read the task from {} (check the path given to --from)",
+            path.display()
+        )
+    })?;
+    Order::parse(&text).with_context(|| format!("no task in {}", path.display()))?;
+    Ok(text)
 }
 
 /// A written task as the brief's issue: its first line as the title.
@@ -816,7 +800,7 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e}"));
         }
         let pick = |repo: &str| {
-            Order::in_dir(tmp.path(), Some(repo), Some("#3".into()), None)
+            Order::in_dir(tmp.path(), Some(repo), "#3")
                 .map(|(dir, order)| (dir.file_name().map(std::borrow::ToOwned::to_owned), order))
         };
         let (dir, order) = pick("api").unwrap_or_else(|e| unreachable!("{e}"));
@@ -839,8 +823,8 @@ mod tests {
             "no repository api in this workspace; --repo takes one of api-tools"
         );
         // Without --repo, a `<repo>: ` prefix still picks by part of a name.
-        let (dir, _) = Order::in_dir(tmp.path(), None, Some("tools: #3".into()), None)
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let (dir, _) =
+            Order::in_dir(tmp.path(), None, "tools: #3").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new("api-tools")));
     }
 

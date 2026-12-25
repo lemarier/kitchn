@@ -6,7 +6,8 @@
 //! with no tracked change, the branch is not published (a pushed branch is
 //! rewritten only with the owner's push), and `git rebase` finishes without
 //! a conflict. Commits that were signed are signed again with the
-//! repository's own identity, or the rebase is undone. A conflict is
+//! repository's own identity, or the rebase is undone; unsigned ones stay
+//! unsigned, whatever git's settings say. A conflict is
 //! aborted, leaving the branch as it was, and handed to the cook as an order.
 
 use std::fmt;
@@ -276,7 +277,7 @@ fn settle(
     }
     let replayed = match starts_after(wt, &head, &target, from) {
         Some(from) => replay_after(wt, &head, from, &target)?,
-        None => replay(wt, &head, &target, Duration::MAX, &[])?,
+        None => replay(wt, &head, &target, Duration::MAX, &[], Sign::AsBefore)?,
     };
     done(replayed.map(|to| Synced::Rebased {
         target,
@@ -301,9 +302,21 @@ fn not_clean(wt: &Path, branch: &str) -> Result<Option<NotSynced>> {
     Ok((!changed.is_empty()).then_some(NotSynced::Dirty))
 }
 
+/// How the commits a rebase makes are signed: git's `commit.gpgsign` never
+/// decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sign {
+    /// All of them when one was signed before; else none.
+    AsBefore,
+    /// All of them.
+    Always,
+    /// None: the result is only looked at.
+    Never,
+}
+
 /// Rebases what is checked out in `wt`, a clean checkout at `head` (on a
-/// branch or detached), onto `target`: the new head. Signed commits are
-/// signed again with the repository's own identity, or the rebase is
+/// branch or detached), onto `target`: the new head, its commits signed as
+/// `sign` says with the repository's own identity, or the rebase is
 /// undone; a conflict is aborted. Either way `wt` is back at `head`. The
 /// rebase is stopped after `limit`, or git's usual limit if that is sooner.
 ///
@@ -316,8 +329,10 @@ pub(crate) fn replay(
     target: &str,
     limit: Duration,
     env: &[(String, String)],
+    sign: Sign,
 ) -> Result<std::result::Result<String, NotSynced>> {
-    replay_with(wt, head, (target, target), limit, env, &["git", "rebase"])
+    let start = ["git", "rebase"];
+    replay_with(wt, head, (target, target), limit, env, sign, &start)
 }
 
 /// [`replay`] of only the commits after `from`, which `head` holds: what is
@@ -333,13 +348,21 @@ fn replay_after(
     target: &str,
 ) -> Result<std::result::Result<String, NotSynced>> {
     let start = ["git", "rebase", "--onto", target];
-    replay_with(wt, head, (from, target), Duration::MAX, &[], &start)
+    let no_limit = Duration::MAX;
+    replay_with(
+        wt,
+        head,
+        (from, target),
+        no_limit,
+        &[],
+        Sign::AsBefore,
+        &start,
+    )
 }
 
 /// [`replay`] that also folds each `fixup!`, `squash!` and `amend!` commit
 /// after `target` into the commit it names. No editor opens, and no other
-/// branch moves, whatever git's settings say. Every commit is made anew, so
-/// one signature among them signs them all.
+/// branch moves, whatever git's settings say. Every commit is made anew.
 ///
 /// # Errors
 /// As [`replay`]'s.
@@ -349,6 +372,7 @@ pub(crate) fn fold(
     target: &str,
     limit: Duration,
     env: &[(String, String)],
+    sign: Sign,
 ) -> Result<std::result::Result<String, NotSynced>> {
     let start = [
         "GIT_SEQUENCE_EDITOR=true",
@@ -361,7 +385,7 @@ pub(crate) fn fold(
         "--empty=drop",
         "--no-update-refs",
     ];
-    replay_with(wt, head, (target, target), limit, env, &start)
+    replay_with(wt, head, (target, target), limit, env, sign, &start)
 }
 
 /// [`replay`] of the commits after `from` onto `target`, the rebase started
@@ -372,19 +396,25 @@ fn replay_with(
     (from, target): (&str, &str),
     limit: Duration,
     env: &[(String, String)],
+    sign: Sign,
     start: &[&str],
 ) -> Result<std::result::Result<String, NotSynced>> {
-    let mut was_signed = false;
-    for c in commits(wt, &format!("{from}..{head}"))? {
-        was_signed |= signed(wt, &c)?;
-    }
+    let signs = match sign {
+        Sign::Always => true,
+        Sign::Never => false,
+        Sign::AsBefore => {
+            let mut was_signed = false;
+            for c in commits(wt, &format!("{from}..{head}"))? {
+                was_signed |= signed(wt, &c)?;
+            }
+            was_signed
+        }
+    };
     let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args: Vec<&str> = env.iter().map(String::as_str).collect();
     args.extend(start);
     args.extend(["--quiet", "--no-autostash"]);
-    if was_signed {
-        args.push("--gpg-sign");
-    }
+    args.push(if signs { "--gpg-sign" } else { "--no-gpg-sign" });
     args.push(from);
     if let Err(e) = run_within("env", &args, Some(wt), limit) {
         let files: Vec<String> =
@@ -403,7 +433,7 @@ fn replay_with(
         }));
     }
     let to = commit(wt, "HEAD")?;
-    if was_signed {
+    if signs {
         for c in commits(wt, &format!("{target}..{to}"))? {
             if !signed(wt, &c)? {
                 git(wt, &["reset", "--quiet", "--keep", head])
@@ -1114,13 +1144,18 @@ mod tests {
             ("/bin/cat", Duration::ZERO),
         ] {
             g(&r, &["config", "gpg.program", signer]);
-            let e = replay(&wt, &head, &target, limit, &[])
+            let e = replay(&wt, &head, &target, limit, &[], Sign::Always)
                 .err()
                 .map(|e| format!("{e:#}"))
                 .unwrap_or_default();
             assert!(e.contains("no file conflicts"), "{signer}: {e}");
             assert_eq!(g(&wt, &["rev-parse", "feat"]), head, "put back");
         }
+        // Unsigned commits stay unsigned: that signer is never asked.
+        let to = replay(&wt, &head, &target, Duration::MAX, &[], Sign::AsBefore)
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!ok(signed(&wt, &to)));
     }
 
     #[test]

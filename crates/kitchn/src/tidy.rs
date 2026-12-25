@@ -401,10 +401,10 @@ fn finished_verdict(
         None,
     )
     .unwrap_or_default();
-    // The report names the head kitchn rebased to land it: still the cook's
-    // own work.
+    // The report names the head its branch was folded, signed or landed
+    // from: still the cook's own work.
     let actual = actual.trim();
-    let named = actual.starts_with(head) || crate::land::landed_from(meta, head, actual);
+    let named = actual.starts_with(head) || crate::land::made_from(meta, wt, head, actual);
     if head.len() < 7 || !named {
         return Ok(Verdict::Keep("commits after its report".into()));
     }

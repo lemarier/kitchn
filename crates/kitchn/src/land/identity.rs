@@ -18,8 +18,19 @@ fn setting(wt: &Path, args: &[&str]) -> Result<String> {
     Ok(git(wt, &[], &args)?.trim().to_owned())
 }
 
-/// What is wrong with the authors, committers and signatures of the commits
-/// `target..head` of `cook`, each naming its commit.
+/// What is asked of the signatures of a branch's commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Signatures {
+    /// Each is signed as the project signs: they are about to be pushed.
+    Required,
+    /// One may be missing: `kitchn fold` signs them all later. One that is
+    /// there is the project's.
+    AtFold,
+}
+
+/// What is wrong with the authors, committers and signatures (as
+/// `signatures` asks) of the commits `target..head` of `cook`, each naming
+/// its commit.
 ///
 /// # Errors
 /// When git's settings or the commits cannot be read.
@@ -29,6 +40,7 @@ pub(super) fn problems(
     cook: &TaskMeta,
     target: &str,
     head: &str,
+    signatures: Signatures,
 ) -> Result<Vec<String>> {
     let project = crate::identity::identity_for(home, wt);
     let (name, email) = match &project {
@@ -50,8 +62,7 @@ pub(super) fn problems(
             .collect();
         (false, unsigned)
     } else {
-        let set = setting(wt, &["--type=bool", "commit.gpgsign"])?;
-        (set == "true", Vec::new())
+        (crate::identity::git_signs(wt)?, Vec::new())
     };
     let who = format!("{name} <{email}>");
     let adopted = Adopted::of(cook)?;
@@ -94,14 +105,26 @@ pub(super) fn problems(
                 short(sha)
             ));
         }
-        if signs && !crate::rebase::signed(wt, sha)? {
+        let signed = crate::rebase::signed(wt, sha)?;
+        if signatures == Signatures::AtFold && !signed {
+            continue;
+        }
+        if signs && !signed {
             out.push(format!(
-                "{} is not signed, and commit.gpgsign is on",
-                short(sha)
+                "{} is not signed, and commit.gpgsign is on: kitchn fold {} signs it",
+                short(sha),
+                cook.id
             ));
         }
         let wrong = unsigned.iter().filter(|(of, _)| sha.starts_with(of));
-        out.extend(wrong.map(|(_, why)| format!("{}: {why}", short(sha))));
+        out.extend(wrong.map(|(_, why)| {
+            let how = if signed {
+                String::new()
+            } else {
+                format!(" (kitchn fold {} signs it)", cook.id)
+            };
+            format!("{}: {why}{how}", short(sha))
+        }));
     }
     Ok(out)
 }
@@ -112,8 +135,19 @@ mod tests {
     use super::*;
 
     fn found(k: &Kit, cook: &TaskMeta) -> Vec<String> {
-        problems(&k.home, &k.wt, cook, &k.remote_main(), &k.head())
-            .unwrap_or_else(|e| unreachable!("{e:#}"))
+        found_as(k, cook, Signatures::Required)
+    }
+
+    fn found_as(k: &Kit, cook: &TaskMeta, signatures: Signatures) -> Vec<String> {
+        problems(
+            &k.home,
+            &k.wt,
+            cook,
+            &k.remote_main(),
+            &k.head(),
+            signatures,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"))
     }
 
     /// Adds a commit by `who`, committed by them too.
@@ -181,6 +215,14 @@ mod tests {
             why.len() == 1 && why[0].starts_with(short(&k.head())),
             "{why:?}"
         );
+        // Before the fold it need not be signed, only made as the project.
+        assert!(found_as(&k, &k.cook, Signatures::AtFold).is_empty());
+        let theirs = commit_as(&k, "a.txt", "dana");
+        let why = found_as(&k, &k.cook, Signatures::AtFold);
+        assert!(
+            why.len() == 2 && why.iter().all(|w| w.starts_with(short(&theirs))),
+            "{why:?}"
+        );
     }
 
     #[test]
@@ -194,7 +236,9 @@ mod tests {
         );
         sh(&k.wt, &["config", "user.email", "t@t"]);
         sh(&k.wt, &["config", "commit.gpgsign", "perhaps"]);
-        assert!(problems(&k.home, &k.wt, &k.cook, &k.remote_main(), &k.head()).is_err());
+        let (main, head) = (k.remote_main(), k.head());
+        let asked = Signatures::Required;
+        assert!(problems(&k.home, &k.wt, &k.cook, &main, &head, asked).is_err());
     }
 
     #[test]

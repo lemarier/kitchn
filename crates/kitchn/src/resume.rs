@@ -54,8 +54,9 @@ const CODEX_PATIENCE: Duration = Duration::from_mins(5);
 
 /// The variables a resumed agent keeps (Rex runs it in a new terminal's
 /// environment): its task, kitchn's home and its `PATH` (the project's `gh`
-/// account wrapper first), git's credential helper for that account, and
-/// kitchn's build limits and Claude's subagent cap
+/// account wrapper first), git's credential helper for that account, that
+/// a worker commits unsigned, and kitchn's build limits and Claude's
+/// subagent cap
 /// ([`crate::launch::CLAUDE_SUBAGENT_CAP`]). Rex keeps a listed variable
 /// only when the agent had it.
 pub const KEPT_ENV: &[&str] = &[
@@ -69,6 +70,7 @@ pub const KEPT_ENV: &[&str] = &[
     "GIT_CONFIG_VALUE_0",
     "GIT_CONFIG_KEY_1",
     "GIT_CONFIG_VALUE_1",
+    crate::identity::UNSIGNED.0,
     "CARGO_BUILD_JOBS",
     "RUST_TEST_THREADS",
     "CARGO_PROFILE_DEV_DEBUG",

@@ -1,5 +1,7 @@
 {% include "parts/no-attribution.md" %}- Author and committer are the clone's configured git identity. Never change
   them, and never pass --author or set user.name or user.email.
+- Commits here are unsigned: kitchn signs them later, outside your tab. Never
+  turn signing on, pass -S, or look for a key.
 - Messages follow Conventional Commits, whatever older history does:
   `<type>(<optional scope>): <subject>`, with type one of feat, fix, docs,
   test, refactor, perf, build, ci, chore, style, revert. The subject is

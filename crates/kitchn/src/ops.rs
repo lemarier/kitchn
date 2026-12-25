@@ -393,11 +393,11 @@ fn pipelined_checks(
         crate::pipeline::checks_line(&job, st, last.as_deref())
     );
     if let Some(inspected) = insp.extra_str(crate::pipeline::INSPECTED_HEAD) {
-        let current = subject
-            .worktree
-            .as_deref()
-            .and_then(|wt| crate::pipeline::branch_head(wt, subject.branch.as_deref()));
-        if let Some(stale) = crate::pipeline::stale_line(&inspected, current.as_deref()) {
+        let wt = subject.worktree.as_deref();
+        let current = wt.and_then(|wt| crate::pipeline::branch_head(wt, subject.branch.as_deref()));
+        let same_files = |a: &str, b: &str| wt.is_some_and(|wt| crate::fix::same_tree(wt, a, b));
+        if let Some(stale) = crate::pipeline::stale_line(&inspected, current.as_deref(), same_files)
+        {
             said.push(' ');
             said.push_str(&stale);
         }

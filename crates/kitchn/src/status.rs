@@ -120,9 +120,47 @@ pub fn steady_state(
     }
 }
 
-/// The task's state as `status --record` reports it, recording the look.
-fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskState, String)> {
+/// How long a failed look waits for the house lock before it is left to
+/// the next one.
+const RECORD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a recorded look saw.
+struct Looked {
+    /// The record it was read from.
+    meta: TaskMeta,
+    seen: Observation,
+    /// The state to report.
+    state: TaskState,
+}
+
+/// Looks at `meta`'s task and records its state and any change of it. A
+/// failure is recorded under the house lock, which `kitchn done` saves its
+/// mark under, on the record as it is then: a task marked done since `meta`
+/// was read is looked at again with its mark. While the lock is busy (a
+/// dishwash) a failure is reported and left to the next look to record.
+fn look(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<Looked> {
     let seen = state_why(home, meta, rex)?;
+    let _house = if seen.state == TaskState::Failed {
+        let house = home.try_lock(RECORD_PATIENCE)?;
+        if meta.done.is_none() {
+            let now = home.load(&meta.id)?;
+            if now.done.is_some() {
+                drop(house);
+                return look(home, rex, &now);
+            }
+        }
+        if house.is_none() {
+            let state = steady_state(home, meta, Ok(TaskState::Failed))?;
+            return Ok(Looked {
+                meta: meta.clone(),
+                seen,
+                state,
+            });
+        }
+        house
+    } else {
+        None
+    };
     let path = home.task_dir(&meta.id).join(OBSERVED);
     // An unreadable record is a first look: it is written again.
     let prev: Option<Observed> = fs::read_to_string(&path)
@@ -138,14 +176,24 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     if let Some(event) = &settled.event {
         crate::activity::note(home, meta, kitchn_core::ActivityKind::Event, event);
     }
+    Ok(Looked {
+        meta: meta.clone(),
+        seen,
+        state: settled.state,
+    })
+}
+
+/// The task's state as `status --record` reports it, recording the look.
+fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskState, String)> {
+    let Looked { meta, seen, state } = look(home, rex, meta)?;
     // A failure is never left silent: retried once, or asked about.
-    crate::incident::follow(home, rex, meta, &seen, &settled.state);
+    crate::incident::follow(home, rex, &meta, &seen, &state);
     // A question in the worker's own dialog reaches its sous-chef.
-    crate::dialog::follow(home, rex, meta, &seen, &settled.state);
-    if settled.state == TaskState::Done {
-        crate::tidy::close_finished_research(home, rex, meta);
+    crate::dialog::follow(home, rex, &meta, &seen, &state);
+    if state == TaskState::Done {
+        crate::tidy::close_finished_research(home, rex, &meta);
     }
-    Ok((settled.state, seen.to_string()))
+    Ok((state, seen.to_string()))
 }
 
 /// Loads the open tasks, or the named ones, with bad records reported on stderr.
@@ -591,6 +639,96 @@ mod tests {
             steady_state(&home, &meta, Ok(TaskState::Working)).ok(),
             Some(TaskState::Working)
         );
+    }
+
+    /// An inspection whose runner ended with exit code 1 after a look
+    /// recorded it working, as a caller loaded it before any mark.
+    fn ended_inspection(home: &Home) -> TaskMeta {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "shop-i7-inspect-1", "role": "inspector", "repo": "acme/shop",
+            "root": "/r", "agent": "codex", "block": "block:1",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let working = Observed {
+            state: TaskState::Working,
+            cause: "runner still running, no result".into(),
+            ..done()
+        };
+        let dir = home.task_dir(&meta.id);
+        fs::write(
+            dir.join(OBSERVED),
+            serde_json::to_string(&working).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join("exit.code"), "1\n").unwrap_or_else(|e| unreachable!("{e}"));
+        meta
+    }
+
+    fn events(home: &Home, id: &TaskId) -> Vec<String> {
+        kitchn_core::recent_activity(home, id, 10)
+            .into_iter()
+            .map(|a| a.text)
+            .collect()
+    }
+
+    #[test]
+    fn a_look_that_loaded_its_task_before_the_done_mark_records_no_failure() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let loaded = ended_inspection(&home);
+        crate::done::mark(&home, &loaded.id, "stopped by hand")
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let looked = look(&home, &rex, &loaded).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(looked.state, TaskState::Done);
+        assert!(looked.meta.done.is_some());
+        // The runner's end stays beside the mark.
+        assert_eq!(looked.seen.to_string(), "exit code 1, marked done");
+        assert_eq!(last_settled(&home, &loaded.id), Some(TaskState::Done));
+        let events = events(&home, &loaded.id);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events.iter().all(|e| !e.contains("failed")), "{events:?}");
+    }
+
+    #[test]
+    fn a_failed_look_at_an_unmarked_task_is_recorded_and_noted() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let meta = ended_inspection(&home);
+        let looked = look(&home, &rex, &meta).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(looked.state, TaskState::Failed);
+        assert_eq!(last_settled(&home, &meta.id), Some(TaskState::Failed));
+        assert_eq!(
+            events(&home, &meta.id),
+            ["state working → failed (exit code 1, no result)"]
+        );
+    }
+
+    #[test]
+    fn a_failed_look_while_the_house_is_busy_is_left_to_the_next_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let meta = ended_inspection(&home);
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let home = &home;
+            scope.spawn(move || {
+                let _house = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+                taken.send(()).unwrap_or_else(|e| unreachable!("{e}"));
+                // Held until the look is over, however long it takes.
+                let _ = released.recv();
+            });
+            is_taken.recv().unwrap_or_else(|e| unreachable!("{e}"));
+            let looked = look(home, &rex, &meta).unwrap_or_else(|e| unreachable!("{e:#}"));
+            assert_eq!(looked.state, TaskState::Failed);
+            assert_eq!(last_settled(home, &meta.id), Some(TaskState::Working));
+            assert!(events(home, &meta.id).is_empty());
+            drop(release);
+        });
     }
 
     #[test]

@@ -41,9 +41,10 @@ The record is tied to what was reviewed:
 - A different target branch needs a new record: `--reviewed <sha> --onto
   <branch>`.
 - If origin's URL changed since, the record no longer holds.
-- At landing time, the branch's tree must equal the reviewed commit's tree.
-  Any change to the content needs a new review. Rewriting commits without
-  changing the content does not.
+- At landing time, the branch must hold the reviewed commit's tree, built on
+  the same commit of the target. Any change to the content needs a new
+  review, and so do the same files on another base. Rewriting commits
+  without changing either does not.
 
 `--reviewed` cannot be combined with `--dry-run` or `--decided`.
 
@@ -65,7 +66,7 @@ already pushed is never folded into. Then it looks at origin and the history,
 without an agent:
 
 - The review is recorded for this target and this origin, and the branch's
-  tree is the reviewed tree.
+  tree is the reviewed tree, on the same base.
 - A branch behind the target is rebased onto it later, so it is refused only
   when its commits are already on origin.
 - Commits already pushed on the cook's branch are not rewritten.

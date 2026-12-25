@@ -882,6 +882,34 @@ fn origin_url(wt: &Path) -> Result<String> {
         .to_owned())
 }
 
+/// Why `head` of `cook`'s branch is not what was reviewed at `reviewed` for
+/// landing on `onto`: its tree is another, or it was built on another commit
+/// of `onto`, so that the same files are other changes. The same tree on the
+/// same base is the reviewed work, folded or reworded since.
+fn unreviewed(
+    cook: &TaskId,
+    wt: &Path,
+    onto: &str,
+    reviewed: &str,
+    head: &str,
+) -> Result<Option<String>> {
+    if commit_of(wt, reviewed)? == head {
+        return Ok(None);
+    }
+    let what = if tree_of(wt, head)? != tree_of(wt, reviewed)? {
+        "the tree"
+    } else if built_on(wt, onto, head)? != built_on(wt, onto, reviewed)? {
+        "the base"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{what} at {} is not the reviewed one ({}): review it again, then kitchn land {cook} --reviewed <sha>",
+        short(head),
+        short(reviewed)
+    )))
+}
+
 /// The branch of origin `cook` lands on: `onto`, else its base.
 fn target_branch(cook: &TaskMeta, onto: Option<&str>) -> Result<String> {
     let onto = match onto {
@@ -1175,15 +1203,8 @@ fn fixed_checks(
     };
 
     let mut refused = Vec::new();
-    if let Some(reviewed) = reviewed
-        && tree_of(&wt, &head)? != tree_of(&wt, reviewed)?
-    {
-        refused.push(format!(
-            "the tree at {} is not the reviewed one ({}): review it again, then kitchn land {} --reviewed <sha>",
-            short(&head),
-            short(reviewed),
-            cook.id
-        ));
+    if let Some(reviewed) = reviewed {
+        refused.extend(unreviewed(&cook.id, &wt, onto, reviewed, &head)?);
     }
     let base = match reviewed {
         Some(_) => cook.extra_str(REVIEWED_BASE),
@@ -2444,6 +2465,34 @@ mod tests {
             sh(&other, &["push", "-q", "origin", "main"]);
             self.remote_main()
         }
+    }
+
+    #[test]
+    fn the_reviewed_files_on_another_base_are_not_the_reviewed_change() {
+        let k = Kit::new();
+        let reviewed = k.head();
+        let theirs = k.main_moves("news.txt", "news\n");
+        sh(&k.wt, &["fetch", "-q", "origin", "main"]);
+        // The same files, now on top of the news: landing takes those out.
+        let tree = format!("{reviewed}^{{tree}}");
+        let on_news = sh(
+            &k.wt,
+            &["commit-tree", &tree, "-p", "origin/main", "-m", GOOD],
+        );
+        sh(&k.wt, &["reset", "-q", "--hard", &on_news]);
+        let why = k.refused();
+        assert!(
+            matches!(why.as_slice(), [w] if w.starts_with("the base at ") && w.contains("review it again")),
+            "{why:?}"
+        );
+        assert_eq!(k.remote_main(), theirs);
+        // The same change reworded, on its own base, is the reviewed one.
+        sh(&k.wt, &["reset", "-q", "--hard", &reviewed]);
+        let reworded = GOOD.replace("basket", "shop's basket");
+        sh(&k.wt, &["commit", "-q", "--amend", "-m", &reworded]);
+        let onto = "main";
+        let same = unreviewed(&k.cook.id, &k.wt, onto, &reviewed, &k.head());
+        assert_eq!(same.unwrap_or_else(|e| unreachable!("{e:#}")), None);
     }
 
     #[test]

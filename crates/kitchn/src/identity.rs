@@ -1777,29 +1777,12 @@ mod tests {
     }
 
     fn sh(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-            .args(args)
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
-            .output()
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        let unsigned = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
+        crate::test_git::run(dir, &[&unsigned, args].concat())
     }
 
     fn commit_as(dir: &Path, who: &CommitIdentity, msg: &str) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let out = crate::test_git::command(dir)
             .args([
                 "-c",
                 "commit.gpgsign=false",
@@ -1918,10 +1901,8 @@ mod tests {
     /// environment a tab would get.
     fn commit_signed(dir: &Path, who: &CommitIdentity, msg: &str) {
         let git = env_for(Path::new("/nonexistent"), who);
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(dir)
-            .args(["commit", "-q", "--allow-empty", "-m", msg])
+        let mut cmd = crate::test_git::command(dir);
+        cmd.args(["commit", "-q", "--allow-empty", "-m", msg])
             .envs(git.env)
             .env("GIT_CONFIG_COUNT", git.config.len().to_string());
         for (n, (k, v)) in git.config.iter().enumerate() {

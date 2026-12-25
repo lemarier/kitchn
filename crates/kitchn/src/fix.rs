@@ -591,6 +591,16 @@ fn compare_heads(wt: &Path, named: &str, head: &str) -> ReportHead {
     }
 }
 
+/// Whether `a` and `b`, full or short hashes, name commits with the same
+/// files in the repository at `wt`: one is the other folded, signed or
+/// reworded.
+pub(crate) fn same_tree(wt: &Path, a: &str, b: &str) -> bool {
+    match compare_heads(wt, a, b) {
+        ReportHead::Same | ReportHead::SameTree => true,
+        ReportHead::Other | ReportHead::Unknown => false,
+    }
+}
+
 /// A previous report kept, and what to say of its head when it was
 /// accepted for having the round head's tree.
 #[derive(Debug)]

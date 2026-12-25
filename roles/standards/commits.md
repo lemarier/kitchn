@@ -4,7 +4,8 @@
 
 - Commit only on your own branch, in your own worktree. Author and committer are
   the clone's configured identity: never pass `--author` or change `user.name`,
-  `user.email` or signing settings.
+  `user.email` or signing settings. A cook's commits are unsigned;
+  `kitchn fold` signs them, outside its tab.
 - Read `git status` and the full diff first. One purpose per commit; stage only
   the intended files or hunks; leave unrelated work alone.
 - A changelog entry goes in the commit of the change it describes. Where the
@@ -23,6 +24,8 @@
 
 ## Pushing and pull requests (sous-chef, with the owner's approval)
 
+- In a project that signs, run `kitchn fold <task>` first: nothing unsigned is
+  pushed.
 - Before pushing, check the commits ahead of the base and their full messages,
   the diff, the remote and the branch name. Push an explicit ref. A rebase that
   needs a force push uses `--force-with-lease` against the head you saw; never

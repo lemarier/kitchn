@@ -143,7 +143,7 @@ fn self_checked(subject: &TaskMeta, report: &str, path: &Path) -> Result<()> {
 }
 
 /// The commit an inspection of a cook reviews: its branch's current head
-/// (full SHA), and the commit its report names when that is another one.
+/// (full SHA), and the commit its report names when that one's files are others.
 /// A report written before the newer commits must not send the inspector
 /// back to findings those commits fixed.
 fn cook_heads(wt: &Path, branch: Option<&str>, report: &str) -> Result<(String, String)> {
@@ -166,6 +166,7 @@ fn cook_heads(wt: &Path, branch: Option<&str>, report: &str) -> Result<(String, 
     }
     let named = crate::tidy::report_head(report)
         .filter(|h| !(h.len() >= 7 && head.starts_with(h)))
+        .filter(|h| !crate::fix::same_tree(wt, h, &head))
         .unwrap_or_default();
     Ok((head, named.to_owned()))
 }
@@ -554,10 +555,9 @@ mod tests {
         git(wt, &["init", "-q", "-b", "feat"]);
         git(wt, &["commit", "-q", "--allow-empty", "-m", "a"]);
         let reported = git(wt, &["rev-parse", "HEAD"]);
-        git(
-            wt,
-            &["commit", "-q", "--allow-empty", "-m", "fix the findings"],
-        );
+        fs::write(wt.join("fix.txt"), "fixed\n").unwrap_or_else(|e| unreachable!("{e}"));
+        git(wt, &["add", "fix.txt"]);
+        git(wt, &["commit", "-q", "-m", "fix the findings"]);
         let head = git(wt, &["rev-parse", "HEAD"]);
         let report = format!("Outcome: done\nHead: {}\n", &reported[..8]);
         let (h, named) =
@@ -571,6 +571,13 @@ mod tests {
         let (_, named) =
             cook_heads(wt, Some("feat"), &current).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(named, "");
+        // Nor does one naming the head this one was folded or signed from.
+        git(wt, &["commit", "-q", "--amend", "-m", "fix: the findings"]);
+        let folded = git(wt, &["rev-parse", "HEAD"]);
+        let (h, named) =
+            cook_heads(wt, Some("feat"), &current).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((h.as_str(), named.as_str()), (folded.as_str(), ""));
+        git(wt, &["reset", "-q", "--hard", &head]);
         let (h, named) = cook_heads(wt, None, "").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!((h.as_str(), named.as_str()), (head.as_str(), ""));
         // A branch that is not there is refused, not inspected at HEAD.

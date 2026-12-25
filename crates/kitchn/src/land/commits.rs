@@ -249,7 +249,14 @@ pub(super) fn check_branch(
         let scratch = Scratch::new(&wt, &home.task_dir(id).join("commit-rebase"), &c.head)?;
         let left = policy.until.saturating_duration_since(Instant::now());
         let who = crate::identity::rewrite_env(home, &scratch.dir);
-        let rebased = crate::rebase::replay(&scratch.dir, &c.head, target, left, &who)?;
+        let rebased = crate::rebase::replay(
+            &scratch.dir,
+            &c.head,
+            target,
+            left,
+            &who,
+            crate::rebase::Sign::Never,
+        )?;
         if let Err(why) = rebased {
             return Ok(Err(vec![format!(
                 "{} is behind origin/{onto} ({}) and does not rebase onto it: {why}",
@@ -654,7 +661,6 @@ mod tests {
         let why = check(&k.cook).err().unwrap_or_default();
         for want in [
             "is by Someone <else@acme.test>, not t <t@t>",
-            "is not signed",
             "not a Conventional Commit",
             "names \"Acme\"",
             "looks like a GitHub token",
@@ -664,7 +670,8 @@ mod tests {
                 "{want}: {why:?}"
             );
         }
-        // Not reviewed yet is no reason, and landing gives the same ones.
+        // Not reviewed nor signed yet is no reason; landing gives the same
+        // ones, and refuses what is not signed.
         let landed = {
             let cook = k
                 .home
@@ -679,7 +686,14 @@ mod tests {
             });
             out.unwrap_or_else(|e| unreachable!("{e:#}"))
         };
-        assert_eq!(landed, Outcome::Refused(why));
+        let Outcome::Refused(landed) = landed else {
+            unreachable!("{landed:?}")
+        };
+        let (unsigned, same): (Vec<_>, Vec<_>) = landed
+            .into_iter()
+            .partition(|w| w.contains("is not signed"));
+        assert_eq!(same, why);
+        assert_eq!(unsigned.len(), 2, "each of its commits: {unsigned:?}");
     }
 
     #[test]

@@ -743,6 +743,14 @@ fn goes_on(home: &Home, id: &TaskId, head: &str, to: Option<ReadyFor>) -> Result
     Ok(())
 }
 
+/// Keeps `m`'s ready marks when kitchn folded and signed the head `from`
+/// they name into `to`: what is ready is the same work.
+pub(crate) fn moved(m: &mut TaskMeta, from: &str, to: &str) {
+    if m.extra_str(READY_HEAD).as_deref() == Some(from) {
+        m.extra.insert(READY_HEAD.into(), to.into());
+    }
+}
+
 /// Clears the marks of a ready head.
 fn clear(m: &mut TaskMeta) {
     for mark in [READY_HEAD, READY_TARGET, READY_FOR] {

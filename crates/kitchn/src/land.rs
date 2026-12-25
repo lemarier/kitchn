@@ -24,6 +24,7 @@ use kitchn_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::land_checks::{self, Commit};
+use crate::rebase::Sign;
 
 mod batch;
 mod commits;
@@ -31,6 +32,10 @@ mod docs;
 mod fold;
 mod identity;
 mod reading;
+mod sign;
+
+use identity::Signatures;
+pub use sign::run as run_fold;
 
 /// The options of `kitchn land`.
 #[derive(Debug, clap::Args)]
@@ -52,9 +57,10 @@ pub struct LandArgs {
     #[arg(long, value_name = "WHY", conflicts_with = "reviewed")]
     pub decided: Option<String>,
     /// Run every check landing runs before the pass on the branch, reviewed
-    /// or not: its commits' authors, signatures, messages, names and
-    /// secrets, whether its fixups fold and it rebases onto the target, and the
-    /// per-commit check. No agent runs, and nothing is pushed.
+    /// or not: its commits' authors, messages, names and secrets, the
+    /// signatures it has (`kitchn fold` adds the others), whether its fixups
+    /// fold and it rebases onto the target, and the per-commit check. No
+    /// agent runs, and nothing is pushed.
     #[arg(long, conflicts_with_all = ["dry_run", "reviewed", "decided"])]
     pub commits: bool,
     /// Every cook of this repository reviewed for `--onto` whose branch is
@@ -306,11 +312,27 @@ fn landed_as(cook: &TaskMeta) -> Option<Landing> {
     serde_json::from_value(cook.extra.get(LANDED)?.clone()).ok()
 }
 
-/// Whether `head` is what kitchn made of `reported` (a full or short hash)
-/// when it landed `cook`: the report still speaks for the branch.
-pub fn landed_from(cook: &TaskMeta, reported: &str, head: &str) -> bool {
-    landed_as(cook)
-        .is_some_and(|l| l.head == head && l.from.is_some_and(|from| from.starts_with(reported)))
+/// Whether `head` holds the work `cook` reported at `reported` (a full or
+/// short hash) in its worktree `wt`: folded, signed or reworded on the same
+/// base ([`compare`]), or what landing made of that. Not when git cannot say.
+pub fn made_from(cook: &TaskMeta, wt: &Path, reported: &str, head: &str) -> bool {
+    let same = |onto: &str, to: &str| matches!(compare(wt, onto, reported, to), Ok(Work::Same));
+    match landed_as(cook).filter(|l| l.head == head) {
+        Some(Landing {
+            onto,
+            from: Some(from),
+            ..
+        }) => from.starts_with(reported) || same(&onto, &from),
+        // Its target holds it now, so where it started is counted back.
+        Some(Landing { onto, count, .. }) => {
+            let base = commit_of(wt, &format!("{head}~{count}")).ok();
+            crate::fix::same_tree(wt, reported, head)
+                && base.is_some()
+                && built_on(wt, &onto, reported).is_ok_and(|b| b == base)
+        }
+        None => target_branch(cook, cook.extra_str(REVIEWED_ONTO).as_deref())
+            .is_ok_and(|onto| same(&onto, head)),
+    }
 }
 
 /// The git environment for pushes and fetches: the project's account.
@@ -882,10 +904,34 @@ fn origin_url(wt: &Path) -> Result<String> {
         .to_owned())
 }
 
+/// How one head of a branch compares with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// The same files on the same base: the same work, folded, signed or
+    /// reworded.
+    Same,
+    /// Other files.
+    OtherTree,
+    /// The same files built on another commit of the target: other changes.
+    OtherBase,
+}
+
+/// How `b` compares with `a`, both meant for origin's `onto`.
+fn compare(wt: &Path, onto: &str, a: &str, b: &str) -> Result<Work> {
+    let (a, b) = (commit_of(wt, a)?, commit_of(wt, b)?);
+    Ok(if a == b {
+        Work::Same
+    } else if tree_of(wt, &a)? != tree_of(wt, &b)? {
+        Work::OtherTree
+    } else if built_on(wt, onto, &a)? != built_on(wt, onto, &b)? {
+        Work::OtherBase
+    } else {
+        Work::Same
+    })
+}
+
 /// Why `head` of `cook`'s branch is not what was reviewed at `reviewed` for
-/// landing on `onto`: its tree is another, or it was built on another commit
-/// of `onto`, so that the same files are other changes. The same tree on the
-/// same base is the reviewed work, folded or reworded since.
+/// landing on `onto` ([`compare`]).
 fn unreviewed(
     cook: &TaskId,
     wt: &Path,
@@ -893,15 +939,10 @@ fn unreviewed(
     reviewed: &str,
     head: &str,
 ) -> Result<Option<String>> {
-    if commit_of(wt, reviewed)? == head {
-        return Ok(None);
-    }
-    let what = if tree_of(wt, head)? != tree_of(wt, reviewed)? {
-        "the tree"
-    } else if built_on(wt, onto, head)? != built_on(wt, onto, reviewed)? {
-        "the base"
-    } else {
-        return Ok(None);
+    let what = match compare(wt, onto, reviewed, head)? {
+        Work::Same => return Ok(None),
+        Work::OtherTree => "the tree",
+        Work::OtherBase => "the base",
     };
     Ok(Some(format!(
         "{what} at {} is not the reviewed one ({}): review it again, then kitchn land {cook} --reviewed <sha>",
@@ -1197,7 +1238,12 @@ fn fixed_checks(
         head: &own,
         pushed: pushed.as_deref(),
     };
-    let head = match fold::folded(home, &cook.id, &range, policy.until)? {
+    // Unreviewed, it is a cook asking early: nothing is signed for it.
+    let (sign, signatures) = match reviewed {
+        Some(_) => (Sign::AsBefore, Signatures::Required),
+        None => (Sign::Never, Signatures::AtFold),
+    };
+    let head = match fold::folded(home, &cook.id, &range, policy.until, sign)? {
         Ok(head) => head,
         Err(why) => return Ok(Err(vec![why])),
     };
@@ -1237,7 +1283,9 @@ fn fixed_checks(
         ));
     }
     if !commits.is_empty() {
-        refused.extend(identity::problems(home, &wt, cook, target, &head)?);
+        refused.extend(identity::problems(
+            home, &wt, cook, target, &head, signatures,
+        )?);
     }
     refused.extend(
         land_checks::check(&commits, &policy.deny_names)
@@ -1704,8 +1752,19 @@ fn chosen(home: &Home, args: &LandArgs, most: usize) -> Result<Vec<TaskMeta>> {
     Ok(cooks)
 }
 
-/// The lock one landing of `project` holds to its end: two at once would
-/// check the same worktrees and race for the same branch.
+/// What git needs to talk to origin as `project`'s account.
+fn origin_env(home: &Home, project: &str) -> Result<Vec<(String, String)>> {
+    Ok(crate::account::wrapper_dir(home, project)?
+        .map(|d| {
+            let (mut env, config) = crate::account::tab_env(&d);
+            env.extend(crate::launch::git_config_env(&config));
+            env
+        })
+        .unwrap_or_default())
+}
+
+/// The lock one landing (or fold) of `project` holds to its end: two at once
+/// would check the same worktrees and race for the same branch.
 fn landing_lock(home: &Home, project: &str) -> Result<fs::File> {
     let dir = home.root().join("land");
     kitchn_core::private::create_dir_all(&dir)
@@ -1720,7 +1779,7 @@ fn landing_lock(home: &Home, project: &str) -> Result<fs::File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(fs::TryLockError::WouldBlock) => {
-            bail!("another kitchn land of {project} is running: land once it is over")
+            bail!("another kitchn land or fold of {project} is running: try again once it is over")
         }
         Err(fs::TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", path.display()))
@@ -1823,13 +1882,7 @@ pub fn run(args: &LandArgs) -> Result<()> {
         until: Instant::now() + Duration::from_secs(u64::from(config.land_minutes) * 60),
     };
     crate::account::use_root(&home, &first.root)?;
-    let env = crate::account::wrapper_dir(&home, &project)?
-        .map(|d| {
-            let (mut env, config) = crate::account::tab_env(&d);
-            env.extend(crate::launch::git_config_env(&config));
-            env
-        })
-        .unwrap_or_default();
+    let env = origin_env(&home, &project)?;
     if args.commits {
         return run_commits(&home, first, args.onto.as_deref(), &policy, &env);
     }

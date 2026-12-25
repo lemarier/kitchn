@@ -170,6 +170,19 @@ enum Command {
     /// the pass: fixed checks and a build of every commit, a read-only agent
     /// on each history, then the repository's checks once on the result.
     Land(land::LandArgs),
+    /// Fold a finished cook's fixup commits and sign its commits as the
+    /// project does, outside the cook's tab: agents commit unsigned. Its
+    /// files stay as they are; when they are the reviewed ones, on the same
+    /// base, the signed head counts as reviewed. Commits already on origin
+    /// are left alone. For the project's sous-chef and the owner.
+    Fold {
+        /// The cook.
+        task: String,
+        /// The branch of origin its work is for (default: the reviewed one,
+        /// else its base).
+        #[arg(long, value_name = "BRANCH")]
+        onto: Option<String>,
+    },
     /// Create an issue on the repository's code host, or draft one with an
     /// agent first.
     Issue {
@@ -1926,6 +1939,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Land(args) => land::run(&args),
+        Command::Fold { task, onto } => land::run_fold(&task, onto.as_deref()),
         cmd @ Command::Inspect(_) => run_inspect(cmd),
         Command::New { dir } => new::run_new(&dir),
         cmd @ Command::Cook(_) => run_cook(cmd),

@@ -9,9 +9,11 @@
 //! the board. Worktrees kitchn creates commit as the identity:
 //! through their own `config.worktree` once the repository allows it
 //! (`kitchn identity worktree-config`), else through `GIT_AUTHOR_*` and
-//! `GIT_COMMITTER_*` (and `GIT_CONFIG_*` for signing) in their tabs. Before
-//! a push is asked for, every commit unique to the branch must be by the
-//! identity and signed as it says. The owner's global git
+//! `GIT_COMMITTER_*` (and `GIT_CONFIG_*` for signing) in their tabs. An
+//! agent's tab turns signing off over all of that ([`UNSIGNED`]): `kitchn
+//! fold` signs, outside it. Before a push is asked for, every commit unique
+//! to the branch must be by the identity and signed as it says, or as git's
+//! own settings do. The owner's global git
 //! config and gh's active account are never changed.
 
 use std::path::{Path, PathBuf};
@@ -693,6 +695,52 @@ fn git_settings(id: &CommitIdentity) -> Vec<(&'static str, String)> {
     all
 }
 
+/// The variable that has git in a worker's tab, and whatever runs there,
+/// commit unsigned: over every settings file and the `GIT_CONFIG_*` pairs,
+/// but not a command's own `-c` or `-S`. It is git's own way to hand `-c`
+/// settings down, not one more pair: Rex keeps only two of those when it
+/// restores an agent, and git fails when one of the count is missing.
+pub const UNSIGNED: (&str, &str) = ("GIT_CONFIG_PARAMETERS", "'commit.gpgsign=false'");
+
+/// Whether git signs commits made in `dir`, as its settings say outside a
+/// worker's tab ([`UNSIGNED`] does not count).
+///
+/// # Errors
+/// When git cannot read the setting.
+pub(crate) fn git_signs(dir: &Path) -> Result<bool> {
+    let args = [
+        "config",
+        "--default",
+        "false",
+        "--type=bool",
+        "commit.gpgsign",
+    ];
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args).env_remove(UNSIGNED.0);
+    let out = kitchn_core::child::output(&mut cmd, crate::repo::RUN_LIMIT)
+        .context("running git config")?;
+    if !out.status.success() {
+        bail!(
+            "reading commit.gpgsign: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+/// Whether the commits of the project of `dir` are signed: as its identity
+/// says, else as git's own settings do ([`git_signs`]).
+///
+/// # Errors
+/// When git's setting cannot be read.
+pub(crate) fn signs(home: &Home, dir: &Path) -> Result<bool> {
+    match identity_for(home, dir).and_then(|id| id.signing) {
+        Some(Signing::Key { .. }) => Ok(true),
+        Some(Signing::Off) => Ok(false),
+        None => git_signs(dir),
+    }
+}
+
 /// What a tab needs to commit as the project's identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TabGit {
@@ -794,8 +842,10 @@ const END: char = '\u{1e}';
 const LOG_FORMAT: &str =
     "--format=%h%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%G?%x1f%GS%x1f%GF%x1f%GP%x1f%s%x1e";
 
-/// The commits in [`LOG_FORMAT`] output that do not match `id`.
-fn foreign_in(log: &str, id: &CommitIdentity) -> Vec<Foreign> {
+/// The commits in [`LOG_FORMAT`] output that do not match `id`; when it does
+/// not say how they are signed, `unsigned` tells which lack a signature
+/// they need.
+fn foreign_in(log: &str, id: &CommitIdentity, unsigned: impl Fn(&str) -> bool) -> Vec<Foreign> {
     let is = |name: &str, email: &str| name == id.name && email.eq_ignore_ascii_case(&id.email);
     log.split(END)
         .filter_map(|rec| {
@@ -804,9 +854,10 @@ fn foreign_in(log: &str, id: &CommitIdentity) -> Vec<Foreign> {
                 return None;
             };
             let by_identity = is(an, ae) && is(cn, ce);
-            let signature = id.signing.as_ref().and_then(|s| {
-                crate::signing::problem(s, status, signer, &[fpr, primary], &id.email)
-            });
+            let signature = match &id.signing {
+                Some(s) => crate::signing::problem(s, status, signer, &[fpr, primary], &id.email),
+                None => unsigned(sha).then(|| "not signed, and commit.gpgsign is on".to_owned()),
+            };
             (!by_identity || signature.is_some()).then(|| Foreign {
                 sha: (*sha).to_owned(),
                 subject: (*subject).to_owned(),
@@ -821,8 +872,9 @@ fn foreign_in(log: &str, id: &CommitIdentity) -> Vec<Foreign> {
 
 /// The commits on `tip` and not on `base`, in the repository at `dir`, that
 /// do not match `id`: by it as both author and committer, and signed as it
-/// says. SSH signatures are checked against an allowed-signers file naming
-/// only its key and email.
+/// says; when it does not say, signed at all where git signs ([`git_signs`]).
+/// SSH signatures are checked against an allowed-signers file naming only
+/// its key and email.
 ///
 /// # Errors
 /// When git cannot read the range, or the SSH key's public half cannot be
@@ -863,7 +915,14 @@ pub fn foreign_commits(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(foreign_in(&String::from_utf8_lossy(&out.stdout), id))
+    let must_sign = id.signing.is_none() && git_signs(dir)?;
+    // One that cannot be read is not known to be signed.
+    let unsigned = |sha: &str| must_sign && !crate::rebase::signed(dir, sha).unwrap_or(false);
+    Ok(foreign_in(
+        &String::from_utf8_lossy(&out.stdout),
+        id,
+        unsigned,
+    ))
 }
 
 /// What a check found.
@@ -927,6 +986,11 @@ pub fn check_branch(home: &Home, dir: &Path, tip: &str, base: &str) -> Result<Ch
 pub fn guard_push(home: &Home, meta: &TaskMeta) -> Result<()> {
     match check_task(home, meta)? {
         Check::Clean(_) => Ok(()),
+        Check::Foreign(found) if found.iter().all(|f| f.by_identity) => bail!(
+            "{}\nkitchn fold {} signs those not pushed yet",
+            refusal(&found),
+            meta.id
+        ),
         Check::Foreign(found) => bail!("{}", refusal(&found)),
         Check::NoIdentity => bail!(
             "its project has no commit identity to check its commits against: kitchn identity infer (or kitchn identity set)"
@@ -1748,7 +1812,7 @@ mod tests {
         let log = "a1\u{1f}Acme Dev\u{1f}DEV@acme.test\u{1f}Acme Dev\u{1f}dev@acme.test\u{1f}N\u{1f}\u{1f}\u{1f}\u{1f}feat: ok\u{1e}\n\
                    b2\u{1f}Other\u{1f}other@acme.test\u{1f}Other\u{1f}other@acme.test\u{1f}N\u{1f}\u{1f}\u{1f}\u{1f}fix: theirs\u{1e}\n\
                    c3\u{1f}Acme Dev\u{1f}dev@acme.test\u{1f}Other\u{1f}other@acme.test\u{1f}N\u{1f}\u{1f}\u{1f}\u{1f}docs: rebased\u{1e}\n";
-        let found = foreign_in(log, &id());
+        let found = foreign_in(log, &id(), |_| false);
         assert_eq!(
             found.iter().map(Foreign::line).collect::<Vec<_>>(),
             [
@@ -1756,7 +1820,13 @@ mod tests {
                 "c3 docs: rebased · author Acme Dev <dev@acme.test>, committer Other <other@acme.test>",
             ]
         );
-        assert!(foreign_in("", &id()).is_empty());
+        assert!(foreign_in("", &id(), |_| true).is_empty());
+        // Git signs here, and the first has no signature.
+        let found = foreign_in(log, &id(), |sha| sha == "a1");
+        assert_eq!(
+            found.first().map(Foreign::line).as_deref(),
+            Some("a1 feat: ok · not signed, and commit.gpgsign is on")
+        );
     }
 
     fn sh(dir: &Path, args: &[&str]) -> String {
@@ -1807,6 +1877,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let root = tmp.path();
         sh(root, &["init", "-q", "-b", "main"]);
+        // The machine's own git may sign.
+        sh(root, &["config", "commit.gpgsign", "false"]);
         let other =
             CommitIdentity::new("Other", "other@acme.test").unwrap_or_else(|e| unreachable!("{e}"));
         commit_as(root, &other, "chore: base by someone else");
@@ -1817,6 +1889,18 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e}")),
             []
         );
+        // Where git signs, an unsigned commit is not to be pushed; a
+        // setting that does not read is an error.
+        sh(root, &["config", "commit.gpgsign", "true"]);
+        let found = foreign_commits(root, "refs/heads/cook", "main", &id())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            matches!(found.as_slice(), [f] if f.line().ends_with("not signed, and commit.gpgsign is on")),
+            "{found:?}"
+        );
+        sh(root, &["config", "commit.gpgsign", "perhaps"]);
+        assert!(foreign_commits(root, "refs/heads/cook", "main", &id()).is_err());
+        sh(root, &["config", "commit.gpgsign", "false"]);
         commit_as(root, &other, "fix: not mine");
         let found = foreign_commits(root, "refs/heads/cook", "main", &id())
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -1831,6 +1915,7 @@ mod tests {
         let root = tmp.path().join("shop");
         std::fs::create_dir_all(&root).unwrap_or_else(|e| unreachable!("{e}"));
         sh(&root, &["init", "-q", "-b", "main"]);
+        sh(&root, &["config", "commit.gpgsign", "false"]);
         let other =
             CommitIdentity::new("Bob", "bob@acme.test").unwrap_or_else(|e| unreachable!("{e}"));
         commit_as(&root, &other, "chore: base");

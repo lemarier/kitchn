@@ -1535,7 +1535,7 @@ fn act_on_todos(project: &str, act: &crate::todo::Act) -> Result<String> {
     let home = Home::from_env()?;
     let caller = crate::memory::Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
     let now = crate::util::now_secs();
-    crate::todo::act(&home, &RexCli::from_env(), &caller, project, act, now)
+    crate::todo::act(&home, &caller, project, act, now)
 }
 
 /// Whether a task has a pull request to ask the code host about.

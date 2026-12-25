@@ -1,6 +1,11 @@
 //! Small helpers shared by the commands.
 
 use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context as _, Result, bail};
+use kitchn_core::Home;
 
 /// Ends the program with this exit code; `kitchn wait`'s codes say why it stopped.
 #[derive(Debug)]
@@ -49,6 +54,43 @@ pub fn say(msg: &str) {
         // Best effort: the summary is a courtesy; the command's own output stands.
         let _ = kitchn_core::private::write(path, format!("{msg}\n"));
     }
+}
+
+/// Whether `folders`, a folder of `home` and one in it, are there and the
+/// house's own: neither is a link, and the inner one is inside the house
+/// once resolved. `false`: one does not exist.
+///
+/// # Errors
+/// When one is a link, is no folder, leads outside the house or cannot be
+/// read.
+pub fn own_folder(home: &Home, folders: [&Path; 2]) -> Result<bool> {
+    for path in folders {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "{} is a link: kitchn reads and writes nothing through it",
+                path.display()
+            ),
+            Ok(m) if !m.is_dir() => bail!("{} is not a folder", path.display()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    let resolve = |path: &Path| {
+        path.canonicalize()
+            .with_context(|| format!("resolving {}", path.display()))
+    };
+    let house = resolve(home.root())?;
+    let [_, inner] = folders;
+    let resolved = resolve(inner)?;
+    if !resolved.starts_with(&house) {
+        bail!(
+            "{} resolves outside the house ({}): kitchn reads and writes nothing there",
+            inner.display(),
+            resolved.display()
+        );
+    }
+    Ok(true)
 }
 
 /// The most `kitchn redact` reads; what follows is dropped, not passed on

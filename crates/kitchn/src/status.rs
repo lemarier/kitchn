@@ -133,16 +133,19 @@ pub fn steady_state(
 /// is live and it is no planner that waits ([`crate::planner`]), or its pane
 /// is only a shell and the watcher has not settled that yet, since Rex may
 /// still bring the agent back ([`doubted`]).
-pub fn at_work(home: &Home, meta: &TaskMeta, rex: &impl kitchn_core::Rex) -> bool {
+///
+/// # Errors
+/// When its state cannot be read: it may be at work.
+pub fn at_work(home: &Home, meta: &TaskMeta, rex: &impl kitchn_core::Rex) -> Result<bool> {
     let read = kitchn_core::observe_why(home, meta, rex);
     if let Ok(seen) = &read
         && seen.state == TaskState::Failed
         && seen.cause == Cause::ShellOnly
     {
-        return last_settled(home, &meta.id) != Some(TaskState::Failed);
+        return Ok(last_settled(home, &meta.id) != Some(TaskState::Failed));
     }
-    steady_state(home, meta, read.map(|seen| seen.state))
-        .is_ok_and(|s| crate::planner::holds_seat(home, rex, meta, &s))
+    let state = steady_state(home, meta, read.map(|seen| seen.state))?;
+    Ok(crate::planner::holds_seat(home, rex, meta, &state))
 }
 
 /// How long a failed look waits for the house lock before it is left to

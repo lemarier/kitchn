@@ -115,6 +115,7 @@ mod test_rex;
 mod tidy;
 mod time_use;
 mod todo;
+mod todo_next;
 mod trust;
 mod update;
 mod usage;
@@ -867,6 +868,13 @@ enum TodoAction {
         /// The to-do, from kitchn todo list.
         id: todo::TodoId,
     },
+    /// Say which of its to-dos each sous-chef is handed next, or what that
+    /// waits for.
+    Next {
+        /// Hand it over where the sous-chef is idle (the watcher does this).
+        #[arg(long)]
+        confirm: bool,
+    },
     /// The open to-dos and whose each is: the owner's first, then the
     /// soonest due.
     List {
@@ -888,6 +896,7 @@ fn run_todo(action: TodoAction, dir: &std::path::Path) -> Result<()> {
             due,
         } => todo::run_add(&text, side, about.as_deref(), due.as_deref(), dir),
         TodoAction::Done { id } => todo::run_done(id, dir),
+        TodoAction::Next { confirm } => todo_next::run(confirm),
         TodoAction::List { all, json } => todo::run_list(all, json, dir),
     }
 }

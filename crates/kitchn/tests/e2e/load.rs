@@ -3,6 +3,8 @@
 //! a cook, and the queued cook starts by itself once the load falls. A small
 //! machine with all its agents at work queues the next cook.
 
+use std::fs;
+
 use serde_json::{Value, json};
 
 use crate::harness::{Kitchen, read_json, wait_for};
@@ -68,15 +70,7 @@ fn a_loaded_machine_queues_cooks_and_starts_them_once_it_calms() {
     // The load falls: the watcher's minute starts the queued cook.
     k.set_load("idle");
     k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
-    let entry = k.kr_home().join("queue").join(format!("{qid}.json"));
-    let task = wait_for(&format!("{qid} to start its cook"), || {
-        // The next minutes settle it once its command has ended.
-        k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
-        let e: Value = read_json(&entry);
-        (e["state"] == "started")
-            .then(|| e["task"].as_str().map(str::to_owned))
-            .flatten()
-    });
+    let task = start_queued(&k, &qid);
     k.settle();
     assert_eq!(k.task(&task)["role"], "cook");
     let status = k.kitchn(&["status"]).ok("kitchn status");
@@ -106,4 +100,91 @@ fn a_small_machine_queues_the_cook_past_its_limit() {
         "{}",
         run.stdout
     );
+}
+
+/// Runs the watcher's minute until the queued cook `qid` has started (the
+/// next minutes settle it once its command has ended), and returns its task.
+fn start_queued(k: &Kitchen, qid: &str) -> String {
+    let entry = k.kr_home().join("queue").join(format!("{qid}.json"));
+    wait_for(&format!("{qid} to start its cook"), || {
+        k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
+        let e: Value = read_json(&entry);
+        assert_ne!(e["state"], "failed", "{e}");
+        (e["state"] == "started")
+            .then(|| e["task"].as_str().map(str::to_owned))
+            .flatten()
+    })
+}
+
+#[test]
+fn a_queued_cook_keeps_the_task_its_file_held() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": "# Cook brief", "do": [{"status": "idle"}]}]));
+    k.set_load("load 3");
+    let queue = |name: &str, text: &str| {
+        let file = k.root().join(name);
+        fs::write(&file, text).unwrap_or_else(|e| unreachable!("{e}"));
+        let run = k
+            .kitchn(&["cook", "--from", &file.display().to_string()])
+            .ok("kitchn cook --from, loaded");
+        let qid = run.stdout.split('\t').next().unwrap_or_default().to_owned();
+        assert!(qid.starts_with("queued-"), "{}", run.stdout);
+        (file, qid)
+    };
+    let (gone, gone_id) = queue("gone.md", "Add a price label\n\nIn euros, as typed.\n");
+    let (edited, edited_id) = queue("edited.md", "Add a footer\n\nWith the opening hours.\n");
+
+    // While they wait, one file goes and the other changes.
+    fs::remove_file(&gone).unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(&edited, "Drop the footer\n").unwrap_or_else(|e| unreachable!("{e}"));
+
+    k.set_load("idle");
+    let brief = k.brief_of(&start_queued(&k, &gone_id));
+    assert!(brief.contains("In euros, as typed."), "{brief}");
+    let brief = k.brief_of(&start_queued(&k, &edited_id));
+    assert!(brief.contains("With the opening hours."), "{brief}");
+    assert!(!brief.contains("Drop the footer"), "{brief}");
+    k.settle();
+
+    // Started at once, it works from the file too.
+    let file = k.root().join("now.md");
+    fs::write(&file, "Add a banner\n\nIn blue.\n").unwrap_or_else(|e| unreachable!("{e}"));
+    let run = k
+        .kitchn(&["cook", "--now", "--from", &file.display().to_string()])
+        .ok("kitchn cook --now --from");
+    let task = run
+        .stdout
+        .lines()
+        .find(|l| l.split('\t').count() == 3)
+        .and_then(|l| l.split('\t').next())
+        .unwrap_or_else(|| unreachable!("no task line in {}", run.stdout));
+    let brief = k.brief_of(task);
+    assert!(brief.contains("In blue."), "{brief}");
+    k.settle();
+}
+
+#[test]
+fn a_task_file_that_cannot_be_used_is_refused_when_it_is_queued() {
+    let k = Kitchen::new();
+    k.start();
+    k.set_load("load 3");
+    let file = k.root().join("task.md");
+    let path = file.display().to_string();
+    let refused = |why: &str| {
+        let run = k.kitchn(&["cook", "--from", &path]);
+        assert_ne!(run.code, Some(0), "{}", run.stdout);
+        assert!(run.stderr.contains(why), "{}", run.stderr);
+        let status = k.kitchn(&["status"]).ok("kitchn status");
+        assert!(
+            !status.stdout.contains("waiting for room"),
+            "{}",
+            status.stdout
+        );
+    };
+    refused("cannot read the task from");
+    fs::write(&file, " \n").unwrap_or_else(|e| unreachable!("{e}"));
+    refused("say what to cook");
+    fs::write(&file, [0xff, 0xfe]).unwrap_or_else(|e| unreachable!("{e}"));
+    refused("cannot read the task from");
 }

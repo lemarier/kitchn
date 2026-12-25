@@ -1782,7 +1782,7 @@ fn run_launcher(cmd: Command) -> Result<()> {
     })
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(mut cli: Cli) -> Result<()> {
     if let Command::Expedite(ExpediteFlags {
         numbers,
         since,
@@ -1795,9 +1795,16 @@ fn run(cli: Cli) -> Result<()> {
     let Some((kind, now, subject)) = admission(&cli.command) else {
         return dispatch(cli);
     };
-    match queue::admit(kind, now, subject)? {
+    let from = match &cli.command {
+        Command::Cook(flags) => flags.from.as_deref(),
+        _ => None,
+    };
+    match queue::admit(kind, now, subject, from)? {
         queue::Admit::Queued => Ok(()),
-        queue::Admit::Go => {
+        queue::Admit::Go(task_text) => {
+            if let (Command::Cook(flags), Some(text)) = (&mut cli.command, task_text) {
+                flags.what = Some(text);
+            }
             let done = dispatch(cli);
             queue::finish(done.is_ok());
             done
@@ -2270,14 +2277,13 @@ fn run_cook(cmd: Command) -> Result<()> {
         agent,
         model,
         base,
-        from,
         what,
         ..
     }) = cmd
     else {
         anyhow::bail!("not a cook command");
     };
-    let (dir, order) = cook::Order::in_dir(&dir, repo.as_deref(), what, from.as_deref())?;
+    let (dir, order) = cook::Order::in_dir(&dir, repo.as_deref(), &what.unwrap_or_default())?;
     cook::run_cook(&cook::CookArgs {
         dir: &dir,
         order,

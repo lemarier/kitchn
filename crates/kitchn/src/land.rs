@@ -262,13 +262,7 @@ fn note_judged(home: &Home, cook: &TaskId, j: &Judged) -> Result<()> {
         kitchn_core::private::create_dir_all(dir)
             .with_context(|| format!("creating {}", dir.display()))?;
     }
-    let mut f = kitchn_core::private::options()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let line = serde_json::to_string(j)?;
-    std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes())
+    kitchn_core::private::append_line(&path, &serde_json::to_string(j)?)
         .with_context(|| format!("writing {}", path.display()))
 }
 

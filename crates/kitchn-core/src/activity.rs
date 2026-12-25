@@ -4,7 +4,6 @@
 //! with a `head` is a checkpoint: the commit the worktree was on at that time.
 
 use std::fs;
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -124,16 +123,8 @@ pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
         path: p.clone(),
         source,
     })?;
-    let mut f = crate::private::options()
-        .create(true)
-        .append(true)
-        .open(&p)
-        .map_err(|source| Error::Write {
-            path: p.clone(),
-            source,
-        })?;
-    let line = crate::redact(&line);
-    writeln!(f, "{line}").map_err(|source| Error::Write { path: p, source })
+    crate::private::append_line(&p, &crate::redact(&line))
+        .map_err(|source| Error::Write { path: p, source })
 }
 
 /// The task's last `limit` entries, oldest first. Unreadable lines are skipped.
@@ -264,6 +255,41 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(recent(&home, &id, 5).len(), 1);
+    }
+
+    #[test]
+    fn entries_written_at_once_are_each_a_line() {
+        const WRITERS: usize = 8;
+        const EACH: usize = 200;
+        let (_tmp, home, id) = setup();
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (home, id, start) = (&home, &id, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for n in 0..EACH {
+                        let ping = Activity::new("t", Kind::Ping, &format!("{w}-{n}"));
+                        record(home, id, &ping).unwrap_or_else(|e| unreachable!("{e}"));
+                    }
+                });
+            }
+        });
+        let text = fs::read_to_string(path(&home, &id)).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut read: Vec<String> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Activity>(l)
+                    .unwrap_or_else(|e| unreachable!("not one entry: {e}: {l:?}"))
+                    .text
+            })
+            .collect();
+        read.sort();
+        let mut wrote: Vec<String> = (0..WRITERS)
+            .flat_map(|w| (0..EACH).map(move |n| format!("{w}-{n}")))
+            .collect();
+        wrote.sort();
+        assert_eq!(read, wrote);
     }
 
     #[test]

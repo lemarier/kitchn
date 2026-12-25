@@ -1400,12 +1400,7 @@ fn note_started(home: &Home, name: &str, trigger: Trigger, ensured: Ensured) {
 
 /// Appends `line` to the journal, as an item of its own.
 fn note_in_journal(journal: &Path, line: &str) -> Result<()> {
-    let mut f = kitchn_core::private::options()
-        .append(true)
-        .create(true)
-        .open(journal)
-        .with_context(|| format!("opening {}", journal.display()))?;
-    std::io::Write::write_all(&mut f, format!("\n- {line}\n").as_bytes())
+    kitchn_core::private::append_line(journal, &format!("\n- {line}"))
         .with_context(|| format!("writing {}", journal.display()))
 }
 

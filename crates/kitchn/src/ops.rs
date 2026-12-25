@@ -128,7 +128,8 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
 ///
 /// # Errors
 /// When a lock cannot be taken or a mark not saved: a result shown unmarked
-/// would be typed into the cook's tab again.
+/// would be typed into the cook's tab again. The marks saved before that one
+/// are taken back, as nothing is shown.
 fn shown_to(home: &Home, caller: &str, ids: &[TaskId], patience: Option<Duration>) -> Result<bool> {
     let Ok(cook) = TaskId::new(caller) else {
         return Ok(true);
@@ -150,6 +151,7 @@ fn shown_to(home: &Home, caller: &str, ids: &[TaskId], patience: Option<Duration
     let Some(lock) = house.context(unmarked)? else {
         return Ok(false);
     };
+    let mut marked = Vec::new();
     for id in ids {
         let Ok(insp) = home.load(id) else {
             continue;
@@ -161,10 +163,19 @@ fn shown_to(home: &Home, caller: &str, ids: &[TaskId], patience: Option<Duration
             && insp.extra_str("delivered_at").is_none();
         if own {
             let at = now_utc();
-            home.update_held(&lock, id, |m| {
+            let saved = home.update_held(&lock, id, |m| {
                 m.extra.insert("delivered_at".into(), at.into());
-            })
-            .context(unmarked)?;
+            });
+            if let Err(e) = saved {
+                for id in marked {
+                    if let Err(e) = home.update_held(&lock, id, |m| m.extra.remove("delivered_at"))
+                    {
+                        eprintln!("kitchn: {id} stays marked as read, though not shown: {e}");
+                    }
+                }
+                return Err(e).context(unmarked);
+            }
+            marked.push(id);
         }
     }
     Ok(true)
@@ -1102,6 +1113,35 @@ mod tests {
         fs::remove_file(&lines).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(shown(None), Ok(true));
         assert!(delivered(&home, &insp));
+    }
+
+    #[test]
+    fn a_cook_s_own_wait_that_cannot_mark_one_inspection_marks_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, first) = cook_and_inspection(&home);
+        let (mut meta, ()) = home
+            .update(&first, |m| {
+                m.extra.insert("requested_by".into(), cook.as_str().into());
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        meta.id = TaskId::new("r-c1-inspect-2").unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let both = [first, meta.id];
+        let [first, second] = &both;
+        let writable = |mode| {
+            fs::set_permissions(home.task_dir(second), fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        writable(0o500);
+        let shown = shown_to(&home, cook.as_str(), &both, None);
+        writable(0o700);
+        assert!(shown.is_err());
+        assert!(!delivered(&home, first) && !delivered(&home, second));
+        // Both can be marked again: shown.
+        assert!(shown_to(&home, cook.as_str(), &both, None).is_ok_and(|shown| shown));
+        assert!(delivered(&home, first) && delivered(&home, second));
     }
 
     #[test]

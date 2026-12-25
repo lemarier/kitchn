@@ -487,7 +487,8 @@ pub enum Typed {
     /// Typed, entered, and taken: the prompt no longer holds it.
     Entered {
         /// Once the text stood in the prompt, just before its Enter (UTC,
-        /// to the millisecond): a turn that started earlier is not on it.
+        /// to the nanosecond): a turn that started earlier is not on it, and
+        /// a report written earlier does not answer it.
         at: String,
     },
     /// Not typed, and why.
@@ -545,7 +546,7 @@ fn enter(
         None => return Ok(Typed::Busy(Busy::Closed)),
     }
     rex.send_text(block, text)?;
-    let at = kitchn_core::now_utc_millis();
+    let at = kitchn_core::now_utc_precise();
     rex.press_enter(block).context(NotSent::Unseen)?;
     pane.entered(&at);
     submitted(rex, block, text)?;

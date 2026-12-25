@@ -1258,3 +1258,25 @@ fn a_restart_closes_the_pane_only_after_the_order_being_given_to_it() {
     };
     assert!(at("rebase") < at("block close"), "{calls}");
 }
+
+#[test]
+fn a_task_closed_while_its_run_failure_is_typed_waits_for_it() {
+    let (tmp, home) = house();
+    let rex = crate::test_rex::script(tmp.path(), "  *) exit 1 ;;");
+    let m = cook(&home, "acme-i1");
+    assert!(matches!(
+        settle(&home, &m.id, &failure(CauseKind::Unknown, false), T0),
+        Act::Asked(_)
+    ));
+    // Held by the outbox from its last look at the done mark until the
+    // failure is typed.
+    let lines = LineLock::take(&home, &m.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+    std::thread::scope(|s| {
+        let closing = s.spawn(|| answer(&home, &rex, "acme", 1, "close", "owner").is_ok());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(load(&home, &m.id).done.is_none(), "closed under the line");
+        drop(lines);
+        assert!(closing.join().unwrap_or(false));
+    });
+    assert!(closed_by_owner(&load(&home, &m.id)));
+}

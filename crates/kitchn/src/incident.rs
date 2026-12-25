@@ -1794,8 +1794,11 @@ pub fn answer(
 }
 
 /// Closes `task` on the owner's answer to question `n`: marked done (its
-/// worktree and branch stay), its incident ended as closed.
+/// worktree and branch stay), its incident ended as closed. Under the task's
+/// line lock, as [`crate::done::mark`]: a failure of its run is typed before
+/// the mark, or never.
 fn close_in(home: &Home, task: &TaskId, why: &str, n: u32) -> Result<()> {
+    let _lines = LineLock::take(home, task)?;
     let held = home.lock()?;
     home.update_held(&held, task, |m| {
         if m.done.is_none() {

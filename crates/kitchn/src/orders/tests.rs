@@ -67,6 +67,30 @@ fn an_order_at_an_empty_prompt_is_typed_and_not_kept() {
 }
 
 #[test]
+fn a_typed_order_keeps_the_full_time_before_its_enter() {
+    let tmp = ok(tempfile::tempdir());
+    let (home, rex, meta) = house(tmp.path(), PROMPT, "");
+    let full = kitchn_core::now_utc_precise().len();
+    let stamped = || ok(home.load(&meta.id)).extra_str(kitchn_core::ORDER_AT);
+    let Given::Typed { since } = ok(tell(&home, &rex, &meta, Weight::Order, "rebase")) else {
+        unreachable!("not typed")
+    };
+    // To the nanosecond, as a report's own time is: one written in the same
+    // millisecond, before the Enter, answers the old work.
+    assert_eq!(since.len(), full, "{since}");
+    assert_eq!(stamped(), Some(since));
+    // So does one that waited first.
+    show(tmp.path(), CARD);
+    let given = ok(tell(&home, &rex, &meta, Weight::Order, "test"));
+    assert!(matches!(given, Given::Queued(_)), "{given:?}");
+    show(tmp.path(), PROMPT);
+    let lines = ok(LineLock::take(&home, &meta.id));
+    let since = ok(drain(&home, &rex, &lines, &meta)).since;
+    assert_eq!(since.as_ref().map(String::len), Some(full));
+    assert_eq!(stamped(), since);
+}
+
+#[test]
 fn news_leaves_the_tasks_state_as_it_is() {
     let tmp = ok(tempfile::tempdir());
     let (home, rex, meta) = house(tmp.path(), PROMPT, "");

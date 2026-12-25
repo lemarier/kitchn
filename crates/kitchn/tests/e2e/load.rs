@@ -188,3 +188,99 @@ fn a_task_file_that_cannot_be_used_is_refused_when_it_is_queued() {
     fs::write(&file, [0xff, 0xfe]).unwrap_or_else(|e| unreachable!("{e}"));
     refused("cannot read the task from");
 }
+
+/// The house's recorded readings (`load.json`).
+fn history(k: &Kitchen) -> Value {
+    read_json(&k.kr_home().join("load.json"))
+}
+
+fn write_history(k: &Kitchen, history: &Value) {
+    let path = k.kr_home().join("load.json");
+    fs::write(&path, history.to_string())
+        .unwrap_or_else(|e| unreachable!("writing {}: {e}", path.display()));
+}
+
+/// One of the watcher's minutes.
+fn minute(k: &Kitchen) {
+    k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
+}
+
+#[test]
+fn a_cook_paused_for_load_resumes_before_queued_work_starts() {
+    let k = Kitchen::new();
+    k.start();
+    // Its turn ended, with work still under way in its pane.
+    k.agents(&json!([{"when": JUMPS, "do": [
+        {"status": "working"},
+        {"stop": "The footer builds."},
+        {"await": "never"}
+    ]}]));
+    let (id, _, _) = k.cook(JUMPS);
+    wait_for("the cook's turn to end", || {
+        (!k.stops().is_empty()).then_some(())
+    });
+    let session = k.kr_home().join("tasks").join(&id).join("session.id");
+    fs::write(&session, "6f0c2a52-3f0e-4c4b-9d0a-3f1d2c7b8a90")
+        .unwrap_or_else(|e| unreachable!("writing {}: {e}", session.display()));
+
+    // Loaded for longer than slowing builds may take: the cook is paused.
+    k.set_load("load 3");
+    minute(&k);
+    let mut over = history(&k);
+    let newest = over["samples"][0].clone();
+    let at = newest["at"].as_u64().unwrap_or_default();
+    let samples: Vec<Value> = (0..10)
+        .rev()
+        .map(|ago| {
+            let mut s = newest.clone();
+            s["at"] = json!(at - ago * 60);
+            s
+        })
+        .collect();
+    over["samples"] = json!(samples);
+    wait_for("the cook to be paused", || {
+        write_history(&k, &over);
+        minute(&k);
+        (!k.task(&id)["paused"].is_null()).then_some(())
+    });
+
+    // The load dips, not yet calm: there is room, but the paused cook is
+    // first, for a new command and in the watcher's minute.
+    k.set_load("load 1.4");
+    minute(&k);
+    let run = k.kitchn(&["cook", QUEUED]).ok("kitchn cook, one paused");
+    assert!(
+        run.stdout.starts_with("queued-")
+            && run
+                .stdout
+                .contains("waiting for room: 1 paused cook resumes first"),
+        "{}",
+        run.stdout
+    );
+    let qid = run.stdout.split('\t').next().unwrap_or_default().to_owned();
+    let entry = k.kr_home().join("queue").join(format!("{qid}.json"));
+    minute(&k);
+    assert_eq!(read_json(&entry)["state"], "waiting");
+    assert!(!k.task(&id)["paused"].is_null(), "not calm yet");
+
+    // Calm: the paused cook resumes, and the queue still waits out the
+    // minutes after the pause.
+    k.set_load("idle");
+    minute(&k);
+    assert!(k.task(&id)["paused"].is_null(), "resumed");
+    let waits = read_json(&entry);
+    assert_eq!(waits["state"], "waiting");
+    assert_eq!(waits["why"], "a cook was just paused for load");
+
+    // Those minutes pass: the queued cook starts.
+    let mut later = history(&k);
+    let paused_at = later["pausedAt"].as_u64().unwrap_or_default();
+    assert!(paused_at >= at, "{later}");
+    later["pausedAt"] = json!(paused_at - 3600);
+    write_history(&k, &later);
+    wait_for(&format!("{qid} to start its cook"), || {
+        minute(&k);
+        (read_json(&entry)["state"] == "started").then_some(())
+    });
+    k.settle();
+}

@@ -709,3 +709,81 @@ fn the_minute_pauses_under_long_load_and_resumes_when_calm_with_room() {
         Plan::Nothing
     );
 }
+
+#[test]
+fn nothing_starts_while_a_cook_is_paused_nor_minutes_after_a_pause_for_load() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let held = |now| hold(&home, now).unwrap_or_else(|e| unreachable!("{e:#}"));
+    assert_eq!(held(1_000), None, "no pause, no record");
+    let mut h = history(&[(1_000, 5_000)]);
+    h.save(&home).unwrap_or_else(|e| unreachable!("{e:#}"));
+    assert_eq!(held(1_000), None, "readings, but no pause");
+    h.paused_at = Some(1_000);
+    h.save(&home).unwrap_or_else(|e| unreachable!("{e:#}"));
+    assert_eq!(held(1_000 + QUIET_SECS - 1), Some(Full::JustPaused));
+    assert_eq!(held(1_000 + QUIET_SECS), None);
+    assert_eq!(held(999), None, "a clock set back holds nothing");
+    // A paused cook holds however long ago; one resumed since does not.
+    let mut meta = paused_at("acme-i8", "2026-12-21T10:05:00Z");
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(held(1_000_000), Some(Full::Paused { cooks: 1 }));
+    meta.extra.remove(PAUSED);
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(held(1_000_000), None);
+}
+
+#[test]
+fn a_checkpoint_the_watcher_waits_on_holds_every_start() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let mut meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let mut held = |auto: bool| {
+        let asked = Asked {
+            at: "2026-12-21T10:00:00.000Z".into(),
+            why: "load".into(),
+            auto,
+            covered: false,
+        };
+        meta.extra
+            .insert(PAUSE_ASKED.into(), serde_json::json!(asked));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        hold(&home, 1_000).unwrap_or_else(|e| unreachable!("{e:#}"))
+    };
+    assert_eq!(held(true), Some(Full::Pausing));
+    assert_eq!(held(false), None, "a pause asked by hand is not for load");
+}
+
+#[test]
+fn a_paused_cook_done_released_or_parked_since_neither_holds_nor_resumes() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let paused = paused_at("acme-i1", "2026-12-21T10:00:00Z");
+    assert!(comes_back(&paused).is_some());
+    let mut done = paused.clone();
+    done.done = Some(kitchn_core::MarkedDone {
+        at: "2026-12-21T11:00:00Z".into(),
+        why: "landed".into(),
+    });
+    let mut released = paused.clone();
+    released.released_at = Some("2026-12-21T11:00:00Z".into());
+    let mut parked = paused.clone();
+    parked.extra.insert(
+        crate::lane::PARKED.into(),
+        serde_json::json!({"at": "2026-12-21T11:00:00Z", "why": "later"}),
+    );
+    for meta in [done, released, parked] {
+        assert_eq!(comes_back(&meta), None);
+        assert!(resume_queue(std::slice::from_ref(&meta)).is_empty());
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            hold(&home, 1_000).unwrap_or_else(|e| unreachable!("{e:#}")),
+            None
+        );
+    }
+    home.save(&paused).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        hold(&home, 1_000).unwrap_or_else(|e| unreachable!("{e:#}")),
+        Some(Full::Paused { cooks: 1 })
+    );
+}

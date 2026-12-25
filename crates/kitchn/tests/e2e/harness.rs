@@ -623,6 +623,21 @@ impl Kitchen {
         Run::from(&output_within(self.cmd().args(args)))
     }
 
+    /// Runs `kitchn args` as the owner with nobody reading its output or
+    /// errors, as once the board that ran it has quit: its exit code.
+    pub fn kitchn_unread(&self, args: &[&str]) -> Option<i32> {
+        let (reader, writer) = std::io::pipe().unwrap_or_else(|e| unreachable!("{e}"));
+        drop(reader);
+        let errors = writer.try_clone().unwrap_or_else(|e| unreachable!("{e}"));
+        run_within(
+            self.cmd().args(args),
+            Some(writer.into()),
+            Some(errors.into()),
+        )
+        .status
+        .code()
+    }
+
     /// Runs `script` with bash, in the kitchen's environment, from the main
     /// checkout.
     pub fn shell(&self, script: &str) -> Run {
@@ -1322,14 +1337,14 @@ fn path_with(git: &Path, first: &[&Path]) -> String {
 /// [`run_within`].
 #[track_caller]
 pub fn output_within(cmd: &mut Command) -> Output {
-    run_within(cmd, None)
+    run_within(cmd, None, None)
 }
 
 /// [`run_until`] with [`patience`] as the bound.
 #[track_caller]
-pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>) -> Output {
+pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>, stderr: Option<Stdio>) -> Output {
     let mut bound = Bound::default();
-    run_until(cmd, stdout, || bound.now())
+    run_until(cmd, stdout, stderr, || bound.now())
 }
 
 /// `cmd`'s program and arguments, without the environment `Debug` shows.
@@ -1341,8 +1356,8 @@ fn words(cmd: &Command) -> String {
         .join(" ")
 }
 
-/// Runs `cmd` in a process group of its own, with `stdout` (`None`:
-/// captured), and fails the test unless it ends and its pipes close within
+/// Runs `cmd` in a process group of its own, with `stdout` and `stderr`
+/// (`None`: captured), and fails the test unless it ends and its pipes close within
 /// `bound`, read again as it runs: past it, the group is killed and its
 /// pipes are no longer read, so a stuck command or a child holding a pipe
 /// never hangs the suite. The failure names the command, the machine's load,
@@ -1351,13 +1366,14 @@ fn words(cmd: &Command) -> String {
 fn run_until(
     cmd: &mut Command,
     stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
     mut bound: impl FnMut() -> Duration,
 ) -> Output {
     use std::os::unix::process::CommandExt;
     let start = Instant::now();
     let mut child = cmd
         .stdout(stdout.unwrap_or_else(Stdio::piped))
-        .stderr(Stdio::piped())
+        .stderr(stderr.unwrap_or_else(Stdio::piped))
         .process_group(0)
         .spawn()
         .unwrap_or_else(|e| unreachable!("starting {cmd:?}: {e}"));
@@ -1612,7 +1628,7 @@ fn stuck(script: &str) -> String {
         }
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_until(&mut cmd, None, bound)
+        run_until(&mut cmd, None, None, bound)
     }))
     .err()
     .and_then(|e| e.downcast::<String>().ok())

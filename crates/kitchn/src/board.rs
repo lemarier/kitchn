@@ -2970,6 +2970,7 @@ fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
 /// `Err` when it did not, and the question is then not delivered.
 fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
     use crate::steps::{self, Step};
+    use std::os::unix::process::CommandExt as _;
     let question = steps::question(task, Some(n));
     steps::note(Step::BoardKey, 0, &question);
     let began = std::time::Instant::now();
@@ -2977,6 +2978,9 @@ fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, St
     let ran = Command::new(exe)
         .args(answer_args(task, n, text))
         .env(crate::ask::ON_BOARD, "1")
+        // The board is its pane's own program: when it quits, the terminal
+        // hangs up on its process group, and the answer must still arrive.
+        .process_group(0)
         .output();
     steps::note(Step::BoardSent, steps::millis(began), &question);
     match ran {

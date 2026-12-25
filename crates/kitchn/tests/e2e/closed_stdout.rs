@@ -1,6 +1,7 @@
 //! `kitchn status --json | head -c1` in a kitchen with a cook: kitchn ends
 //! quietly when its reader goes away, before or while it writes. An answer
-//! is delivered whoever reads what `kitchn answer` prints.
+//! is delivered whoever reads what `kitchn answer` prints, also when the
+//! board that sent it quits.
 
 use serde_json::json;
 
@@ -111,4 +112,58 @@ fn an_answer_refused_with_nobody_reading_still_fails_and_records_nothing() {
     let q = k.questions(&id).first().cloned().unwrap_or_default();
     assert!(q["answered_at"].is_null(), "{q}");
     assert_eq!(typed(&k, &block), before);
+}
+
+#[test]
+fn an_answer_sent_from_a_board_that_quits_is_delivered() {
+    let k = Kitchen::new();
+    k.real_boards();
+    k.start();
+    k.sous_ready("shop");
+    let (id, block) = asking(&k);
+    let board = k.sous()["board_block"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let pane = k
+        .pane(&board)
+        .unwrap_or_else(|| unreachable!("no board pane"));
+    let shows = |what: &str| {
+        wait_for(&format!("the board to draw {what:?}"), || {
+            pane.drawn().contains(what).then_some(())
+        });
+    };
+    shows("Withtax?");
+
+    // The answer waits for the cook's lines, held here, so the board is gone
+    // before it is claimed.
+    let lines = k.kr_home().join("lines");
+    std::fs::create_dir_all(&lines).unwrap_or_else(|e| unreachable!("{e}"));
+    let held = std::fs::File::create(lines.join(format!("{id}.lock")))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    held.lock().unwrap_or_else(|e| unreachable!("{e}"));
+    pane.type_keys("]]1\r");
+    shows("AnswerQ1with:withtax");
+    pane.type_keys("\r");
+    wait_for("the board's answer", || {
+        (!k.answers_given(&id).is_empty()).then_some(())
+    });
+    let pid = k.pane_pid(&board).to_string();
+    pane.type_keys("q");
+    wait_for("the board to quit", || {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+        (stat.is_empty() || stat.starts_with('Z')).then_some(())
+    });
+    assert!(k.questions(&id)[0]["answered_at"].is_null());
+
+    held.unlock().unwrap_or_else(|e| unreachable!("{e}"));
+    wait_for("the answer to be marked delivered", || {
+        let q = k.questions(&id).first().cloned()?;
+        (q["answered_at"].is_string() && q["delivering"].is_null()).then_some(())
+    });
+    delivered(&k, &id, &block);
 }

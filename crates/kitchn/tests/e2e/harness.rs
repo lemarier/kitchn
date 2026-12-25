@@ -524,6 +524,12 @@ impl Kitchen {
             // The machine, as the kitchen reads it: large and idle unless
             // a scenario says otherwise (Kitchen::set_load, set_cores).
             ("KITCHN_LOAD_FILE".into(), at(root.join("load"))),
+            // Checks run without their sandbox, which cannot be applied
+            // when the tests themselves run in one.
+            (
+                "KITCHN_SANDBOX_EXEC".into(),
+                at(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sandbox-exec")),
+            ),
         ]
     }
 

@@ -1,0 +1,87 @@
+;; The Seatbelt profile kitchn runs a repository's checks under: code a cook
+;; wrote, on the owner's machine. A later rule wins over an earlier one.
+;; The network is open: only sockets on this machine's disk are closed.
+(version 1)
+(allow default)
+
+;; Writing: temporary folders, and what is allowed again below.
+(deny file-write*)
+(allow file-write*
+    (subpath "/private/tmp")
+    (subpath "/private/var/tmp")
+    (regex #"^/private/var/folders/[^/]+/[^/]+/[CT](/|$)")
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/tty")
+    (literal "/dev/ptmx")
+    (regex #"^/dev/ttys[0-9]+$")
+    (regex #"^/dev/fd/"))
+
+;; The owner's home and kitchn's: names can be looked up, nothing is read,
+;; linked out, or written. What is allowed again names the same operations:
+;; file-read-data outranks file-read*.
+(deny file-read-data file-read-xattr file-link file-clone file-write*
+    (subpath (param "HOME"))
+    (subpath (param "KITCHN")))
+
+;; Toolchains, to run and read. kitchn fills in its lists of folders of the
+;; home (sandbox.rs).
+(define (cargo path) (string-append (param "CARGO") "/" path))
+(allow file-read-data file-read-xattr file-link file-clone
+    (subpath (param "CARGO"))
+    (subpath (param "RUSTUP"))
+    (literal (string-append (param "HOME") "/.config/git/ignore"))
+    (literal (string-append (param "HOME") "/.config/git/attributes"))
+    @TOOLS@)
+
+;; Build caches, to write too.
+(allow file-read-data file-read-xattr file-link file-clone file-write*
+    (subpath (cargo "registry"))
+    (subpath (cargo "git"))
+    (literal (cargo ".package-cache"))
+    (literal (cargo ".package-cache-mutate"))
+    (literal (cargo ".global-cache"))
+    (literal (cargo ".global-cache-journal"))
+    @CACHES@)
+
+;; Logins kept among them.
+(deny file-read-data file-read-xattr file-link file-clone
+    (literal (cargo "credentials"))
+    (literal (cargo "credentials.toml")))
+
+;; The checkout, what it builds in, its own temporary folder, and the
+;; repository it is a worktree of, read only.
+(allow file-read-data file-read-xattr (subpath (param "GIT")))
+;; Finding the current folder reads the names in each folder above it.
+(allow file-read-data
+    (path-ancestors (param "CHECKOUT"))
+    (path-ancestors (param "GIT"))
+    (path-ancestors (cargo "registry")))
+(allow file-read-data file-read-xattr file-link file-clone file-write*
+    (subpath (param "CHECKOUT"))
+    (subpath (param "BUILD"))
+    (subpath (param "TMP")))
+;; kitchn runs git here afterwards, outside the sandbox: the checkout keeps
+;; pointing at its own repository.
+(deny file-write* (literal (string-append (param "CHECKOUT") "/.git")))
+(deny file-write-unlink (literal (param "CHECKOUT")))
+
+;; Sockets: ssh-agent, gpg-agent, Rex, Docker, tmux and the rest are closed.
+;; Name lookups and the checks' own sockets are not.
+(deny network-outbound (remote unix-socket))
+(allow network-outbound
+    (literal "/private/var/run/mDNSResponder")
+    (remote unix-socket (subpath (param "CHECKOUT")))
+    (remote unix-socket (subpath (param "TMP"))))
+
+;; The Keychain.
+(deny mach-lookup
+    (global-name-regex #"^com\.apple\.(SecurityServer$|securityd|secd|security\.)"))
+
+;; Having another program do it, outside the sandbox.
+(deny appleevent-send lsopen job-creation)
+
+;; ps is setuid, which no sandboxed program may start, and checks use it. It
+;; can show the environment of the owner's other programs; so can a plain
+;; system call (sysctl's KERN_PROCARGS2), which no rule here closes.
+(allow process-exec (with no-sandbox) (literal "/bin/ps"))

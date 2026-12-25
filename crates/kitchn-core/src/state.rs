@@ -563,7 +563,7 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
     };
 
     if meta.role.is_headless() {
-        return observe_headless(&dir, &out, block, rex);
+        return observe_headless(&dir, &out, block, rex, meta.done.is_some());
     }
 
     // Marked done by hand (`kitchn done`): the sous-chef judged it finished,
@@ -642,6 +642,8 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
     }
     let decided = match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
+        // An error after the mark never undoes it; an order clears the mark.
+        "error" if meta.done.is_some() => TaskState::Done,
         "error" => TaskState::Failed,
         "idle" | "done" | "none" if finished => TaskState::Done,
         // An idle planner with a plan waits for the owner's decision.
@@ -659,13 +661,19 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
 
 /// A headless worker's state: its runner (kitchn headless) writes
 /// `exit.code` in `dir` when the agent ends, and its result to `out`.
+/// Marked done (`marked`), it works while its runner runs, then is done
+/// however the runner ends: that end is its cause, beside the mark, never
+/// over it.
 fn observe_headless(
     dir: &Path,
     out: &Path,
     block: &BlockId,
     rex: &impl Rex,
+    marked: bool,
 ) -> Result<Observation> {
-    let result = if non_empty(out) {
+    let result = if marked {
+        Mark::MarkedDone
+    } else if non_empty(out) {
         Mark::Final
     } else {
         Mark::Missing
@@ -677,7 +685,7 @@ fn observe_headless(
     };
     if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
         let code = code.trim().to_owned();
-        let state = if code == "0" && result == Mark::Final {
+        let state = if marked || (code == "0" && result == Mark::Final) {
             TaskState::Done
         } else {
             TaskState::Failed
@@ -687,6 +695,8 @@ fn observe_headless(
     let open = rex.program_status(block)?.is_some();
     let state = if open {
         TaskState::Working
+    } else if marked {
+        TaskState::Done
     } else {
         TaskState::Failed
     };
@@ -1409,6 +1419,44 @@ mod tests {
     }
 
     #[test]
+    fn a_headless_task_marked_done_ends_done_however_its_runner_ends() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Inspector;
+        m.done = Some(crate::task::MarkedDone {
+            at: "2026-12-24T13:22:20Z".into(),
+            why: "stopped by hand".into(),
+        });
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&m.id);
+        let gone = FakeRex {
+            status: None,
+            screen: "",
+        };
+        // Its runner gone without an exit code: still done, the runner's
+        // end recorded beside the mark.
+        let seen = state_why(&home, &m, &gone).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(seen.state, TaskState::Done);
+        assert_eq!(seen.result, Mark::MarkedDone);
+        assert_eq!(seen.cause, Cause::Runner { open: false });
+        // Its runner still running: working, as a marked pane at work is.
+        let running =
+            state_why(&home, &m, &agent("working")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(running.state, TaskState::Working);
+        assert_eq!(running.cause, Cause::Runner { open: true });
+        // A failing exit code with no result: done, the code beside it.
+        fs::write(dir.join("exit.code"), "1\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let ended = state_why(&home, &m, &gone).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(ended.state, TaskState::Done);
+        assert_eq!(ended.result, Mark::MarkedDone);
+        assert_eq!(ended.cause, Cause::ExitCode("1".into()));
+        // Unmarked, the same runner end is a failure.
+        m.done = None;
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state_of(&home, &m, &gone).ok(), Some(TaskState::Failed));
+    }
+
+    #[test]
     fn fallback_agent_is_recorded() {
         let (_t, home, wt) = setup();
         let mut m = cook(&home, &wt);
@@ -1554,6 +1602,16 @@ mod tests {
             screen: "",
         };
         assert_eq!(observe(&home, &m, &gone).ok(), Some(TaskState::Done));
+        // Its agent's later error never undoes the mark: it stays beside it.
+        let seen = state_why(&home, &m, &agent("error")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(seen.state, TaskState::Done);
+        assert_eq!(seen.to_string(), "rex status error, marked done");
+        let mut unmarked = m.clone();
+        unmarked.done = None;
+        assert_eq!(
+            observe(&home, &unmarked, &agent("error")).ok(),
+            Some(TaskState::Failed)
+        );
         // Told something new: working again, whatever the marker says.
         assert_eq!(
             observe(&home, &m, &agent("working")).ok(),

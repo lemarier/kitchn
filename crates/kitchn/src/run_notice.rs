@@ -91,23 +91,34 @@ pub fn line(meta: &TaskMeta, outcome: &Outcome<'_>) -> String {
     }
 }
 
-/// The key `run` ends under: its run id, else its exit file.
+/// What names `run`: its run id, else its exit file.
+fn run_name(run: &crate::headless::Run) -> String {
+    run.id
+        .as_ref()
+        .map_or_else(|| run.exit_file.display().to_string(), ToString::to_string)
+}
+
+/// The key `run` ends under: one per run. A failure's key is checked again
+/// when it is typed, so a task marked done meanwhile is told no failure.
 ///
 /// # Errors
 /// Never in practice: the key is hex digits.
-pub fn key(run: &crate::headless::Run) -> anyhow::Result<Key> {
-    Key::once(
-        &run.id
-            .as_ref()
-            .map_or_else(|| run.exit_file.display().to_string(), ToString::to_string),
-    )
+pub fn key(
+    run: &crate::headless::Run,
+    meta: &TaskMeta,
+    outcome: &Outcome<'_>,
+) -> anyhow::Result<Key> {
+    match outcome {
+        Outcome::Done { .. } => Key::once(&run_name(run)),
+        Outcome::Failed(_) => Key::run_failed(&meta.id, &run_name(run)),
+    }
 }
 
 /// Tells `meta`'s sous-chef how `run` ended. Best effort: a run's end is
 /// never failed by its notice, which says why it was not told instead.
 pub fn tell(run: &crate::headless::Run, meta: &TaskMeta, outcome: &Outcome<'_>) {
     let text = line(meta, outcome);
-    let told = key(run)
+    let told = key(run, meta, outcome)
         .and_then(|k| crate::sous::tell_once(&meta.root, &k, &Sender::Kitchn(Source::Run), &text));
     if let Err(e) = told {
         eprintln!("kitchn: the sous-chef was not told this run ended: {e:#}");
@@ -201,14 +212,25 @@ mod tests {
 
     #[test]
     fn a_run_ends_under_one_key_and_is_queued_once() {
-        let a = key(&run(Some("acme-research-cache#1"), "/t/exit.code")).ok();
-        let again = key(&run(Some("acme-research-cache#1"), "/other")).ok();
-        let retry = key(&run(Some("acme-research-cache#2"), "/t/exit.code")).ok();
-        let unnoted = key(&run(None, "/t/exit.code")).ok();
+        let m = meta("commis", &serde_json::json!({}));
+        let done = Outcome::Done {
+            out: Path::new("/o"),
+            verdict: None,
+        };
+        let failed = Outcome::Failed("exit 1".into());
+        let key = |r: &crate::headless::Run| key(r, &m, &done).ok();
+        let a = key(&run(Some("acme-research-cache#1"), "/t/exit.code"));
+        let again = key(&run(Some("acme-research-cache#1"), "/other"));
+        let retry = key(&run(Some("acme-research-cache#2"), "/t/exit.code"));
+        let unnoted = key(&run(None, "/t/exit.code"));
         assert!(a.is_some());
         assert_eq!(a, again, "the same run, the same key");
         assert_ne!(a, retry, "a retry is told on its own");
         assert_ne!(a, unnoted);
+        // A failure goes under its task's run-failed key, checked when typed.
+        let fail = super::key(&run(Some("acme-research-cache#1"), "/t"), &m, &failed).ok();
+        assert_eq!(fail, Key::run_failed(&m.id, "acme-research-cache#1").ok(),);
+        assert!(fail.is_some_and(|k| k.checked_when_typed()));
         // Queued twice (a notice retried), the outbox holds it once.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = kitchn_core::Home::new(tmp.path());

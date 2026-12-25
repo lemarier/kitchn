@@ -422,7 +422,14 @@ impl Chain<'_> {
                 .until
                 .saturating_duration_since(Instant::now());
             let who = crate::identity::rewrite_env(self.b.home, &scratch.dir);
-            match crate::rebase::replay(&scratch.dir, &c.head, base, left, &who)? {
+            match crate::rebase::replay(
+                &scratch.dir,
+                &c.head,
+                base,
+                left,
+                &who,
+                crate::rebase::Sign::AsBefore,
+            )? {
                 Ok(tip) => tip,
                 Err(why) => {
                     return Ok(Err(Left::Out(format!(
@@ -1077,16 +1084,10 @@ mod tests {
         assert_eq!(saved.extra[LANDED]["from"], h.head("rug").as_str());
         assert!(!saved.extra.contains_key(LANDING));
         // Its report names the old head, and still speaks for the new one.
-        assert!(super::super::landed_from(
-            &saved,
-            &h.head("rug")[..10],
-            &landing(rug).head
-        ));
-        assert!(!super::super::landed_from(
-            &saved,
-            "abcdef0",
-            &landing(rug).head
-        ));
+        let (own, on_main) = (h.head("rug"), &landing(rug).head);
+        let from = |reported: &str| super::super::made_from(&saved, &h.k.wt, reported, on_main);
+        assert!(from(&own[..10]));
+        assert!(!from("abcdef0") && !from(&h.head("lamp")));
     }
 
     #[test]

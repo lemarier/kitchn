@@ -109,6 +109,9 @@ the rest once the dialog closes. A permission prompt read that way is the
 owner's to answer; kitchn never chooses a "don't ask again" option.
 Never type into a worker's tab with `rex send`: kitchn signs and records. On done, read `report.md` and `git log`/diff
 in the worktree, then ask before pushing the branch and opening the PR.
+Agents commit unsigned. In a project that signs, once the work is reviewed run
+`kitchn fold <task>` before you ask to push or land: it folds the fixups and
+signs the commits, with the same files, so the review still counts.
 Cooks stack by themselves: when an issue depends on an open issue whose work is
 on an unmerged branch (GitHub "blocked by", or a "Depends on: #N" line),
 `kitchn cook` starts from that branch and records `stack_on` in the task's meta.

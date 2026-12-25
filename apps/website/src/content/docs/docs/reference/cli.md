@@ -239,6 +239,23 @@ push brings it up to date). A conflict is aborted, the branch left as it
 was, and the order to rebase it by hand printed. The task defaults to the
 caller's own; only the cook, its sous-chef or you may run it.
 
+### `kitchn fold`
+
+Fold a finished cook's `fixup!` commits and sign its commits as the project
+does. Cooks commit unsigned, and landing and the question to push refuse
+unsigned commits in a project that signs.
+
+```sh
+kitchn fold [--onto <branch>] <task>
+```
+
+Only the project's sous-chef and the owner may run it. The files stay the
+same. When a review is recorded, the branch must hold the reviewed files on
+the same base, and the signed head then counts as reviewed. Commits already
+on origin are left alone, and nothing changes while the cook is at work. A
+project that does not sign is only folded. `--onto` names the branch the work
+is for (default: the reviewed one, else the cook's base).
+
 ### `kitchn land`
 
 Push cooks' reviewed branches onto their target, together, through the pass.

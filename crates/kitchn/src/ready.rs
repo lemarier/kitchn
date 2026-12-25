@@ -917,13 +917,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn git_in(dir: &Path, args: &[&str]) -> String {
-        crate::repo::run("git", args, Some(dir))
-            .unwrap_or_else(|e| unreachable!("git {args:?}: {e}"))
-            .trim()
-            .to_owned()
-    }
+    use crate::test_git::run as git_in;
 
     /// [`check`] in a house with no settings of its own.
     fn check_in(meta: &TaskMeta) -> Result<Ready, NotReady> {

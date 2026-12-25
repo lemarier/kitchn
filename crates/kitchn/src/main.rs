@@ -116,6 +116,8 @@ mod sync;
 #[path = "../../kitchn-core/src/test_exe.rs"]
 mod test_exe;
 #[cfg(test)]
+mod test_git;
+#[cfg(test)]
 mod test_rex;
 mod tidy;
 mod time_use;

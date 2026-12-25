@@ -2029,8 +2029,8 @@ pub mod tests {
     }
 
     pub(super) fn sh(dir: &Path, args: &[&str]) -> String {
-        crate::repo::run(
-            "git",
+        crate::test_git::run(
+            dir,
             &[
                 &[
                     "-c",
@@ -2047,11 +2047,7 @@ pub mod tests {
                 args,
             ]
             .concat(),
-            Some(dir),
         )
-        .unwrap_or_else(|e| unreachable!("{e}"))
-        .trim()
-        .to_owned()
     }
 
     /// A house with one cook on branch `cook` from `origin/main`, its

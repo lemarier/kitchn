@@ -301,6 +301,8 @@ pub(super) fn check_branch(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use super::super::Outcome;
     use super::super::tests::{Kit, counted, land_in, later, plain_env, policy, runs_in, stand_in};
     use super::*;
@@ -530,6 +532,107 @@ mod tests {
         // The project's own command builds where it says, not the caller.
         let own = "test -z \"${CARGO_TARGET_DIR+x}\"";
         assert!(checks.commits(&checkouts, &[&sha], Some(own)).is_ok());
+    }
+
+    /// A kit with a commit of a Rust project and one after it, and the
+    /// environment of a check whose `cargo` makes a missing build folder as
+    /// the real one does: through a temporary folder beside it.
+    fn built_by_cargo() -> (Kit, [String; 2], Vec<(OsString, OsString)>) {
+        let k = Kit::new();
+        let one = k.commit("Cargo.toml", "", &format!("build: add a crate{WHY}"));
+        let two = k.commit("lamp.rs", "", &format!("feat: add a lamp{WHY}"));
+        let bin = k.remote.with_file_name("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(
+            &bin.join("cargo"),
+            r#"#!/bin/sh
+if ! test -d "$CARGO_TARGET_DIR"; then
+    made=$(mktemp -d "${CARGO_TARGET_DIR}XXXXXX") || exit 101
+    mv "$made" "$CARGO_TARGET_DIR" || exit 101
+fi
+echo x > "$CARGO_TARGET_DIR/built"
+"#,
+        );
+        let env = vec![
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", bin.display()).into(),
+            ),
+            ("HOME".into(), k.wt.clone().into()),
+        ];
+        (k, [one, two], env)
+    }
+
+    #[test]
+    fn the_built_in_check_has_its_build_folder_in_the_real_sandbox() {
+        let (k, [one, two], env) = built_by_cargo();
+        let checks = Checks {
+            home: &k.home,
+            task: &k.cook.id,
+            wt: &k.wt,
+            env: &env,
+            sandbox: Path::new(crate::sandbox::SEATBELT),
+            until: later(),
+        };
+        let root = k.home.root().join("checkouts");
+        let checkouts = Checkouts::new(root.clone(), 1);
+        assert!(!root.exists(), "nothing made its build folder before");
+        let checked = checks.commits(&checkouts, &[&one, &two], None);
+        if !crate::sandbox::tests::can_apply() {
+            assert!(
+                matches!(&checked, Err(NotPassed::Unknown(w)) if w.contains("the sandbox could not be applied")),
+                "{checked:?}"
+            );
+            return;
+        }
+        assert_eq!(
+            checked,
+            Ok(Passed {
+                ran: 2,
+                ..Passed::default()
+            })
+        );
+        assert!(root.join("0/target/built").is_file());
+        drop(checkouts);
+        assert!(!root.exists(), "the build folder goes with the checkouts");
+    }
+
+    #[test]
+    fn a_build_folder_that_cannot_be_made_is_not_a_failed_commit() {
+        let (k, [one, _], env) = built_by_cargo();
+        let checks = Checks {
+            home: &k.home,
+            task: &k.cook.id,
+            wt: &k.wt,
+            env: &env,
+            sandbox: &stand_in(),
+            until: later(),
+        };
+        let root = k.home.root().join("checkouts");
+        let target = root.join("0/target");
+        let elsewhere = k.remote.with_file_name("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap_or_else(|e| unreachable!("{e}"));
+        let link = |to: &Path| std::os::unix::fs::symlink(to, &target);
+        let in_the_way: [(&str, &dyn Fn() -> std::io::Result<()>); 3] = [
+            ("a file", &|| std::fs::write(&target, "")),
+            ("a link to a folder", &|| link(&elsewhere)),
+            ("a link to nothing", &|| link(&elsewhere.join("gone"))),
+        ];
+        for (what, put) in in_the_way {
+            let checkouts = Checkouts::new(root.clone(), 1);
+            std::fs::create_dir_all(root.join("0")).unwrap_or_else(|e| unreachable!("{e}"));
+            put().unwrap_or_else(|e| unreachable!("{what}: {e}"));
+            let checked = checks.commits(&checkouts, &[&one], None);
+            assert!(
+                matches!(&checked, Err(NotPassed::Unknown(w))
+                    if w.contains("could not run") && w.contains("is not a folder")),
+                "{what}: {checked:?}"
+            );
+            drop(checkouts);
+            assert!(!root.exists(), "{what} goes with the checkouts");
+            let left = std::fs::read_dir(&elsewhere).map(Iterator::count);
+            assert_eq!(left.ok(), Some(0), "{what}: nothing was followed");
+        }
     }
 
     #[test]

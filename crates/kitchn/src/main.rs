@@ -1655,7 +1655,8 @@ struct DishwashFlags {
     /// ids, default: all). A preview without `--confirm=<token>`.
     #[arg(long)]
     trim: bool,
-    /// The tasks (default: every open one).
+    /// The tasks, each with its finished inspections (default: every open
+    /// one).
     ids: Vec<String>,
 }
 

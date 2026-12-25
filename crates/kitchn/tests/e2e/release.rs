@@ -43,6 +43,17 @@ fn merged(n: u64, head: &str) -> Value {
     })
 }
 
+/// A finished inspection of `cook`, in its worktree: its id.
+fn inspect(k: &Kitchen, cook: &str) -> String {
+    let run = k.kitchn_as(cook, &["inspect", cook]).ok("kitchn inspect");
+    let id = run.stdout.split('\t').next().unwrap_or_default().to_owned();
+    wait_for("the inspection to finish", || {
+        let run = k.kitchn(&["status", "--json", &id]).ok("kitchn status");
+        run.stdout.contains("\"state\":\"done\"").then_some(())
+    });
+    id
+}
+
 #[test]
 fn release_all_releases_squash_merged_work_and_says_what_it_kept() {
     let k = Kitchen::on_github();
@@ -50,6 +61,7 @@ fn release_all_releases_squash_merged_work_and_says_what_it_kept() {
     k.sous_ready("shop");
     let steps = |file: &str| json!([{"commit": file}, {"report": "done"}, {"status": "idle"}]);
     k.agents(&json!([
+        {"when": "# Inspector brief", "do": [{"result": "Verdict: sound"}]},
         {"when": TASK, "do": steps("basket.txt")},
         {"when": OTHER, "do": steps("wishes.txt")},
     ]));
@@ -60,6 +72,7 @@ fn release_all_releases_squash_merged_work_and_says_what_it_kept() {
             wt.join(".kr-report.md").is_file().then_some(())
         });
     }
+    let inspection = inspect(&k, &a);
     k.gh_pulls(&json!([
         merged(12, &fold(&k, &a_wt, 12)),
         merged(13, &fold(&k, &b_wt, 13)),
@@ -106,6 +119,15 @@ fn release_all_releases_squash_merged_work_and_says_what_it_kept() {
     assert!(b_wt.join("late.txt").is_file());
     assert!(!a_wt.exists(), "the squash-merged cook stays");
     assert!(k.task(&a)["released_at"].is_string());
+    assert!(k.task(&inspection)["released_at"].is_string());
+    let pins = k.git(
+        &k.repo,
+        &["for-each-ref", "--format=%(refname)", "refs/kitchn/kept"],
+    );
+    assert!(
+        pins.starts_with(&format!("refs/kitchn/kept/{a}-")),
+        "{pins}"
+    );
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let told = |what: &str| {
         k.pane(&block)

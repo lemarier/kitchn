@@ -1,10 +1,14 @@
 //! Ready to land: a finished cook whose branch fast-forwards its target,
 //! with every commit signed and committed by the project's identity. Two
 //! triggers run `kitchn ready <task>` when a cook finishes: its own stop
-//! hook, once the turn's end is recorded ([`after_turn`]), and the watcher,
+//! hook, once the turn's end is recorded ([`start`]), and the watcher,
 //! when Rex shows it idle. Either may come first, and either alone is
 //! enough; the sous-chef is told once per head whichever does. Every result
-//! goes to watch.log, with why when nobody was told. The board and
+//! goes to watch.log, with why when nobody was told.
+//!
+//! A cook whose own job (`kitchn job`) runs has not finished: its record
+//! says which one it waits for ([`waits`]), and the job sweep asks again
+//! once that job has ended ([`look_again`]). The board and
 //! `kitchn status` show what it is ready for ([`ReadyFor`]).
 //!
 //! How the branch goes on depends on the project: through `kitchn land`, or
@@ -28,6 +32,7 @@ use kitchn_core::{Cause, Home, Mark, Observation, RexCli, Role, TaskId, TaskMeta
 use crate::change_head::ChangeState;
 use crate::change_work::{Files, Standing};
 use crate::code_host::CodeHost;
+use crate::jobs::Pending;
 use crate::outbox::{Key, Sender, Source};
 use crate::watch::{EventLevel, append_event};
 
@@ -40,6 +45,10 @@ pub const READY_TARGET: &str = "ready_target";
 /// The record's mark: what the head found ready goes on through, a
 /// [`ReadyFor`]; landing when it is not there.
 pub const READY_FOR: &str = "ready_for";
+
+/// The record's mark: what of its own jobs a cook with a final report
+/// waits for, a [`Pending`].
+pub const READY_WAITS: &str = "ready_waits";
 
 /// What a finished branch is ready for, as the board and `status` say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +95,8 @@ pub enum NotReady {
     Role(Role),
     /// The cook has not finished: its state, and what decided it.
     Unfinished(Observation),
+    /// The cook's report is final, but not the work of its own jobs.
+    Waits(Pending),
     /// Its record lacks this.
     Unrecorded(&'static str),
     /// Neither `origin/<base>` nor `<base>` names a commit.
@@ -116,6 +127,7 @@ impl fmt::Display for NotReady {
         match self {
             Self::Role(role) => write!(f, "it is a {role}, not a cook"),
             Self::Unfinished(seen) => write!(f, "it is {} ({seen})", seen.state),
+            Self::Waits(pending) => write!(f, "it {pending}"),
             Self::Unrecorded(what) => write!(f, "its record has no {what}"),
             Self::NoTarget(base) => write!(f, "its target {base} names no commit"),
             Self::NoBranch(branch) => write!(f, "its branch {branch} names no commit"),
@@ -453,6 +465,12 @@ pub fn shown_with(
     })
 }
 
+/// What of its own jobs `meta` was last found to wait for.
+#[must_use]
+pub fn waits(meta: &TaskMeta) -> Option<Pending> {
+    serde_json::from_value(meta.extra.get(READY_WAITS)?.clone()).ok()
+}
+
 /// [`shown_with`], read from git in the cook's worktree.
 #[must_use]
 pub fn shown(meta: &TaskMeta, state: &TaskState) -> Option<ReadyFor> {
@@ -599,15 +617,23 @@ fn mark(
         // with its order newer than the report.
         let over = turn_over(home, id);
         let seen = look(&meta)?;
-        if finished(&seen, over) {
-            check(&meta)
-        } else {
+        let tab_open = !matches!(seen.cause, Cause::PaneGone | Cause::NoPane);
+        if !finished(&seen, over) {
             Err(NotReady::Unfinished(seen))
+        } else if let Some(pending) = crate::jobs::pending(home, id, tab_open) {
+            Err(NotReady::Waits(pending))
+        } else {
+            check(&meta)
         }
     } else {
         Err(NotReady::Role(meta.role))
     };
+    let waits = match &ready {
+        Err(NotReady::Waits(pending)) => Some(serde_json::to_value(pending)?),
+        Ok(_) | Err(_) => None,
+    };
     let (meta, ()) = home.update_held(&held, id, |m| {
+        m.extra.remove(READY_WAITS);
         if let Ok(r) = &ready {
             // How another head went on says nothing of this one.
             if m.extra_str(READY_HEAD).as_ref() != Some(&r.head) {
@@ -618,6 +644,8 @@ fn mark(
                 .insert(READY_TARGET.into(), r.target_sha.clone().into());
         } else {
             clear(m);
+            m.extra
+                .extend(waits.map(|pending| (READY_WAITS.to_owned(), pending)));
         }
     })?;
     Ok((meta, ready))
@@ -656,7 +684,13 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     let notice = match line(&meta, &ready, &way) {
         Some(text) => {
             let text = text + &note.unwrap_or_default();
-            tell(home, &meta, &key, Source::Run, &text)?
+            let sent = unless_job_runs(home, id, &ready.head, || {
+                tell(home, &meta, &key, Source::Run, &text)
+            })?;
+            match sent {
+                Ok(notice) => notice,
+                Err(pending) => return Ok(Outcome::Skipped(NotReady::Waits(pending))),
+            }
         }
         None => Notice::Needless,
     };
@@ -665,6 +699,30 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
         way,
         notice,
     })
+}
+
+/// Sends the ready line of `head` with `send`, unless one of `id`'s jobs
+/// runs by now: the code host's answer may have taken a while since
+/// [`mark`]. `head`'s mark then goes, for what the cook waits for. No lock
+/// is held from this look to the line: a job started in between is missed.
+fn unless_job_runs(
+    home: &Home,
+    id: &TaskId,
+    head: &str,
+    send: impl FnOnce() -> Result<Notice>,
+) -> Result<Result<Notice, Pending>> {
+    // As for a closed tab: only a job that runs counts, not an untold end.
+    let Some(pending) = crate::jobs::pending(home, id, false) else {
+        return send().map(Ok);
+    };
+    let waits = serde_json::to_value(&pending)?;
+    home.update(id, |m| {
+        if m.extra_str(READY_HEAD).as_deref() == Some(head) {
+            clear(m);
+            m.extra.insert(READY_WAITS.into(), waits);
+        }
+    })?;
+    Ok(Err(pending))
 }
 
 /// Marks what `head` is ready for; with `None`, its pull request holds the
@@ -719,11 +777,37 @@ pub fn run(task: &str) -> Result<()> {
     Ok(())
 }
 
-/// Runs `kitchn ready` for cook `id`, whose turn's end was just recorded,
-/// without waiting for it: a stop hook must not hold its agent. It runs the
-/// kitchn installed now, so it works beside a watcher started by an older
-/// one.
-pub fn after_turn(home: &Home, id: &TaskId) {
+/// Asks again for each open cook held back by a job that holds it no
+/// longer. One that cannot be read is said and stays held for the next
+/// sweep.
+pub fn look_again(home: &Home, rex: &RexCli) {
+    let open = match home.open_tasks() {
+        Ok((open, _)) => open,
+        Err(e) => {
+            eprintln!("kitchn ready: {e:#}");
+            return;
+        }
+    };
+    for meta in open.iter().filter(|m| m.extra.contains_key(READY_WAITS)) {
+        match meta
+            .block
+            .as_ref()
+            .map_or(Ok(false), |b| rex.pane_exists(b))
+        {
+            Ok(tab_open) => {
+                if crate::jobs::pending(home, &meta.id, tab_open).is_none() {
+                    start(home, &meta.id);
+                }
+            }
+            Err(e) => eprintln!("kitchn ready: {}: {e:#}", meta.id),
+        }
+    }
+}
+
+/// Runs `kitchn ready` for cook `id` without waiting for it: a stop hook
+/// must not hold its agent. It runs the kitchn installed now, so it works
+/// beside a watcher started by an older one.
+pub fn start(home: &Home, id: &TaskId) {
     use std::os::unix::process::CommandExt as _;
     let started = Command::new(crate::launch::kitchn_exe())
         .args(["ready", id.as_str()])
@@ -1071,6 +1155,73 @@ mod tests {
         let head = git_in(&dir, &["rev-parse", "dana/feature"]);
         let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(saved.extra_str(READY_HEAD), Some(head));
+    }
+
+    #[test]
+    fn a_job_recorded_between_the_mark_and_the_line_holds_it_back() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (dir, _, _) = signed_repo(tmp.path());
+        let home = Home::new(tmp.path().join("home"));
+        let cook = cook(&dir);
+        let id = cook.id.clone();
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let marked = || {
+            mark(&home, &id, |_| {
+                Ok(Observation {
+                    state: TaskState::Done,
+                    // No tab: a job's end has nobody to be told to.
+                    cause: Cause::PaneGone,
+                    result: Mark::Final,
+                })
+            })
+            .ok()
+            .and_then(|(_, ready)| ready.ok())
+            .unwrap_or_else(|| unreachable!("not ready"))
+        };
+        let head = marked().head;
+        let lines = std::cell::Cell::new(0);
+        let send = || {
+            unless_job_runs(&home, &id, &head, || {
+                lines.set(lines.get() + 1);
+                Ok(Notice::Told)
+            })
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let (job, mut child) = crate::jobs::start_in(
+            &home,
+            id.clone(),
+            Some("check"),
+            crate::jobs::JobRun {
+                log: Path::new("check.log"),
+                cwd: tmp.path(),
+                command: &["sleep".to_owned(), "300".to_owned()],
+            },
+            crate::job_log::Watch::default(),
+            None,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let refused = send();
+        let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        // Ended before any assertion: nothing outlives a failure.
+        crate::repo::run("kill", &["-KILL", "--", &format!("-{}", job.pgid)], None)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let _ = child.wait();
+        let pending = Pending::Job {
+            id: job.id,
+            name: "check".into(),
+        };
+        assert_eq!(refused, Err(pending.clone()));
+        assert_eq!(lines.get(), 0, "no line");
+        assert_eq!(saved.extra_str(READY_HEAD), None, "the mark is dropped");
+        assert_eq!(waits(&saved), Some(pending));
+
+        // Nothing runs any more: marked again, the line goes.
+        assert_eq!(marked().head, head);
+        assert_eq!(send(), Ok(Notice::Told));
+        assert_eq!(lines.get(), 1);
+        let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str(READY_HEAD), Some(head.clone()));
+        assert_eq!(waits(&saved), None);
     }
 
     #[test]

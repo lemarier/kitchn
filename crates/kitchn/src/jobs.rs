@@ -1099,6 +1099,64 @@ fn keeps_by(home: &Home, meta: &TaskMeta, by_worktree: bool) -> Option<String> {
         })
 }
 
+/// What a task's own jobs still hold back: its work is not finished before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Pending {
+    /// This job runs, or its end is still to be told to the task.
+    Job {
+        /// Its number.
+        id: JobId,
+        /// Its name.
+        name: String,
+    },
+    /// Whether one runs could not be read.
+    Unread {
+        /// Why.
+        why: String,
+    },
+}
+
+impl fmt::Display for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Job { id, name } => write!(f, "waits for its job {id} ({name})"),
+            Self::Unread { why } => write!(f, "waits: its jobs could not be read ({why})"),
+        }
+    }
+}
+
+/// What of the jobs `task` owns is pending. A job that ended, or is gone
+/// without an end line, is pending only until the task hears it, and only
+/// with its tab open (`tab_open`): a closed one cannot hear it.
+#[must_use]
+pub fn pending(home: &Home, task: &TaskId, tab_open: bool) -> Option<Pending> {
+    let unread = |why: String| Some(Pending::Unread { why });
+    let (jobs, bad) = match load_all(home) {
+        Ok(found) => found,
+        Err(e) => return unread(format!("{e:#}")),
+    };
+    if let Some(why) = bad.into_iter().next() {
+        return unread(why);
+    }
+    jobs.into_iter()
+        .filter(|j| j.owner == *task)
+        .find_map(|j| match state(&j) {
+            Ok(JobState::Ended(_) | JobState::Failed(_) | JobState::Gone)
+                if !tab_open || j.owner_told.is_some() || j.stopped_at.is_some() =>
+            {
+                None
+            }
+            Ok(JobState::Running | JobState::Ended(_) | JobState::Failed(_) | JobState::Gone) => {
+                Some(Pending::Job {
+                    id: j.id,
+                    name: j.name,
+                })
+            }
+            Err(e) => unread(format!("job {}: {e:#}", j.id)),
+        })
+}
+
 /// Who hears a line about a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hearer {
@@ -1763,8 +1821,9 @@ pub fn run_forget(id: JobId) -> Result<()> {
 /// each minute, telling once how each job ended, to the task or sous-chef
 /// that started it and, for a failure or a check, to its sous-chef, and a
 /// sous-chef once about a job of its project gone quiet; with `ended`, a
-/// job's own as it ends, for that job alone. The watcher's also closes a
-/// jobs pane its cook left behind ([`crate::jobs_pane`]).
+/// job's own as it ends, for that job alone. Both then look again at the
+/// cooks held back by a job ([`crate::ready::look_again`]). The watcher's
+/// also closes a jobs pane its cook left behind ([`crate::jobs_pane`]).
 ///
 /// # Errors
 /// When the jobs cannot be listed or a record cannot be saved.
@@ -1785,12 +1844,17 @@ pub fn run_sweep(confirm: bool, ended: Option<&Path>) -> Result<()> {
         To::Task(task) => type_into_task(&home, &rex, task, text, house),
     };
     if let Some(exit_file) = ended {
-        return sweep_ended(&home, exit_file, ENDED_WAITS, confirm, &mut tell);
+        let told = sweep_ended(&home, exit_file, ENDED_WAITS, confirm, &mut tell);
+        if confirm {
+            crate::ready::look_again(&home, &rex);
+        }
+        return told;
     }
     let told = sweep_in(&home, confirm, &mut tell);
     if !confirm {
         return told;
     }
+    crate::ready::look_again(&home, &rex);
     // Whatever came of the ends: neither keeps the other from being done.
     let cleaned = crate::jobs_pane::sweep(&home, &rex);
     if let (Err(_), Err(e)) = (&told, &cleaned) {
@@ -3209,6 +3273,49 @@ mod tests {
         // A record that cannot be read may be a running job.
         fs::write(record_path(&home, JobId(9)), "{").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(keeps(&home, &owner).is_some_and(|w| w.contains("could not be read")));
+    }
+
+    #[test]
+    fn a_job_is_pending_while_it_runs_and_until_its_task_hears_its_end() {
+        let (tmp, home) = home();
+        let of = |task: &str, tab_open| pending(&home, &id(task), tab_open);
+        assert_eq!(of("t1", true), None, "no job at all");
+        let log = tmp.path().join("p.log");
+        // This test's own process: it runs.
+        let started = seen(std::process::id())
+            .ok()
+            .flatten()
+            .map_or_else(|| unreachable!("ps lists this process"), |s| s.start);
+        let mut job = record(&home, "t1", &log, started);
+        job.pid = std::process::id();
+        save(&home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let held = Some(Pending::Job {
+            id: job.id,
+            name: job.name.clone(),
+        });
+        assert_eq!(of("t1", true), held);
+        assert_eq!(of("t1", false), held, "it runs, its tab closed or not");
+        assert_eq!(of("t2", true), None, "another task's");
+
+        // Gone without an end line: until it is told, stopped, or the tab
+        // is closed.
+        job.started = 1;
+        job.owner_told = None;
+        save(&home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Gone));
+        assert_eq!(of("t1", true), held);
+        assert_eq!(of("t1", false), None);
+        let mut told = job.clone();
+        told.owner_told = Some(utc_from_unix(5));
+        save(&home, &told).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(of("t1", true), None);
+        job.stopped_at = Some(utc_from_unix(5));
+        save(&home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(of("t1", true), None);
+
+        // A record that cannot be read may be a running job.
+        fs::write(record_path(&home, JobId(9)), "{").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(of("t1", true), Some(Pending::Unread { .. })));
     }
 
     #[test]

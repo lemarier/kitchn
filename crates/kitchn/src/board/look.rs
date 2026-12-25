@@ -196,8 +196,13 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         }
         (TaskState::Blocked(_), _, _) => it("?", ASK, "asked its sous-chef".into()),
         (TaskState::Starting, _, _) => it("◌", BUSY, "starting".into()),
-        (TaskState::Working, _, _) => it("●", BUSY, r.stage.clone()),
         (TaskState::Done, _, _) if r.settled => it("✓", GOOD, "done".into()),
+        (TaskState::Done, Some(Stage::Inspecting), _) => {
+            it("●", BUSY, "done: being inspected".into())
+        }
+        (TaskState::Working, _, _) | (TaskState::Done, _, Some(Waiting::Job)) => {
+            it("●", BUSY, r.stage.clone())
+        }
         // Unknown is never settled: the owner looks at the branch.
         (TaskState::Done, Some(Stage::Ready | Stage::InReview), Some(Waiting::Unreadable)) => {
             it("!", BAD, "branch unreadable: look at its worktree".into())
@@ -232,9 +237,6 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         }
         (TaskState::Done, Some(Stage::ToInspect), _) => {
             it("○", crate::palette::WARN, "done: inspection next".into())
-        }
-        (TaskState::Done, Some(Stage::Inspecting), _) => {
-            it("●", BUSY, "done: being inspected".into())
         }
         (TaskState::Done, Some(Stage::Revise), _) => {
             it("○", crate::palette::WARN, "revise: fix round next".into())
@@ -632,6 +634,21 @@ mod tests {
             said(Stage::Ready, push, land),
             (Lane::NeedsYou, "sound: ready to land".into())
         );
+        // Its own job runs: nobody is asked to push or inspect yet.
+        for step in [
+            Stage::Ready,
+            Stage::Revise,
+            Stage::ToInspect,
+            Stage::InReview,
+        ] {
+            let mut r = row(TaskState::Done, Some(step), Some(Waiting::Job));
+            r.stage = "waits for its job 3 (check)".into();
+            let at = place(&r);
+            assert_eq!(
+                (at.lane, at.why.as_str()),
+                (Lane::Working, "waits for its job 3 (check)")
+            );
+        }
         // Being inspected, or unreadable: that comes first.
         assert_eq!(
             said(Stage::Inspecting, push, land),

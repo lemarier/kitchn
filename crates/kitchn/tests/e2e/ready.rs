@@ -368,3 +368,129 @@ fn an_overlap_that_appears_after_the_notice_is_told_once() {
     }
     assert_eq!((lines(&ready), lines("overlaps #7")), (2, 1));
 }
+
+/// Kills the job's process group whatever the test did.
+struct Reaper(i64);
+
+impl Reaper {
+    /// The cook's job 1, once it is recorded.
+    fn of_job(k: &Kitchen) -> Self {
+        Self(wait_for("the cook's job", || {
+            crate::harness::read_json(&k.kr_home().join("jobs/1.json"))["pgid"].as_i64()
+        }))
+    }
+
+    fn kill(&self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0)])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Starts job 1 (check), which runs until the file `go` is in the worktree.
+fn check_job() -> Value {
+    json!({"kitchn": ["job", "start", "--name", "check", "--log", "check.log", "--",
+                      "sh", "-c", "while [ ! -e go ]; do sleep 0.05; done; echo passed"]})
+}
+
+const HELD: &str = "not ready to land: it waits for its job 1 (check)";
+
+#[test]
+fn a_cook_whose_job_runs_is_told_ready_once_when_the_job_has_ended() {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        check_job(),
+        {"report": "done"},
+        {"status": "idle"},
+        {"stop": "Done but for the check."},
+        {"await": "checked"},
+        {"commit": "size.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let _reaper = Reaper::of_job(&k);
+    let early = reported(&k, &wt);
+    assert_eq!(results(&k, &id, 1), [HELD]);
+    assert_eq!(told(&k, &id, &early), 0);
+    assert!(k.task(&id)["ready_head"].is_null());
+    let status = k.kitchn(&["status"]).ok("kitchn status");
+    assert!(
+        status
+            .stdout
+            .lines()
+            .any(|l| l.contains(&id) && l.contains("waits for its job 1 (check)")),
+        "{}",
+        status.stdout
+    );
+    // Every other look while it runs says the same, and so does the sweep.
+    k.watcher_kitchn(None, &["job", "sweep", "--confirm"])
+        .ok("kitchn job sweep");
+    k.settle();
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(results(&k, &id, 2), [HELD, HELD]);
+
+    // The end goes to the cook, which has yet to act on it.
+    fs::write(wt.join("go"), "").unwrap_or_else(|e| unreachable!("{e}"));
+    wait_for("the cook told of its job's end", || {
+        crate::harness::read_json(&k.kr_home().join("jobs/1.json"))["ownerTold"]
+            .is_string()
+            .then_some(())
+    });
+    k.settle();
+    assert_eq!(told(&k, &id, &early), 0, "its report is not final yet");
+
+    signal(&k, "checked");
+    let last = wait_for("the ready line", || {
+        let head = k.git(&wt, &["rev-parse", "HEAD"]);
+        (told(&k, &id, &head) == 1).then_some(head)
+    });
+    assert_ne!(last, early, "the head it has now");
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(told(&k, &id, &last), 1);
+    assert_eq!(told(&k, &id, &early), 0);
+}
+
+#[test]
+fn a_job_gone_without_an_end_line_holds_a_closed_cook_no_longer() {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        check_job(),
+        {"report": "done"},
+        {"status": "idle"},
+        {"stop": "Done but for the check."},
+    ]}]));
+    let (id, block, wt) = k.cook(TASK);
+    let reaper = Reaper::of_job(&k);
+    let head = reported(&k, &wt);
+    assert_eq!(results(&k, &id, 1), [HELD]);
+    k.close_pane(&block);
+    // Killed with its wrapper: no exit code, and nothing tells its end but
+    // the watcher's sweep, which finds no tab to type it into.
+    reaper.kill();
+    wait_for("the job gone without an end line", || {
+        let list = k.kitchn(&["job", "list", "--json"]).ok("kitchn job list");
+        let jobs: Value = serde_json::from_str(&list.stdout).ok()?;
+        (jobs[0]["state"] == "gone" && jobs[0]["exit"].is_null()).then_some(())
+    });
+    for _ in 0..2 {
+        k.watcher_kitchn(None, &["job", "sweep", "--confirm"])
+            .ok("kitchn job sweep");
+        k.settle();
+    }
+    let all = results(&k, &id, 2);
+    assert_eq!(all.len(), 2, "looked at again once: {all:?}");
+    assert!(all[1].ends_with(": sous-chef told"), "{all:?}");
+    assert_eq!(told(&k, &id, &head), 1);
+}

@@ -1612,6 +1612,19 @@ struct InspectFlags {
     now: bool,
 }
 
+impl InspectFlags {
+    /// What they ask for.
+    fn args(&self) -> inspect::InspectArgs<'_> {
+        inspect::InspectArgs {
+            subject: &self.subject,
+            agent: self.agent,
+            model: self.model.clone(),
+            retry_of: None,
+            checks: self.checks,
+        }
+    }
+}
+
 /// `kitchn headless`'s arguments.
 #[derive(Debug, Args)]
 struct HeadlessFlags {
@@ -1837,6 +1850,13 @@ fn run(mut cli: Cli) -> Result<()> {
     let Some((kind, now, subject)) = admission(&cli.command) else {
         return dispatch(cli);
     };
+    // Before it waits for room: the inspection that runs answers it.
+    if let Command::Inspect(flags) = &cli.command
+        && !queue::admitted()
+        && inspect::join_running(&flags.args())?
+    {
+        return Ok(());
+    }
     let from = match &cli.command {
         Command::Cook(flags) => flags.from.as_deref(),
         _ => None,
@@ -2009,23 +2029,10 @@ fn run_dishwash(cmd: Command) -> Result<()> {
 /// `kitchn context`.
 /// `kitchn inspect`.
 fn run_inspect(cmd: Command) -> Result<()> {
-    let Command::Inspect(InspectFlags {
-        agent,
-        model,
-        subject,
-        checks,
-        ..
-    }) = cmd
-    else {
+    let Command::Inspect(flags) = cmd else {
         anyhow::bail!("not an inspect command");
     };
-    inspect::run(&inspect::InspectArgs {
-        subject: &subject,
-        agent,
-        model,
-        retry_of: None,
-        checks,
-    })
+    inspect::run(&flags.args())
 }
 
 /// `kitchn wait`, `kitchn wait-proc` and `kitchn ci`.

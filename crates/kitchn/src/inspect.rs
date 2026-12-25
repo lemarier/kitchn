@@ -7,10 +7,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
     Agent, Briefs, Card, Home, InspectBrief, Place, Reader, RexCli, Role, SplitDirection, TaskId,
-    TaskMeta, collect, install_standards, output_path, role_card, standards_for,
+    TaskMeta, TaskState, collect, install_standards, output_path, role_card, standards_for,
 };
 
 use crate::launch::{Headless, repo_place};
+use crate::pipeline::INSPECTED_HEAD;
+
+/// The inspection's record: the model its agent was started with; none for
+/// the agent's own default.
+const MODEL: &str = "model";
+
+/// The inspection's record: the kitchn that opens its pane, until the pane
+/// is known or Rex could not say whether it opened.
+const STARTER_PID: &str = "starter_pid";
 
 /// The options of `kitchn inspect`.
 pub struct InspectArgs<'a> {
@@ -73,6 +82,170 @@ fn self_inspection_refused(home: &Home, subject: &TaskMeta, requester: &str) -> 
             "{id} already ran {this_round} inspections this round: the sous-chef starts the next one. List what is still open in your report and stop."
         )
     })
+}
+
+/// What a request for an inspection asks, as far as one already running
+/// may answer it.
+struct Request<'a> {
+    /// The task that asks (`KR_TASK`); empty for the owner.
+    requester: &'a str,
+    /// The agent named on purpose.
+    agent: Option<Agent>,
+    /// The model named on purpose.
+    model: Option<&'a str>,
+    /// The cook's checks its findings wait for.
+    checks: Option<crate::jobs::JobId>,
+    /// It retries a failed round: it always runs, as its incident follows
+    /// the run it starts.
+    retry: bool,
+}
+
+impl<'a> Request<'a> {
+    /// The request `args` make as `requester`.
+    fn of(args: &'a InspectArgs<'_>, requester: &'a str) -> Self {
+        Self {
+            requester,
+            agent: args.agent,
+            model: args.model.as_deref(),
+            checks: args.checks,
+            retry: args.retry_of.is_some(),
+        }
+    }
+}
+
+/// Whether the inspection `insp` still runs or starts. One whose pane never
+/// opened, the kitchn that was opening it gone, does not.
+fn runs(home: &Home, rex: &RexCli, insp: &TaskMeta) -> Result<bool> {
+    let starter = insp
+        .extra
+        .get(STARTER_PID)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok());
+    if insp.block.is_none() && starter.is_some_and(|pid| !crate::queue::running(pid)) {
+        return Ok(false);
+    }
+    let state = kitchn_core::observe(home, insp, rex)
+        .with_context(|| format!("reading whether {} still runs", insp.id))?;
+    Ok(match state {
+        TaskState::Starting | TaskState::Working | TaskState::Blocked(_) => true,
+        TaskState::Done | TaskState::Failed => false,
+    })
+}
+
+/// An inspection that runs already and answers a request.
+#[derive(Debug)]
+struct Joined {
+    /// It, the request on its record.
+    insp: TaskMeta,
+    /// The checks its findings waited for, when the request named others.
+    replaced: Option<crate::jobs::JobId>,
+}
+
+/// The inspection of `subject` at `head` that runs already and answers
+/// `ask`, under the house lock: `ask` is put on its record, so its result
+/// also reaches the cook when the cook asks, with its checks when it named
+/// them, in place of any named before (the sous-chef is told of every inspection's end). `None` when one
+/// is to start: none runs at `head`, `ask` names another agent or model, or
+/// `head` is not known. A cook whose inspections the sous-chef starts by
+/// hand joins none.
+fn join_held(
+    home: &Home,
+    rex: &RexCli,
+    lock: &kitchn_core::HouseLock,
+    subject: &TaskMeta,
+    head: &str,
+    ask: &Request<'_>,
+) -> Result<Option<Joined>> {
+    let by_subject = ask.requester == subject.id.as_str();
+    if head.is_empty() || ask.retry || (by_subject && crate::fix::inspects_by_hand(subject)) {
+        return Ok(None);
+    }
+    for insp in crate::tidy::inspections_of(home, &subject.id)? {
+        let answers = insp.is_open()
+            && insp.subject.as_ref() == Some(&subject.id)
+            && insp.extra_str(INSPECTED_HEAD).as_deref() == Some(head)
+            && ask.agent.is_none_or(|a| a == insp.agent)
+            && ask
+                .model
+                .is_none_or(|m| insp.extra_str(MODEL).as_deref() == Some(m));
+        if !answers || !runs(home, rex, &insp)? {
+            continue;
+        }
+        let (insp, replaced) = home.update_held(lock, &insp.id, |m| {
+            if by_subject {
+                m.extra.insert("requested_by".into(), ask.requester.into());
+            }
+            let job = ask.checks?;
+            let before = crate::pipeline::checks_job(m);
+            m.extra
+                .insert(crate::pipeline::CHECKS_JOB.into(), job.get().into());
+            before.filter(|b| *b != job)
+        })?;
+        return Ok(Some(Joined { insp, replaced }));
+    }
+    Ok(None)
+}
+
+/// Which checks' result comes with the findings, when a join changed that.
+fn replaced_line(joined: &Joined) -> Option<String> {
+    let old = joined.replaced?;
+    let new = crate::pipeline::checks_job(&joined.insp)?;
+    Some(format!(
+        " Its findings come with the result of job {new}, in place of job {old}."
+    ))
+}
+
+/// Says which inspection runs already, and who gets its result; a request
+/// the queue ran names it as its task, which `kitchn wait` then waits for.
+fn say_joined(home: &Home, joined: &Joined, subject: &TaskMeta, requester: &str) {
+    let insp = &joined.insp;
+    crate::queue::note_started(home, &insp.id);
+    let head = insp.extra_str(INSPECTED_HEAD).unwrap_or_default();
+    let head: String = head.chars().take(8).collect();
+    let to = if requester == subject.id.as_str() {
+        "it is typed into this tab once it ends (or kitchn wait shows it)"
+    } else {
+        "the sous-chef is told once it ends"
+    };
+    println!(
+        "{id}\talready inspects {} at {head}: nothing started; {to}.{} Its result: {}",
+        subject.id,
+        replaced_line(joined).unwrap_or_default(),
+        output_path(home, insp).display(),
+        id = insp.id,
+    );
+}
+
+/// Joins the inspection of the subject's current commit that already runs,
+/// if one does, and says so: then nothing is to start. Looked for before
+/// the command waits for room, which would start it once that one ended.
+///
+/// # Errors
+/// When the subject, its commit or its inspections cannot be read.
+pub fn join_running(args: &InspectArgs<'_>) -> Result<bool> {
+    let home = Home::from_env()?;
+    let subject = home.load(&TaskId::new(args.subject)?)?;
+    let requester = std::env::var("KR_TASK").unwrap_or_default();
+    let Some(wt) = subject.worktree.as_deref().filter(|wt| wt.is_dir()) else {
+        return Ok(false);
+    };
+    if !subject.is_open() {
+        return Ok(false);
+    }
+    checks_of(&home, &subject, args.checks)?;
+    let head = if subject.role == Role::Cook {
+        cook_heads(wt, subject.branch.as_deref(), "")?.0
+    } else {
+        subject.extra_str("head").unwrap_or_default()
+    };
+    let lock = home.lock()?;
+    let ask = Request::of(args, &requester);
+    let joined = join_held(&home, &RexCli::from_env(), &lock, &subject, &head, &ask)?;
+    drop(lock);
+    if let Some(joined) = &joined {
+        say_joined(&home, joined, &subject, &requester);
+    }
+    Ok(joined.is_some())
 }
 
 /// The first free `<subject>-inspect-<n>` (at most 999 inspections).
@@ -170,20 +343,31 @@ fn cook_heads(wt: &Path, branch: Option<&str>, report: &str) -> Result<(String, 
     Ok((head, named.to_owned()))
 }
 
+/// What [`reserve`] came to.
+#[derive(Debug)]
+enum Reserved {
+    /// This inspection is to start.
+    New(TaskMeta),
+    /// This one runs already and answers the request.
+    Joined(Joined),
+}
+
 /// Picks the inspection's id and saves its first record (`make` builds it
 /// for the id) in one step under the house lock, which `dishwash --confirm`
 /// holds for its whole pass: once saved, dishwash sees the inspection uses
 /// the worktree; if dishwash removed it first, this refuses. The round limit
 /// of a cook inspecting itself is checked in the same step, so two
-/// inspections started at once cannot both take the last one, nor one id.
+/// inspections started at once cannot both take the last one, nor one id;
+/// nor do both start when they are for the same `head`: the second joins.
 fn reserve(
     home: &Home,
+    rex: &RexCli,
     wt: &Path,
-    subject_id: &TaskId,
-    requester: &str,
+    (subject_id, head): (&TaskId, &str),
+    ask: &Request<'_>,
     make: impl FnOnce(TaskId) -> TaskMeta,
-) -> Result<TaskMeta> {
-    let _lock = home.lock()?;
+) -> Result<Reserved> {
+    let lock = home.lock()?;
     if !wt.is_dir() {
         bail!("its worktree is gone: {}", wt.display());
     }
@@ -191,28 +375,39 @@ fn reserve(
     if !subject.is_open() {
         bail!("{subject_id} was released");
     }
-    if let Some(why) = self_inspection_refused(home, &subject, requester) {
+    if let Some(joined) = join_held(home, rex, &lock, &subject, head, ask)? {
+        return Ok(Reserved::Joined(joined));
+    }
+    if let Some(why) = self_inspection_refused(home, &subject, ask.requester) {
         bail!(why);
     }
     let meta = make(next_id(home, subject_id)?);
     home.save(&meta)?;
-    Ok(meta)
+    Ok(Reserved::New(meta))
 }
 
 /// The error for an inspection whose pane did not open. When Rex did not
 /// confirm it, the pane may run and the record stays starting; else the
 /// record is marked launch failed, so it reads failed and is not waited on.
-fn not_opened(home: &Home, meta: &mut TaskMeta, e: anyhow::Error) -> anyhow::Error {
-    if crate::launch::open_unconfirmed(&e) {
-        return crate::launch::left_starting(&e, &meta.id);
-    }
-    meta.extra.insert(
-        kitchn_core::LAUNCH_FAILED.into(),
-        serde_json::Value::Bool(true),
-    );
-    match crate::launch::save_launched_locked(home, meta) {
-        Ok(()) => e,
-        Err(save) => e.context(format!("and marking {} failed: {save:#}", meta.id)),
+fn not_opened(home: &Home, id: &TaskId, e: anyhow::Error) -> anyhow::Error {
+    let unconfirmed = crate::launch::open_unconfirmed(&e);
+    let saved = home.update(id, |m| {
+        if unconfirmed {
+            // Its pane may run though this kitchn ends.
+            m.extra.remove(STARTER_PID);
+        } else {
+            m.extra
+                .insert(kitchn_core::LAUNCH_FAILED.into(), true.into());
+        }
+    });
+    let e = if unconfirmed {
+        crate::launch::left_starting(&e, id)
+    } else {
+        e
+    };
+    match saved {
+        Ok(_) => e,
+        Err(save) => e.context(format!("and recording that on {id} failed: {save:#}")),
     }
 }
 
@@ -353,11 +548,45 @@ fn checkout_of(subject: &TaskMeta) -> Result<PathBuf> {
     Ok(wt)
 }
 
+/// The first record of the inspection `id` of `subject` by `agent` in `wt`.
+fn new_record(
+    id: TaskId,
+    subject: &TaskMeta,
+    agent: Agent,
+    wt: &Path,
+    extra: BTreeMap<String, serde_json::Value>,
+) -> TaskMeta {
+    TaskMeta {
+        id,
+        role: Role::Inspector,
+        repo: subject.repo.clone(),
+        root: subject.root.clone(),
+        worktree: Some(wt.to_path_buf()),
+        agent,
+        window: None,
+        block: None,
+        issue: None,
+        pr: None,
+        branch: None,
+        subject: Some(subject.id.clone()),
+        created_at: Some(crate::util::now_utc()),
+        released_at: None,
+        done: None,
+        extra,
+    }
+}
+
 /// `kitchn inspect`.
 pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let subject_id = TaskId::new(args.subject)?;
+    // One the queue started, or asked for from inside kitchn, comes here
+    // without the look taken at the door. Before the branch is rebased: the
+    // running inspection reads the commit it has.
+    if join_running(args)? {
+        return Ok(());
+    }
     let subject = collect(&home, &home.load(&subject_id)?)?;
     crate::account::use_root(&home, &subject.root)?;
     let artifact_path = output_path(&home, &subject);
@@ -395,33 +624,25 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     )?;
     let mut extra = BTreeMap::new();
     extra.insert("requested_by".into(), requester.clone().into());
-    extra.extend(crate::pipeline::record(checks, head));
+    extra.insert(MODEL.into(), model.clone().into());
+    extra.insert(STARTER_PID.into(), std::process::id().into());
+    extra.extend(crate::pipeline::record(checks, head.clone()));
     if let Some(of) = args.retry_of {
         extra.insert(crate::incident::RETRY_OF.into(), of.as_str().into());
     }
-    let make = |id: TaskId| TaskMeta {
-        id,
-        role: Role::Inspector,
-        repo: subject.repo.clone(),
-        root: subject.root.clone(),
-        worktree: Some(wt.clone()),
-        agent,
-        window: None,
-        block: None,
-        issue: None,
-        pr: None,
-        branch: None,
-        subject: Some(subject_id.clone()),
-        created_at: Some(crate::util::now_utc()),
-        released_at: None,
-        done: None,
-        extra,
-    };
+    let make = |id: TaskId| new_record(id, &subject, agent, &wt, extra);
     // Placed, and its agent found, before the record is saved, so a refusal
     // here leaves none.
     let place = place_for(&rex, &subject)?;
     crate::launch::agent_bin(agent)?;
-    let mut meta = reserve(&home, &wt, &subject_id, &requester, make)?;
+    let ask = Request::of(args, &requester);
+    let meta = match reserve(&home, &rex, &wt, (&subject_id, &head), &ask, make)? {
+        Reserved::New(meta) => meta,
+        Reserved::Joined(joined) => {
+            say_joined(&home, &joined, &subject, &requester);
+            return Ok(());
+        }
+    };
     let id = meta.id.clone();
     let tdir = home.task_dir(&id);
     // Reserved but not started: a brief that cannot be written marks it
@@ -429,7 +650,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     if let Err(e) = kitchn_core::private::write(tdir.join("brief.md"), &brief) {
         return Err(not_opened(
             &home,
-            &mut meta,
+            &id,
             anyhow::Error::from(e).context("writing the brief"),
         ));
     }
@@ -453,11 +674,14 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     .open(&rex, &home);
     let pane = match opened {
         Ok(pane) => pane,
-        Err(e) => return Err(not_opened(&home, &mut meta, e)),
+        Err(e) => return Err(not_opened(&home, &id, e)),
     };
-    meta.window = Some(pane.window);
-    meta.block = Some(pane.block.clone());
-    crate::launch::save_launched_locked(&home, &meta)?;
+    // Only its pane: another request may have joined it meanwhile.
+    home.update(&id, |m| {
+        m.window = Some(pane.window);
+        m.block = Some(pane.block.clone());
+        m.extra.remove(STARTER_PID);
+    })?;
     crate::activity::note(
         &home,
         &subject,
@@ -499,8 +723,8 @@ mod tests {
     fn an_inspection_rex_refused_is_marked_failed() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        let mut meta = commis(&home, "app-research-a-inspect-1");
-        let e = not_opened(&home, &mut meta, anyhow::anyhow!("rex split: failed"));
+        let meta = commis(&home, "app-research-a-inspect-1");
+        let e = not_opened(&home, &meta.id, anyhow::anyhow!("rex split: failed"));
         assert_eq!(e.to_string(), "rex split: failed");
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(saved.launch_failed());
@@ -510,13 +734,13 @@ mod tests {
     fn an_inspection_rex_did_not_confirm_stays_starting() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        let mut meta = commis(&home, "app-research-a-inspect-1");
+        let meta = commis(&home, "app-research-a-inspect-1");
         let unconfirmed = anyhow::Error::from(kitchn_core::Error::RexUnconfirmed {
             command: "split".into(),
             message: "no pane in {}".into(),
             session: "app".into(),
         });
-        let e = not_opened(&home, &mut meta, unconfirmed);
+        let e = not_opened(&home, &meta.id, unconfirmed);
         assert!(format!("{e:#}").contains("kitchn done app-research-a-inspect-1"));
         assert!(format!("{e:#}").contains("check session app"));
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
@@ -703,6 +927,162 @@ mod tests {
         assert_eq!(self_inspection_refused(&home, &next, "r-c1"), None);
     }
 
+    /// A plain request by `requester`.
+    fn asked(requester: &str) -> Request<'_> {
+        Request {
+            requester,
+            agent: None,
+            model: None,
+            checks: None,
+            retry: false,
+        }
+    }
+
+    /// The sous-chef's inspection 1 of `r-c1` at head `h`, no pane yet, its
+    /// record holding `extra` too.
+    fn at_head(home: &Home, extra: &[(&str, serde_json::Value)]) -> TaskMeta {
+        let mut insp = commis(home, "r-c1-inspect-1");
+        insp.role = Role::Inspector;
+        insp.subject = TaskId::new("r-c1").ok();
+        insp.extra.insert("requested_by".into(), "".into());
+        insp.extra.insert(INSPECTED_HEAD.into(), "h".into());
+        for (k, v) in extra {
+            insp.extra.insert((*k).into(), v.clone());
+        }
+        home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        insp
+    }
+
+    /// What [`join_held`] gives for `r-c1` at `head`.
+    fn join(home: &Home, dir: &Path, head: &str, ask: &Request<'_>) -> Option<Joined> {
+        let rex = crate::test_rex::script(dir, "");
+        let cook = home
+            .load(&TaskId::new("r-c1").unwrap_or_else(|e| unreachable!("{e}")))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let lock = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        join_held(home, &rex, &lock, &cook, head, ask).unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
+    /// [`join`]: the inspection's id.
+    fn joins(home: &Home, dir: &Path, head: &str, ask: &Request<'_>) -> Option<String> {
+        join(home, dir, head, ask).map(|j| j.insp.id.to_string())
+    }
+
+    #[test]
+    fn a_request_joins_only_an_inspection_that_answers_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut cook = cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        let joins = |head: &str, ask: &Request<'_>| joins(&home, tmp.path(), head, ask);
+        assert_eq!(joins("h", &asked("")), None, "none runs");
+        // Claude's, on the model "large".
+        let first = at_head(&home, &[(MODEL, "large".into())]);
+        let one = Some("r-c1-inspect-1".to_owned());
+        assert_eq!(joins("h", &asked("")), one);
+        assert_eq!(joins("other", &asked("")), None, "another head");
+        assert_eq!(joins("", &asked("")), None, "no head known");
+        let ask = |agent, model| Request {
+            agent,
+            model,
+            ..asked("")
+        };
+        assert_eq!(joins("h", &ask(Some(Agent::Claude), Some("large"))), one);
+        assert_eq!(joins("h", &ask(Some(Agent::Codex), None)), None);
+        assert_eq!(joins("h", &ask(None, Some("small"))), None);
+        let retry = Request {
+            retry: true,
+            ..asked("")
+        };
+        assert_eq!(joins("h", &retry), None, "a retry always runs");
+        // Past its round limit, the cook joins none; the sous-chef does.
+        cook.extra
+            .insert(crate::fix::INSPECT_BY_HAND.into(), true.into());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(joins("h", &asked("r-c1")), None);
+        assert_eq!(joins("h", &asked("r-sous")), one);
+        // None of these made it the cook's own.
+        let saved = home.load(&first.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str("requested_by"), None);
+    }
+
+    #[test]
+    fn a_cook_that_joins_gets_the_result_with_its_checks() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        let insp = at_head(&home, &[]);
+        let ask = Request {
+            checks: Some(crate::jobs::JobId::of(4)),
+            ..asked("r-c1")
+        };
+        assert!(joins(&home, tmp.path(), "h", &ask).is_some());
+        // The sous-chef asking again takes nothing from it.
+        assert!(joins(&home, tmp.path(), "h", &asked("r-sous")).is_some());
+        let saved = home.load(&insp.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str("requested_by").as_deref(), Some("r-c1"));
+        assert_eq!(
+            crate::pipeline::checks_job(&saved),
+            Some(crate::jobs::JobId::of(4))
+        );
+    }
+
+    #[test]
+    fn a_join_with_another_checks_job_says_which_one_it_replaces() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        at_head(&home, &[]);
+        // The job on its record after a join naming `job`, and what is said.
+        let after = |job: Option<u32>| {
+            let ask = Request {
+                checks: job.map(crate::jobs::JobId::of),
+                ..asked("r-c1")
+            };
+            let joined =
+                join(&home, tmp.path(), "h", &ask).unwrap_or_else(|| unreachable!("not joined"));
+            let saved = home
+                .load(&joined.insp.id)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            (crate::pipeline::checks_job(&saved), replaced_line(&joined))
+        };
+        let job = |n| Some(crate::jobs::JobId::of(n));
+        assert_eq!(after(Some(4)), (job(4), None), "none before it");
+        assert_eq!(after(Some(4)), (job(4), None), "the same again");
+        let said = " Its findings come with the result of job 5, in place of job 4.";
+        assert_eq!(after(Some(5)), (job(5), Some(said.to_owned())));
+        assert_eq!(after(None), (job(5), None), "kept");
+    }
+
+    #[test]
+    fn an_inspection_whose_start_died_or_failed_holds_none_back() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        let joined = || joins(&home, tmp.path(), "h", &asked("")).is_some();
+        // Its kitchn is opening the pane now.
+        let insp = at_head(&home, &[(STARTER_PID, std::process::id().into())]);
+        assert!(joined());
+        // That kitchn ended before it named a pane.
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let pid = child.id();
+        let _ = child.wait();
+        at_head(&home, &[(STARTER_PID, pid.into())]);
+        assert!(!joined());
+        // Rex did not say whether the pane opened: it may run.
+        let unconfirmed = anyhow::Error::from(kitchn_core::Error::RexUnconfirmed {
+            command: "split".into(),
+            message: "no pane".into(),
+            session: "app".into(),
+        });
+        let _ = not_opened(&home, &insp.id, unconfirmed);
+        assert!(joined());
+        // It said the pane did not.
+        let _ = not_opened(&home, &insp.id, anyhow::anyhow!("rex split: failed"));
+        assert!(!joined());
+    }
+
     #[test]
     fn the_round_limit_and_the_id_are_taken_in_one_locked_step() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -718,16 +1098,19 @@ mod tests {
             m.extra.insert("requested_by".into(), "r-c1".into());
             m
         };
-        let second =
-            reserve(&home, &wt, &cook.id, "r-c1", make).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let reserve = |by: &str| match reserve(&home, &rex, &wt, (&cook.id, "h"), &asked(by), make)
+        {
+            Ok(Reserved::New(meta)) => Ok(meta),
+            Ok(Reserved::Joined(joined)) => unreachable!("joined {}", joined.insp.id),
+            Err(e) => Err(e.to_string()),
+        };
+        let second = reserve("r-c1").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(second.id.as_str(), "r-c1-inspect-2");
         assert!(home.load(&second.id).is_ok());
         // The second took the round's last slot: a third is refused, and
         // nothing is saved for it.
-        let err = reserve(&home, &wt, &cook.id, "r-c1", make)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let err = reserve("r-c1").err().unwrap_or_default();
         assert!(err.contains("already ran 2"), "{err}");
         assert!(
             !home
@@ -735,8 +1118,7 @@ mod tests {
                 .exists()
         );
         // The sous-chef's takes the next id.
-        let third =
-            reserve(&home, &wt, &cook.id, "r-sous", make).unwrap_or_else(|e| unreachable!("{e}"));
+        let third = reserve("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(third.id.as_str(), "r-c1-inspect-3");
     }
 

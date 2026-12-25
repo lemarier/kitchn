@@ -1,6 +1,7 @@
 //! An inspection a cook asked for itself ends while the cook sits idle: its
 //! verdict and its result's path are typed into the cook's tab, unless the
-//! cook's own `kitchn wait` showed them first.
+//! cook's own `kitchn wait` showed them first. A second request for the
+//! same commit joins the inspection that runs.
 
 use std::fs;
 use std::path::PathBuf;
@@ -93,4 +94,143 @@ fn a_cook_s_own_inspection_reaches_its_tab_once_it_ends() {
         .ok("kitchn deliver --pending");
     assert_eq!(typed(&k, &block).matches(&line).count(), 1);
     assert!(k.task(&inspection)["delivered_at"].is_string());
+}
+
+/// [`brigade`], its inspector at work until `verdict` is let go.
+fn slow_brigade() -> Value {
+    let mut rules = brigade();
+    if let Some(steps) = rules[0]["do"].as_array_mut() {
+        steps.insert(0, json!({"await": "verdict"}));
+    }
+    rules
+}
+
+/// A kitchen whose cook has reported and whose inspector takes its time:
+/// the cook's task, pane and worktree.
+fn reported(k: &Kitchen) -> (String, String, PathBuf) {
+    k.start();
+    k.agents(&slow_brigade());
+    let (id, block, wt) = k.cook(TASK);
+    wait_for(&format!("{id} to report"), || {
+        Some(row(k, &id)).filter(|r| r["state"] == "done")
+    });
+    (id, block, wt)
+}
+
+/// The inspection a `kitchn inspect` names.
+fn named(stdout: &str) -> String {
+    stdout.split('\t').next().unwrap_or_default().to_owned()
+}
+
+/// Whether the cook's `n`th inspection has a record.
+fn exists(k: &Kitchen, id: &str, n: u32) -> bool {
+    k.kr_home()
+        .join(format!("tasks/{id}-inspect-{n}/meta.json"))
+        .is_file()
+}
+
+#[test]
+fn a_second_request_for_the_same_commit_joins_the_running_inspection() {
+    let k = Kitchen::new();
+    let (id, block, _wt) = reported(&k);
+    k.sous_ready("shop");
+    let first = named(&k.kitchn(&["inspect", &id]).ok("the sous-chef's").stdout);
+    assert_eq!(first, format!("{id}-inspect-1"));
+
+    // The cook asks for its own: told which one runs, nothing started.
+    let second = k.kitchn_as(&id, &["inspect", &id]).ok("the cook's");
+    assert_eq!(named(&second.stdout), first);
+    assert!(second.stdout.contains("already inspects"), "{second:?}");
+    // The sous-chef again, in a full house: not queued to run after it.
+    k.set_cores(1);
+    let third = k.kitchn(&["inspect", &id]).ok("the sous-chef's second");
+    assert_eq!(named(&third.stdout), first, "{third:?}");
+    assert!(!exists(&k, &id, 2), "a second inspection started");
+
+    // Both hear how it ended.
+    k.let_go("verdict");
+    let done = wait_for(&format!("{first} to end"), || {
+        Some(row(&k, &first)).filter(|r| r["state"] == "done")
+    });
+    let out = PathBuf::from(done["output"].as_str().unwrap_or_default());
+    let sous = k.sous_of("shop")["block"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let told = format!("kitchn: inspection done (revise): of {id} ({first})");
+    wait_for("the sous-chef to be told", || {
+        typed(&k, &sous).contains(&told).then_some(())
+    });
+    written_ago(&out, Duration::from_secs(100));
+    k.watcher_kitchn(None, &["deliver", "--pending"])
+        .ok("kitchn deliver --pending");
+    let line = format!("verdict revise. Read {}", out.display());
+    assert_eq!(typed(&k, &block).matches(&line).count(), 1);
+}
+
+#[test]
+fn two_requests_at_once_start_one_inspection() {
+    let k = Kitchen::new();
+    let (id, _block, _wt) = reported(&k);
+    let named: Vec<String> = std::thread::scope(|s| {
+        let asked = [
+            s.spawn(|| k.kitchn(&["inspect", &id]).ok("the sous-chef's")),
+            s.spawn(|| k.kitchn_as(&id, &["inspect", &id]).ok("the cook's")),
+        ];
+        asked
+            .into_iter()
+            .filter_map(|t| t.join().ok())
+            .map(|run| named(&run.stdout))
+            .collect()
+    });
+    let first = format!("{id}-inspect-1");
+    assert_eq!(named, [first.clone(), first.clone()]);
+    assert!(!exists(&k, &id, 2), "two inspections started");
+    // Whichever started it, the cook's request is on its record.
+    assert_eq!(k.task(&first)["requested_by"], id.as_str());
+    k.let_go("verdict");
+}
+
+#[test]
+fn a_new_commit_another_agent_or_a_dead_run_starts_an_inspection() {
+    let k = Kitchen::new();
+    let (id, _block, wt) = reported(&k);
+    let inspect = |more: &[&str]| {
+        let args = [&["inspect", id.as_str()], more].concat();
+        named(&k.kitchn(&args).ok("kitchn inspect").stdout)
+    };
+    let nth = |n: u32| format!("{id}-inspect-{n}");
+    assert_eq!(inspect(&[]), nth(1));
+    // The running agent named is no other agent; the cook's own is.
+    assert_eq!(inspect(&["--agent", "codex"]), nth(1));
+    assert_eq!(inspect(&["--agent", "claude"]), nth(2));
+    assert_eq!(inspect(&["--model", "acme-large"]), nth(3));
+
+    k.git(&wt, &["commit", "-q", "--allow-empty", "-m", "fix: count"]);
+    assert_eq!(inspect(&[]), nth(4), "a new head");
+    assert_eq!(inspect(&[]), nth(4));
+
+    // Its pane closed under it: it holds nothing back.
+    k.close_pane(k.task(&nth(4))["block"].as_str().unwrap_or_default());
+    assert_eq!(inspect(&[]), nth(5), "a dead run");
+    k.let_go("verdict");
+}
+
+#[test]
+fn a_queued_request_that_joins_a_running_inspection_is_waited_for_as_it() {
+    let k = Kitchen::new();
+    let (id, _block, _wt) = reported(&k);
+    k.set_load("load 3");
+    let queued = named(&k.kitchn(&["inspect", &id]).ok("a full house").stdout);
+    assert!(queued.starts_with("queued-"), "{queued}");
+    let first = named(&k.kitchn(&["inspect", &id, "--now"]).ok("--now").stdout);
+    assert_eq!(first, format!("{id}-inspect-1"));
+
+    // Room again: the queue runs the first request, which joins.
+    k.set_load("idle");
+    k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
+    k.let_go("verdict");
+    let waited = k.kitchn(&["wait", &queued]).ok("kitchn wait");
+    assert!(waited.stdout.contains(&first), "{waited:?}");
+    assert!(!exists(&k, &id, 2), "a second inspection started");
 }

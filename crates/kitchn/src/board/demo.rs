@@ -183,6 +183,7 @@ impl Spec {
             pr: m.pr,
             waiting: self.waiting,
             ready: None,
+            stand: None,
             settled,
             aside: crate::lane::aside(&m),
             cause: crate::incident::shown_cause(&m),

@@ -44,16 +44,15 @@ pub const fn step(done: bool, checks: JobState) -> Step {
     }
 }
 
-/// What a pipelined inspection's record keeps: the checks' job and the
-/// head it inspects; nothing for one that waits for no checks.
+/// What an inspection's record keeps: the head it inspects and, when it was
+/// pipelined, the checks' job.
 #[must_use]
 pub fn record(checks: Option<JobId>, head: String) -> Vec<(String, serde_json::Value)> {
-    checks.map_or_else(Vec::new, |job| {
-        vec![
-            (CHECKS_JOB.to_owned(), job.get().into()),
-            (INSPECTED_HEAD.to_owned(), head.into()),
-        ]
-    })
+    checks
+        .map(|job| (CHECKS_JOB.to_owned(), job.get().into()))
+        .into_iter()
+        .chain([(INSPECTED_HEAD.to_owned(), head.into())])
+        .collect()
 }
 
 /// The job an inspection waits for, if it was pipelined.

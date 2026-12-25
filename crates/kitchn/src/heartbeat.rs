@@ -422,8 +422,9 @@ fn waiting_on(
     }
 }
 
-/// The cook's own inspection that has not finished, if any.
-fn running_inspection(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<TaskMeta> {
+/// The task's own inspection that has not finished, if any: a cook's, or a
+/// planner's.
+pub(crate) fn running_inspection(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<TaskMeta> {
     crate::tidy::inspections_of(home, &cook.id)
         .ok()?
         .into_iter()

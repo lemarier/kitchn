@@ -372,6 +372,34 @@ pub fn last_run_at(home: &Home, id: &TaskId) -> Option<String> {
         })
 }
 
+/// When a task's agent itself last went on: it started or finished a
+/// command, or started a subagent. What a subagent does, its end included,
+/// can come after the agent's turn and says nothing of the agent.
+#[must_use]
+pub fn last_own_run_at(home: &Home, id: &TaskId) -> Option<String> {
+    let path = home.task_dir(id).join("runs.jsonl");
+    tail_of(&path.to_string_lossy())
+        .lines()
+        .rev()
+        .find_map(|l| match serde_json::from_str::<RunEvent>(l).ok()? {
+            RunEvent::Start {
+                at, subagent: None, ..
+            }
+            | RunEvent::End {
+                at, subagent: None, ..
+            }
+            | RunEvent::SubagentStart { at, .. } => Some(at),
+            RunEvent::Start {
+                subagent: Some(_), ..
+            }
+            | RunEvent::End {
+                subagent: Some(_), ..
+            }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
+        })
+}
+
 /// The file holding when the agent's latest turn started (its prompt hook).
 const PROMPT_AT: &str = "prompt.at";
 
@@ -726,7 +754,19 @@ pub fn task_helpers(home: &Home, id: &TaskId) -> Vec<Helper> {
 /// A task's run log (`runs.jsonl`); empty when it has none.
 #[must_use]
 pub fn task_log(home: &Home, id: &TaskId) -> String {
-    fs::read_to_string(home.task_dir(id).join("runs.jsonl")).unwrap_or_default()
+    task_log_checked(home, id).unwrap_or_default()
+}
+
+/// [`task_log`], for a caller that must not take a log it cannot read for
+/// an empty one.
+///
+/// # Errors
+/// When the log is there and cannot be read.
+pub fn task_log_checked(home: &Home, id: &TaskId) -> std::io::Result<String> {
+    match fs::read_to_string(home.task_dir(id).join("runs.jsonl")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    }
 }
 
 /// A task's open runs.

@@ -155,11 +155,26 @@ fn ready_place(r: &TaskRow, lane: Lane) -> Option<(&'static str, Color, String)>
     }
 }
 
+/// The glyph and colour of a planner whose turn ended.
+pub(super) const fn stand_mark(stand: &crate::planner::Stand) -> (&'static str, Color) {
+    match stand {
+        crate::planner::Stand::Working => ("●", BUSY),
+        crate::planner::Stand::Waiting(_) => ("○", crate::palette::WARN),
+    }
+}
+
 /// Where `r` stands: its lane from [`crate::lane::lane`], the one rule
 /// `status` groups by too, then its glyph and what it waits on.
 pub(crate) fn place(r: &TaskRow) -> Place {
     use kitchn_core::TaskState;
-    let lane = crate::lane::placed(r.aside, &r.state, r.settled, r.step, r.waiting);
+    let lane = crate::lane::placed(
+        r.aside,
+        &r.state,
+        r.settled,
+        r.step,
+        r.waiting,
+        r.stand.as_ref(),
+    );
     let it = |glyph, color, why: String| Place {
         lane,
         glyph,
@@ -171,6 +186,10 @@ pub(crate) fn place(r: &TaskRow) -> Place {
     }
     if let Some((glyph, color, why)) = ready_place(r, lane) {
         return it(glyph, color, why);
+    }
+    if let Some(stand) = &r.stand {
+        let (glyph, color) = stand_mark(stand);
+        return it(glyph, color, stand.to_string());
     }
     match (&r.state, r.step, r.waiting) {
         (TaskState::Failed, _, _) if r.cause.is_some() => it(
@@ -545,6 +564,7 @@ mod tests {
             pr: None,
             waiting,
             ready: None,
+            stand: None,
             settled: false,
             aside: None,
             cause: None,

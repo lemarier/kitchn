@@ -368,10 +368,11 @@ fn last_line(home: &Home, id: &str) -> Option<String> {
 }
 
 /// Agent slots taken in the house: open tasks with a pane that start or
-/// work, and paused cooks (each keeps its slot until it resumes), but not an
-/// inspection one of them asked for (it runs on that task's slot), plus
-/// starts under way whose task is not among them yet. Hold the admission
-/// lock, after [`settle_ended`].
+/// work (a planner that waits does not: [`crate::planner`]), and paused
+/// cooks (each keeps its slot until it resumes), but not an inspection one of
+/// them asked for (it runs on that task's slot), plus starts under way whose
+/// task is not among them yet. Hold the admission lock, after
+/// [`settle_ended`].
 ///
 /// # Errors
 /// When the tasks cannot be listed.

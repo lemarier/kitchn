@@ -129,6 +129,8 @@ pub(crate) struct TaskRow {
     waiting: Option<Waiting>,
     /// What a finished cook's branch was found ready for.
     ready: Option<crate::ready::ReadyFor>,
+    /// Where a planner whose turn ended stands.
+    stand: Option<crate::planner::Stand>,
     /// Its record settles it: marked done, its pane closed, or released.
     settled: bool,
     /// What its record sets aside: parked, superseded, closed.
@@ -642,6 +644,7 @@ fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
         cause: crate::incident::shown_cause(m),
         waiting: None,
         ready: None,
+        stand: None,
         settled: crate::lane::record_settles(m),
         branch: m.branch.clone(),
         pr: m.pr,
@@ -691,9 +694,14 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
         row.step = Some(f.step);
         row.waiting = f.waiting;
     }
+    // The record may settle it, or set it aside, since the look.
+    row.stand = look
+        .stand
+        .clone()
+        .filter(|_| row.aside.is_none() && !row.settled);
     row.ready = look::place(&row).lane.still_ready(look.ready);
-    let (stage, stage_color) = match &look.facts {
-        Some(f) => {
+    let (stage, stage_color) = match (&look.facts, &row.stand) {
+        (Some(f), _) => {
             let round = m
                 .extra_str("fix_round")
                 .and_then(|r| r.parse().ok())
@@ -707,7 +715,8 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
                 (None, None) => (f.step.label(round, m.pr), f.step.color()),
             }
         }
-        None => (
+        (None, Some(stand)) => (stand.to_string(), look::stand_mark(stand).1),
+        (None, None) => (
             look.state.to_string(),
             state_style(&look.state).fg.unwrap_or(crate::palette::TEXT),
         ),
@@ -3182,6 +3191,7 @@ mod tests {
             pr: None,
             waiting: None,
             ready: None,
+            stand: None,
             settled: false,
             aside: None,
             cause: None,
@@ -6107,9 +6117,46 @@ mod tests {
             state,
             facts: None,
             ready: None,
+            stand: None,
             error: None,
             read_at: read_at.into(),
         }
+    }
+
+    #[test]
+    fn a_waiting_planner_says_what_for_until_its_record_settles_it() {
+        use crate::planner::{On, Stand};
+        let planner: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-plan-export", "role": "gardener", "repo": "acme/shop",
+            "root": "/work/acme", "agent": "claude", "block": "block:1",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let shown = |m: &TaskMeta, stand| {
+            let mut look = look_of(TaskState::Working, "2026-12-25T10:00:00Z");
+            look.stand = stand;
+            let row = with_look(m, base_row(&home, m, None), &look);
+            let place = look::place(&row);
+            (place.lane, place.why, row.stage)
+        };
+        let waits = "waiting for the answer to its Q2";
+        let stand = Some(Stand::Waiting(On::Answer(2)));
+        assert_eq!(
+            shown(&planner, stand.clone()),
+            (Lane::Waiting, waits.into(), waits.into())
+        );
+        assert_eq!(
+            shown(&planner, Some(Stand::Working)),
+            (Lane::Working, "working".into(), "working".into())
+        );
+        assert_eq!(shown(&planner, None).0, Lane::Working);
+        let mut done = planner;
+        done.done = Some(kitchn_core::MarkedDone {
+            at: "2026-12-25T10:01:00Z".into(),
+            why: "merged".into(),
+        });
+        assert_eq!(shown(&done, stand).0, Lane::Settled);
     }
 
     #[test]

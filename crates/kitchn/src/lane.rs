@@ -5,6 +5,7 @@
 use kitchn_core::{Home, Rex, Role, TaskMeta, TaskState, output_path, state_of};
 
 use crate::board_detail::Stage;
+use crate::planner::Stand;
 use crate::ready::ReadyFor;
 
 /// Where a task stands for the owner.
@@ -16,7 +17,8 @@ pub enum Lane {
     /// An agent has it.
     Working,
     /// Finished, and nobody works on it: its next step (landing, its pull
-    /// request, an inspection, a fix round) is its sous-chef's to start.
+    /// request, an inspection, a fix round) is its sous-chef's to start. Or
+    /// a planner that waits ([`crate::planner`]).
     Waiting,
     /// Ended, or with people outside kitchn (a pull request in review).
     Settled,
@@ -101,7 +103,7 @@ pub fn aside(meta: &TaskMeta) -> Option<Aside> {
 
 /// The lane of a task the record may set aside: parked whatever its
 /// state; a failure superseded or closed, or a held pane closed, settled;
-/// else [`lane`].
+/// a planner whose turn ended where it `stand`s; else [`lane`].
 #[must_use]
 pub fn placed(
     aside: Option<Aside>,
@@ -109,7 +111,12 @@ pub fn placed(
     settled: bool,
     step: Option<Stage>,
     waiting: Option<Waiting>,
+    stand: Option<&Stand>,
 ) -> Lane {
+    // Read only for a planner nothing sets aside or settles.
+    if let Some(stand) = stand {
+        return stand.lane();
+    }
     match (aside, state) {
         (Some(Aside::Parked), _) => Lane::Parked,
         (Some(Aside::Paused), _) => Lane::Paused,
@@ -234,21 +241,22 @@ pub fn step_of(
 }
 
 /// The lane of `meta` in `state`, reading a cook's inspections and branch
-/// only when its lane depends on them.
+/// only when its lane depends on them; `stand` is a planner's.
 pub fn of_task(
     home: &Home,
     rex: &impl Rex,
     open: &[TaskMeta],
     meta: &TaskMeta,
     state: &TaskState,
+    stand: Option<&Stand>,
 ) -> Lane {
     let settled = record_settles(meta);
     let aside = aside(meta);
     if meta.role != Role::Cook || settled || *state != TaskState::Done || aside.is_some() {
-        return placed(aside, state, settled, None, None);
+        return placed(aside, state, settled, None, None, stand);
     }
     let facts = cook_facts(home, rex, open, meta, state);
-    placed(None, state, settled, Some(facts.step), facts.waiting)
+    placed(None, state, settled, Some(facts.step), facts.waiting, None)
 }
 
 /// What waits on a finished cook the record does not settle: read from git
@@ -367,6 +375,7 @@ mod tests {
                 aside(&m),
                 &TaskState::Failed,
                 record_settles(&m),
+                None,
                 None,
                 None
             ),

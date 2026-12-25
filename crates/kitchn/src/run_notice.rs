@@ -8,9 +8,6 @@ use kitchn_core::{Role, TaskMeta};
 
 use crate::outbox::{Key, Sender, Source};
 
-/// The longest title in a line, in characters.
-const TITLE_CHARS: usize = 120;
-
 /// The longest failure reason, in characters.
 const REASON_CHARS: usize = 200;
 
@@ -47,15 +44,8 @@ pub fn reason(code: i32, log: &str) -> String {
 
 /// What the run worked on, and the word for its kind.
 fn what(meta: &TaskMeta) -> (&'static str, String) {
-    let title = |t: String| crate::board_detail::clip(&t, TITLE_CHARS);
     match meta.role {
-        Role::Commis => (
-            "research",
-            title(
-                meta.extra_str("question")
-                    .unwrap_or_else(|| meta.id.to_string()),
-            ),
-        ),
+        Role::Commis => ("research", crate::human::title(meta)),
         Role::Expediter => (
             "review",
             meta.pr
@@ -149,7 +139,7 @@ mod tests {
         let out = Path::new("/h/tasks/acme-research-cache/research.md");
         assert_eq!(
             line(&m, &Outcome::Done { out, verdict: None }),
-            "kitchn: research done: Where does the cache get invalidated? (acme-research-cache) — /h/tasks/acme-research-cache/research.md"
+            "kitchn: research done: Where does the cache… (acme-research-cache) — /h/tasks/acme-research-cache/research.md"
         );
     }
 

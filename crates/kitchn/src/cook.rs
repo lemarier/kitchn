@@ -148,12 +148,12 @@ pub fn read_task(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// A written task as the brief's issue: its first line as the title.
+/// A written task as the brief's issue, titled as [`crate::human::short_title`]
+/// cuts its text.
 fn written_issue(text: &str) -> IssueView {
-    let title = text.lines().next().unwrap_or(text).trim();
     IssueView {
         number: 0,
-        title: crate::board_detail::clip(title, 80),
+        title: crate::human::short_title(text).unwrap_or_default(),
         body: text.to_owned(),
         open: true,
         url: String::new(),
@@ -1040,7 +1040,15 @@ mod tests {
         let i = written_issue("Rename the export settings page\n\nKeep the old URL working.");
         assert_eq!(
             (i.number, i.title.as_str(), i.open),
-            (0, "Rename the export settings page", true)
+            (0, "Rename the export settings page…", true),
+            "an ellipsis says there is more"
+        );
+        assert_eq!(written_issue("Fix it").title, "Fix it");
+        let token = crate::util::fake_github_token();
+        assert!(
+            !written_issue(&format!("use {token}"))
+                .title
+                .contains(&token)
         );
         assert!(i.body.contains("Keep the old URL working."));
     }

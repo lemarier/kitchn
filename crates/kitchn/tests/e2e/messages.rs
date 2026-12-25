@@ -2,7 +2,7 @@
 //! agent starts a turn) and replies; each send says what became of it, and
 //! a send that cannot go fails with the reason.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::harness::{Kitchen, wait_for};
 
@@ -205,6 +205,33 @@ fn a_send_that_cannot_go_fails_with_the_reason() {
         ghost.stderr.contains("names no task kitchn knows"),
         "{}",
         ghost.stderr
+    );
+}
+
+#[test]
+fn a_plan_with_a_long_goal_is_named_to_the_watcher_by_its_first_line() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": "# Gardener brief", "do": [{"status": "idle"}]}]));
+    let goal = format!(
+        "Export orders as CSV\n\n{}",
+        "With a header row. ".repeat(140)
+    );
+    let run = k
+        .kitchn(&["plan", "--research", "none", &goal])
+        .ok("kitchn plan");
+    let id = run.stdout.split('\t').next().unwrap_or_default().to_owned();
+    // What the watcher names its events from.
+    let seen = k
+        .watcher_kitchn(None, &["status", "--json", "--record", &id])
+        .ok("kitchn status --json --record");
+    let tasks: Value = serde_json::from_str(&seen.stdout).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(tasks[0]["id"], id);
+    assert_eq!(tasks[0]["short_name"], "plan Export orders as CSV…");
+    assert_eq!(
+        k.task(&id)["goal"],
+        goal.trim(),
+        "the record keeps it whole"
     );
 }
 

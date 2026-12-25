@@ -1202,6 +1202,17 @@ mod tests {
     }
 
     #[test]
+    fn events_name_a_task_by_its_short_name_never_its_free_text() {
+        assert!(
+            WATCH_LUA.contains("local function what(t) return t.short_name or t.id end"),
+            "events no longer take the name kitchn status writes"
+        );
+        for text in ["t.goal", "t.question", "t.title"] {
+            assert!(!WATCH_LUA.contains(text), "{text} in an event");
+        }
+    }
+
+    #[test]
     fn script_is_written_once() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());

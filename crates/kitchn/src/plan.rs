@@ -263,7 +263,7 @@ impl TabOps for RexTab<'_> {
         let pane = self.rex.open(&Launch {
             title: format!("plan: {}", g.slug),
             cwd: g.wt.to_path_buf(),
-            env: g.worker.env(self.home, g.wt),
+            env: g.worker.env(self.home, g.wt)?,
             command: tab_command("/bin/sh", &gated(&g.go, GATE_TENTHS, &program, &args)),
             place,
         })?;
@@ -518,6 +518,7 @@ fn gardener_meta(
 ) -> TaskMeta {
     let mut extra = BTreeMap::new();
     extra.insert("goal".into(), goal.into());
+    extra.extend(crate::account::for_record(&repo.slug));
     extra.insert("base".into(), base_sha.into());
     extra.insert("research".into(), research.to_vec().into());
     extra.insert(
@@ -553,6 +554,7 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
+    crate::launch::check_new(&home, &repo.project, &repo.slug)?;
     let config = crate::launch::project_config(&home, &repo.root)?;
     let (agent, model) = config.worker(Post::Gardener, args.agent, args.model, Agent::Claude);
     crate::launch::agent_bin(agent)?;

@@ -1,6 +1,5 @@
 //! One identity per project: `kitchn new` picks the logged-in account that
-//! can push, a cook commits as it, every gh call carries that account's
-//! token, and a push is not asked for while a commit is by someone else.
+//! can push, a cook commits as it, every gh call runs as that account, and a push is not asked for while a commit is by someone else.
 
 use serde_json::{Value, json};
 
@@ -94,50 +93,43 @@ fn the_account_that_can_push_is_the_projects_identity_end_to_end() {
     );
     assert_ne!(k.kitchn(&["identity", "check", &id]).code, Some(0));
 
-    // gh never switched accounts; each account call carried its own token.
-    let calls = k.gh_calls_with_tokens();
+    // gh never switched accounts; each account call ran as its own.
+    let calls = k.gh_calls_by_login();
     assert!(
         !calls
             .iter()
             .any(|(a, _)| a.starts_with(&["auth".into(), "switch".into()]))
     );
-    for (argv, token) in &calls {
+    for (argv, login) in &calls {
         if argv.first().map(String::as_str) == Some("api")
             && argv.get(1).map(String::as_str) == Some("user")
         {
-            assert_eq!(token, "for-acme-work", "{argv:?}");
+            assert_eq!(login, "acme-work", "{argv:?}");
         }
     }
     assert!(
         calls.iter().any(
-            |(a, t)| a.get(1).map(String::as_str) == Some("repos/acme/shop")
-                && t == "for-acme-home"
+            |(a, t)| a.get(1).map(String::as_str) == Some("repos/acme/shop") && t == "acme-home"
         ),
         "the other account was asked whether it can push"
     );
 }
 
 #[test]
-fn two_accounts_that_can_push_ask_the_owner() {
+fn two_accounts_that_can_push_start_nothing_until_the_owner_names_one() {
     let k = Kitchen::on_github();
     k.gh_accounts(&two_accounts(true));
-    let run = k.start();
-    assert_eq!(
-        identity_row(&run.stdout),
-        Some("acme-home, acme-work can all push: which one is on the board's Questions tab"),
-        "{}",
-        run.stdout
-    );
-    let config = read_json(&k.kr_home().join("config.json"));
-    assert!(config["projects"]["shop"].is_null(), "{config}");
-    let qs = k.questions("shop-sous");
-    assert_eq!(qs.len(), 1, "{qs:?}");
-    assert_eq!(qs[0]["options"], json!(["acme-home", "acme-work"]));
-    // Again: the open question is not asked twice.
-    k.start();
-    assert_eq!(k.questions("shop-sous").len(), 1);
+    let refused = k.kitchn(&["new"]);
+    assert_ne!(refused.code, Some(0));
+    for said in [
+        "acme-home, acme-work can all push: choose one with kitchn identity set --account <login>",
+        "no other account is used",
+    ] {
+        assert!(refused.stderr.contains(said), "{}", refused.stderr);
+    }
+    assert!(k.agent_runs().is_empty(), "no sous-chef started");
 
-    // The owner's pick, as the sous-chef runs it.
+    // The owner's pick.
     let set = k
         .kitchn(&["identity", "set", "--account", "acme-home"])
         .ok("identity set");
@@ -168,7 +160,9 @@ fn two_accounts_that_can_push_ask_the_owner() {
     let refused = k.kitchn(&["identity", "set", "--account", "acme-other"]);
     assert_ne!(refused.code, Some(0));
     assert!(
-        refused.stderr.contains("gh is not logged in to acme-other"),
+        refused
+            .stderr
+            .contains("kitchn account add github acme-other"),
         "{}",
         refused.stderr
     );

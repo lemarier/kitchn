@@ -230,10 +230,10 @@ fn none_of_it_leaves_github_untouched() {
     );
     assert!(writes(&k).is_empty(), "{:?}", writes(&k));
     assert!(
-        !k.gh_calls()
-            .iter()
-            .any(|c| c.first().is_some_and(|a| a == "api")
-                || c.get(1).is_some_and(|a| a == "create")),
+        // Who the account is may be asked; about issues, nothing.
+        !k.gh_calls().iter().any(|c| {
+            c.iter().any(|word| word.contains("/issues")) || c.get(1).is_some_and(|a| a == "create")
+        }),
         "{:?}",
         k.gh_calls()
     );

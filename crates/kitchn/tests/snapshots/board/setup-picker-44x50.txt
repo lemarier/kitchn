@@ -29,7 +29,7 @@
     ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
 
   GITHUB ACCOUNTS  2
-    ● dana-acme  gh's active account
+    ● dana-acme
     ○ dana-personal
 
 

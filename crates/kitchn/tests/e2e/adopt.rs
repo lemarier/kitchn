@@ -60,8 +60,8 @@ fn pull(number: u64, (head, oid): (&str, &str), base: &str, author: &str, extra:
     v
 }
 
-/// The fake gh's answers: the account `dana`, and review threads for 77
-/// (one resolved, one not) and none for the others.
+/// The fake gh's answers: review threads for 77 (one resolved, one not) and
+/// none for the others.
 fn answers(k: &Kitchen) {
     let threads = json!([
         {"isResolved": true, "path": "old.rs", "line": 1,
@@ -69,10 +69,7 @@ fn answers(k: &Kitchen) {
         {"isResolved": false, "path": "cart.rs", "line": 9,
          "comments": {"nodes": [{"author": {"login": "amy"}, "body": "OPEN-NOTE: off by one"}]}}
     ]);
-    let mut list = vec![
-        json!({"args": ["user", ".login"], "out": "dana\n"}),
-        json!({"args": ["graphql", "p=77"], "out": threads.to_string()}),
-    ];
+    let mut list = vec![json!({"args": ["graphql", "p=77"], "out": threads.to_string()})];
     for n in [80, 81, 90] {
         list.push(json!({"args": ["graphql", format!("p={n}")], "out": "[]"}));
     }
@@ -88,6 +85,7 @@ fn answers(k: &Kitchen) {
 /// change) and 60 (closed). Returns the heads by number.
 fn kitchen() -> (Kitchen, Value) {
     let k = Kitchen::on_github();
+    k.use_account("dana");
     k.start();
     let w = work(&k);
     let own = branch(

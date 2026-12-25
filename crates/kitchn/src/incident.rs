@@ -1511,6 +1511,7 @@ fn fresh_cook(
         .issue
         .map_or_else(|| format!("cook {}", meta.id), |n| format!("cook #{n}"));
     let id = &meta.id;
+    crate::launch::check_account(home, meta)?;
     // No line is on its way into the pane this closes.
     let lines = LineLock::take(home, id)?;
     crate::tidy::settle_shell(home, rex, meta);
@@ -1530,6 +1531,7 @@ fn fresh_cook(
         m.window = None;
         m.block = None;
         m.agent = agent;
+        crate::account::keep_in(m);
         m.extra
             .insert(RUN_STARTED_AT.into(), started.clone().into());
         m.extra.remove(kitchn_core::LAUNCH_FAILED);

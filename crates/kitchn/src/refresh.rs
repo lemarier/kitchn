@@ -767,6 +767,9 @@ fn close_and_forget(home: &Home, rex: &kitchn_core::RexCli, sous: &Sous<'_>) -> 
     let Some(mut meta) = sous.meta() else {
         bail!("the {} sous-chef has no record", sous.name());
     };
+    // Without its account it would not start again: its pane and session stay.
+    let account = meta.github_account.clone();
+    crate::launch::check_sous(home, sous.name(), &meta.root, &meta.repo, account)?;
     match crate::board_keep::agent(rex, home, sous.name(), meta.block.as_ref()) {
         Running::Ours | Running::Idle { .. } => {
             if let Some(b) = &meta.block {

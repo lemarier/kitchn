@@ -204,6 +204,7 @@ pub fn prepare_brief(
         .with_context(|| format!("creating {}", tdir.display()))?;
     kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
     extra.insert("base".into(), run.base_sha.into());
+    extra.extend(crate::account::for_record(&repo.slug));
     let meta = TaskMeta {
         id: run.id.clone(),
         role: Role::Commis,
@@ -342,6 +343,7 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
+    crate::launch::check_new(&home, &repo.project, &repo.slug)?;
     let (agent, model) = crate::launch::project_config(&home, &repo.root)?.worker(
         Post::Commis,
         args.agent,

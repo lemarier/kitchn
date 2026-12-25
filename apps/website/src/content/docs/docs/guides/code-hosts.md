@@ -25,14 +25,40 @@ treats the repository as git only and tells you how to log in:
 
 ### GitHub accounts
 
-When you use more than one GitHub account (say a personal one and a work one,
-both logged in to `gh`), each project gets one identity: the account that can
-push to it, and that account's name, email and signing key for its commits. `kitchn new`
-infers it, and asks on the board when several accounts can push;
-`kitchn identity set` changes it. Every `gh` call kitchn makes for the project
-runs as that account, kitchn's tabs commit as it, and a push is not asked for
-while a commit on the branch is by someone else. Your global git config and
-`gh`'s active account stay as they are. See
+A project on GitHub needs an account signed in for kitchn, once, in your own
+terminal:
+
+```sh
+kitchn account add github
+```
+
+`gh` asks how to sign in, and keeps the token in a private folder under
+kitchn's home (`accounts/github/<login>`), not in the Keychain. Your own `gh`
+login and your global git config stay as they are. Add one account for each
+GitHub login you use.
+
+Each project then gets one identity: the account that can push to it, and that
+account's name, email and signing key for its commits. `kitchn new` infers it;
+when several accounts can push, it says which, and you name one with
+`kitchn identity set --account <login>`. Every `gh` call kitchn makes for the
+project runs as that account, and so do `gh` and git in its agents' panes: in
+a login shell, after Rex restarts, and when kitchn reopens them. A `GH_TOKEN`
+or `GITHUB_TOKEN` in Rex's environment does not replace it.
+
+In those panes and when `kitchn land` pushes, git reaches GitHub over HTTPS as
+the account, even when the remote is `git@github.com:owner/name` or
+`ssh://git@github.com/owner/name`: over SSH, your key would decide who pushes.
+The remote itself is not changed. Two kinds of setup still use your SSH key: a
+remote that names a host alias from `~/.ssh/config` (`git@work:owner/name`),
+and a global git config that turns `https://github.com/` addresses into SSH
+ones. A push can only do what the account's login allows; `kitchn account add`
+asks for the scopes it needs, workflow files included.
+
+When the account is not signed in, or its folder holds someone else's login,
+nothing starts, and kitchn says which command fixes it. It never uses another
+account. Projects on GitLab or Azure DevOps have no named accounts: they use
+`glab` or `az` as you are logged in, and get no GitHub account. See
+[`kitchn account`](/docs/reference/cli/#kitchn-account) and
 [`kitchn identity`](/docs/reference/cli/#kitchn-identity).
 
 ## Workspaces

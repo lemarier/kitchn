@@ -251,7 +251,7 @@ mod tests {
             name: "app".into(),
             project: "app".into(),
             slug: "acme/app".into(),
-            host: CodeHost::from_repo("acme/app", "gh".into()),
+            host: CodeHost::from_repo("acme/app", "gh"),
         }
     }
 

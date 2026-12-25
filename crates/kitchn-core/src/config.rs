@@ -97,8 +97,8 @@ pub struct Config {
     /// its context is this full, in percent of what its agent reports as
     /// the window (at most 100). 0: never.
     pub compact_at_percent: u8,
-    /// The GitHub account (`gh auth status`) kitchn and its agents use;
-    /// none: gh's active account.
+    /// The GitHub account (`kitchn account list`) kitchn and its agents use;
+    /// none: a project on GitHub starts nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gh_user: Option<String>,
     /// The most a headless Claude run (expediter, commis, inspector) may

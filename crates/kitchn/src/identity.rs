@@ -14,7 +14,7 @@
 //! fold` signs, outside it. Before a push is asked for, every commit unique
 //! to the branch must be by the identity and signed as it says, or as git's
 //! own settings do. The owner's global git
-//! config and gh's active account are never changed.
+//! config and gh's own login are never changed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{CommitIdentity, Config, Home, ProjectConfig, Signing, TaskMeta, valid_login};
 use serde::Deserialize;
 
-use crate::account::GhAccount;
+use crate::account::{Gh, GhAccount, Named};
 use crate::signing::KeyOwner;
 
 /// What inference reads from the outside: gh's accounts, GitHub's API as one
@@ -47,48 +47,37 @@ pub trait Sources {
 
 /// The real gh and git, for the checkout at `root`.
 pub struct System {
-    gh: PathBuf,
+    home: Home,
     root: PathBuf,
 }
 
 impl System {
-    /// The real gh (never a kitchn wrapper); `None` when gh is not installed.
+    /// `None` when gh is not installed.
     #[must_use]
-    pub fn new(root: &Path) -> Option<Self> {
+    pub fn new(home: &Home, root: &Path) -> Option<Self> {
+        crate::repo::which("gh")?;
         Some(Self {
-            gh: crate::repo::which("gh")?,
+            home: home.clone(),
             root: root.to_path_buf(),
         })
-    }
-
-    /// `login`'s token from gh's own store. It goes only to the one gh
-    /// process that needs it, never to a log or a message.
-    fn token(&self, login: &str) -> Option<String> {
-        let out = Command::new(&self.gh)
-            .args(["auth", "token", "--hostname", "github.com", "--user", login])
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        (out.status.success() && !token.is_empty()).then_some(token)
     }
 }
 
 impl Sources for System {
     fn accounts(&self) -> Vec<GhAccount> {
-        crate::account::accounts()
+        crate::account::accounts(&self.home).unwrap_or_else(|e| {
+            eprintln!("kitchn: {e:#}");
+            Vec::new()
+        })
     }
 
     fn api(&self, login: &str, path: &str) -> Option<String> {
         let account = crate::github_budget::Account::login(login)?;
-        let token = self.token(login)?;
+        let gh = Gh::named(Named::new(&self.home, login).ok()?);
         crate::github_budget::guarded_as(&account, || {
-            let out = Command::new(&self.gh)
+            let out = gh
+                .command()?
                 .args(["api", path, "--hostname", "github.com"])
-                .env("GH_TOKEN", token)
-                .env_remove("GITHUB_TOKEN")
                 .output()?;
             if !out.status.success() {
                 anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_owned());
@@ -361,7 +350,7 @@ pub fn author_for(src: &impl Sources, login: &str) -> Author {
         String::new()
     } else {
         format!(
-            " kitchn could not read {login}'s addresses: gh auth refresh -s user:email, then kitchn identity infer, may find one."
+            " kitchn could not read {login}'s addresses: kitchn account add github {login}, then kitchn identity infer, may find one."
         )
     };
     Author::KeyMismatch(format!(
@@ -390,9 +379,8 @@ pub enum Settled {
     Kept(String),
     /// Inferred and saved.
     Saved(String),
-    /// Several accounts can push: the owner was asked (or the question is
-    /// still open).
-    Asked(Vec<String>),
+    /// Several accounts can push: the owner names one.
+    Several(Vec<String>),
     /// Nothing to go on; the reason.
     Unknown(String),
     /// No address fits the key git signs with, so no commit identity was
@@ -406,8 +394,8 @@ impl Settled {
     pub fn line(&self) -> String {
         match self {
             Self::Kept(s) | Self::Saved(s) | Self::Unknown(s) | Self::Refused(s) => s.clone(),
-            Self::Asked(logins) => format!(
-                "{} can all push: which one is on the board's Questions tab",
+            Self::Several(logins) => format!(
+                "{} can all push: choose one with kitchn identity set --account <login>",
                 logins.join(", ")
             ),
         }
@@ -422,8 +410,6 @@ fn said(login: &str, commit: &CommitIdentity) -> String {
 /// What [`settle`] asks the owner on the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask<'a> {
-    /// Which of these accounts, all able to push.
-    Account(&'a [String]),
     /// How to sign as `email`: why git's own setup does not do, and the
     /// choices.
     Signing {
@@ -463,13 +449,12 @@ pub fn settle(
         Some(l) => (l, false),
         None => match pick_account(src, slug, config.gh_user.as_deref()) {
             AccountPick::One(l) => (l, true),
-            AccountPick::Several(ls) => {
-                ask(Ask::Account(&ls))?;
-                return Ok(Settled::Asked(ls));
-            }
+            // No agent starts without an account, so there may be no
+            // sous-chef to hold the question: the command answers it.
+            AccountPick::Several(ls) => return Ok(Settled::Several(ls)),
             AccountPick::Nobody => {
                 return Ok(Settled::Unknown(format!(
-                    "no logged-in gh account can push to {slug}: gh auth login, then kitchn identity infer (or kitchn identity set --account <login>)"
+                    "no GitHub account signed in for kitchn can push to {slug}: kitchn account add github in your terminal, then kitchn identity infer (or kitchn identity set --account <login>)"
                 )));
             }
         },
@@ -552,18 +537,8 @@ fn ask_once(home: &Home, project: &str, question: &str, options: &[String]) -> R
 ///
 /// # Errors
 /// When the question cannot be recorded.
-pub fn ask_board(home: &Home, project: &str, slug: &str, root: &Path, ask: Ask<'_>) -> Result<()> {
+pub fn ask_board(home: &Home, project: &str, root: &Path, ask: Ask<'_>) -> Result<()> {
     match ask {
-        Ask::Account(logins) => ask_once(
-            home,
-            project,
-            &format!(
-                "Which GitHub account should kitchn use for {project} ({slug})? {} can all push to it; the account also decides who its commits are by. Then run: kitchn identity set --account <login> -C {}",
-                logins.join(", "),
-                root.display()
-            ),
-            logins,
-        ),
         Ask::Signing {
             email,
             why,
@@ -597,13 +572,17 @@ pub fn settle_repo(home: &Home, repo: &crate::repo::Repo) -> Result<Option<Settl
     let crate::code_host::CodeHost::GitHub { .. } = repo.host else {
         return Ok(None);
     };
-    let Some(src) = System::new(&repo.root) else {
+    let Some(src) = System::new(home, &repo.root) else {
         return Ok(None);
     };
-    settle(home, &repo.project, &repo.slug, &src, |ask| {
-        ask_board(home, &repo.project, &repo.slug, &repo.root, ask)
-    })
-    .map(Some)
+    let settled = settle(home, &repo.project, &repo.slug, &src, |ask| {
+        ask_board(home, &repo.project, &repo.root, ask)
+    })?;
+    // One already chosen leaves a sous-chef the account its record names.
+    if matches!(settled, Settled::Saved(_)) {
+        crate::sous::name_account(home, &repo.project)?;
+    }
+    Ok(Some(settled))
 }
 
 /// `git <args>` in `dir`: its trimmed output, `None` on failure or nothing.
@@ -1081,15 +1060,21 @@ pub fn settle_project(home: &Home, project: &str) -> Option<String> {
         .clone();
     own.as_ref()?;
     let meta = crate::sous::Sous::new(home, project).meta()?;
-    let crate::code_host::CodeHost::GitHub { .. } =
-        crate::code_host::CodeHost::from_repo(&meta.repo, "gh".into())
-    else {
-        return None;
-    };
-    let src = System::new(&meta.root)?;
+    let host = crate::code_host::CodeHost::from_repo(&meta.repo, Gh::nobody());
+    match host {
+        crate::code_host::CodeHost::GitHub { .. } => {}
+        crate::code_host::CodeHost::GitLab { .. } | crate::code_host::CodeHost::Azure(_) => {
+            return Some(format!(
+                "{project} is on {}: named accounts are for GitHub projects only, so no GitHub account is used in it",
+                host.describe()
+            ));
+        }
+        crate::code_host::CodeHost::Local { .. } => return None,
+    }
+    let src = System::new(home, &meta.root)?;
     Some(
         settle(home, project, &meta.repo, &src, |ask| {
-            ask_board(home, project, &meta.repo, &meta.root, ask)
+            ask_board(home, project, &meta.root, ask)
         })
         .map_or_else(|e| format!("identity not inferred: {e:#}"), |s| s.line()),
     )
@@ -1103,7 +1088,7 @@ pub fn run_show(dir: &Path) -> Result<()> {
     println!("{} identity", repo.project);
     println!(
         "  account    {}",
-        c.gh_user.as_deref().unwrap_or("(gh's active account)")
+        c.gh_user.as_deref().unwrap_or("(none named)")
     );
     println!(
         "  commits    {}",
@@ -1145,7 +1130,7 @@ pub fn run_infer(dir: &Path) -> Result<()> {
     match settle_repo(&home, &repo)? {
         Some(Settled::Refused(why)) => bail!("{}: no commit identity saved: {why}", repo.project),
         Some(
-            s @ (Settled::Kept(_) | Settled::Saved(_) | Settled::Asked(_) | Settled::Unknown(_)),
+            s @ (Settled::Kept(_) | Settled::Saved(_) | Settled::Several(_) | Settled::Unknown(_)),
         ) => println!("{}: {}", repo.project, s.line()),
         None => println!(
             "{}: not on GitHub, or gh is missing; kitchn identity set --name <name> --email <email>",
@@ -1197,19 +1182,21 @@ pub fn run_set(
         if !valid_login(login) {
             bail!("{login:?} is not a GitHub login");
         }
-        if !crate::account::accounts()
-            .iter()
-            .any(|a| a.login == login && a.ok())
-        {
-            bail!("gh is not logged in to {login} (gh auth status); gh auth login, then try again");
+        if !crate::github_status::on_github(&repo.slug) {
+            bail!(
+                "{} is on {}: named accounts are for GitHub projects only, so none is used here; give --name and --email",
+                repo.project,
+                repo.host.describe()
+            );
         }
+        Gh::named(Named::new(&home, login)?).check_start()?;
     }
     let stored = Config::read(&home)?
         .projects
         .get(&repo.project)
         .cloned()
         .unwrap_or_default();
-    let src = System::new(&repo.root);
+    let src = System::new(&home, &repo.root);
     let mut email_note = None;
     // Another account never keeps the previous account's name and email.
     let base = match account {
@@ -1266,7 +1253,8 @@ pub fn run_set(
         }
         p.commit = Some(commit.clone());
     })?;
-    let login = login.unwrap_or_else(|| "(gh's active account)".to_owned());
+    crate::sous::name_account(&home, &repo.project)?;
+    let login = login.unwrap_or_else(|| "(none named)".to_owned());
     println!(
         "{}: {}; new tabs use it, open ones keep theirs",
         repo.project,
@@ -1371,8 +1359,7 @@ pub(crate) mod fake {
         pub fn account(mut self, login: &str, push: bool) -> Self {
             self.accounts.push(GhAccount {
                 login: login.into(),
-                active: false,
-                state: "success".into(),
+                works: true,
             });
             self.api.insert(
                 (login.into(), "repos/acme/shop".into()),
@@ -1440,25 +1427,14 @@ mod tests {
     }
 
     #[test]
-    fn each_gh_call_carries_its_accounts_token() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    fn an_account_not_signed_in_or_not_a_login_is_never_asked() {
+        let (_tmp, home) = house();
         let src = System {
-            gh: crate::account::fake_gh(tmp.path()),
-            root: tmp.path().to_path_buf(),
+            root: home.root().to_path_buf(),
+            home,
         };
-        for login in ["acme-a", "acme-b"] {
-            assert_eq!(
-                src.api(login, "repos/acme/shop").as_deref().map(str::trim),
-                // Both the token and the call name github.com, whatever GH_HOST says.
-                Some(
-                    format!(
-                        r#"{{"token":"for-{login}@github.com","path":"repos/acme/shop","host":"github.com"}}"#
-                    )
-                    .as_str()
-                )
-            );
-        }
-        // A login that could inject into the command is never asked for.
+        assert!(src.accounts().is_empty());
+        assert_eq!(src.api("acme-a", "user"), None);
         assert_eq!(src.api("acme;id", "user"), None);
     }
 
@@ -1506,7 +1482,7 @@ mod tests {
     fn broken_accounts_are_not_asked() {
         let mut src = Fake::default().account("acme-a", true);
         if let Some(a) = src.accounts.first_mut() {
-            a.state = "error".into();
+            a.works = false;
         }
         assert_eq!(pick_account(&src, "acme/shop", None), AccountPick::Nobody);
     }
@@ -1676,7 +1652,7 @@ mod tests {
         let src = signing_with(&["dev@acme.test"], None).git("user.email", "x@acme.test");
         let (refused, why) = author(&src);
         assert_eq!(refused, "refused");
-        assert!(why.contains("gh auth refresh -s user:email"), "{why}");
+        assert!(why.contains("kitchn account add github"), "{why}");
     }
 
     #[test]
@@ -1748,21 +1724,19 @@ mod tests {
     }
 
     #[test]
-    fn settle_asks_when_two_accounts_can_push_and_saves_nothing() {
+    fn settle_picks_none_when_two_accounts_can_push() {
         let (_tmp, home) = house();
         let src = Fake::default()
             .account("acme-a", true)
             .account("acme-b", true);
-        let mut asked = Vec::new();
-        let s = settle(&home, "shop", "acme/shop", &src, |a| {
-            if let Ask::Account(ls) = a {
-                asked = ls.to_vec();
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(s, Settled::Asked(vec!["acme-a".into(), "acme-b".into()]));
-        assert_eq!(asked, ["acme-a", "acme-b"]);
+        let s = settle(&home, "shop", "acme/shop", &src, no_ask)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            s.line().contains("kitchn identity set --account <login>"),
+            "{}",
+            s.line()
+        );
+        assert_eq!(s, Settled::Several(vec!["acme-a".into(), "acme-b".into()]));
         let c = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(!c.projects.contains_key("shop"));
     }
@@ -1773,33 +1747,8 @@ mod tests {
         let s = settle(&home, "shop", "acme/shop", &Fake::default(), no_ask)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
-            matches!(&s, Settled::Unknown(w) if w.starts_with("no logged-in gh account can push to acme/shop")),
+            matches!(&s, Settled::Unknown(w) if w.contains("can push to acme/shop: kitchn account add github")),
             "{s:?}"
-        );
-    }
-
-    #[test]
-    fn the_board_question_offers_each_account_once() {
-        let (_tmp, home) = house();
-        let logins = vec!["acme-a".to_owned(), "acme-b".to_owned()];
-        for _ in 0..2 {
-            ask_board(
-                &home,
-                "shop",
-                "acme/shop",
-                Path::new("/w/shop"),
-                Ask::Account(&logins),
-            )
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        }
-        let id = crate::sous::task_id("shop").unwrap_or_else(|e| unreachable!("{e}"));
-        let qs = kitchn_core::questions(&home, &id);
-        assert_eq!(qs.len(), 1);
-        let q = qs.first().unwrap_or_else(|| unreachable!());
-        assert_eq!(q.options, logins);
-        assert!(
-            q.text
-                .contains("kitchn identity set --account <login> -C /w/shop")
         );
     }
 
@@ -2055,9 +2004,8 @@ mod tests {
             .git("user.signingkey", "ABCD");
         let mut asked = None;
         let s = settle(&home, "shop", "acme/shop", &src, |a| {
-            if let Ask::Signing { why, choices, .. } = a {
-                asked = Some((why.to_owned(), choices.len()));
-            }
+            let Ask::Signing { why, choices, .. } = a;
+            asked = Some((why.to_owned(), choices.len()));
             Ok(())
         })
         .unwrap_or_else(|e| unreachable!("{e}"));

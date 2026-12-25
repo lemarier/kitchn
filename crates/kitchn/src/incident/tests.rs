@@ -1224,7 +1224,7 @@ fn a_restart_closes_the_pane_only_after_the_order_being_given_to_it() {
         &home,
         "acme-i1",
         "cook",
-        &serde_json::json!({"worktree": wt}),
+        &serde_json::json!({"worktree": wt, "repo": "local/acme"}),
     );
     std::fs::write(home.task_dir(&m.id).join("brief.md"), "Count the stock")
         .unwrap_or_else(|e| unreachable!("{e}"));

@@ -1731,17 +1731,6 @@ fn chosen(home: &Home, args: &LandArgs, most: usize) -> Result<Vec<TaskMeta>> {
     Ok(cooks)
 }
 
-/// What git needs to talk to origin as `project`'s account.
-fn origin_env(home: &Home, project: &str) -> Result<Vec<(String, String)>> {
-    Ok(crate::account::wrapper_dir(home, project)?
-        .map(|d| {
-            let (mut env, config) = crate::account::tab_env(&d);
-            env.extend(crate::launch::git_config_env(&config));
-            env
-        })
-        .unwrap_or_default())
-}
-
 /// The lock one landing (or fold) of `project` holds to its end: two at once
 /// would check the same worktrees and race for the same branch.
 fn landing_lock(home: &Home, project: &str) -> Result<fs::File> {
@@ -1815,6 +1804,25 @@ fn read_again(home: &Home, cooks: &[TaskMeta], onto: Option<&str>) -> Result<Vec
     Ok(cooks)
 }
 
+/// What git needs to reach `repo` as the project's account; `pushes` when it
+/// will push there, which the account is checked for first.
+///
+/// # Errors
+/// When it pushes to GitHub and the account is not named, or not signed in
+/// as itself.
+fn push_env(gh: &crate::account::Gh, repo: &str, pushes: bool) -> Result<Vec<(String, String)>> {
+    let github = crate::github_status::on_github(repo);
+    if github && pushes {
+        gh.check_write()?;
+    }
+    if !github || gh.login().is_none() {
+        return Ok(Vec::new());
+    }
+    let (mut env, config) = gh.tab_env()?;
+    env.extend(crate::launch::git_config_env(&config));
+    Ok(env)
+}
+
 /// `kitchn land`.
 ///
 /// # Errors
@@ -1862,7 +1870,11 @@ pub fn run(args: &LandArgs) -> Result<()> {
         until: Instant::now() + Duration::from_secs(u64::from(config.land_minutes) * 60),
     };
     crate::account::use_root(&home, &first.root)?;
-    let env = origin_env(&home, &project)?;
+    let env = push_env(
+        &crate::account::gh_for(&home, &project)?,
+        &first.repo,
+        !args.commits && !args.dry_run,
+    )?;
     if args.commits {
         return run_commits(&home, first, args.onto.as_deref(), &policy, &env);
     }
@@ -3133,6 +3145,38 @@ pub mod tests {
             matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the checks failed on"))),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_push_goes_over_https_as_the_account_and_only_on_github() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let bin = tmp.path().join("gh");
+        crate::test_exe::write(&bin, "#!/bin/sh\necho shop-bot\n");
+        let gh = crate::account::Gh::signed_in(&home, &bin, "shop-bot");
+        let env = push_env(&gh, "acme/shop", true).unwrap_or_else(|e| unreachable!("{e:#}"));
+        for origin in [
+            "git@github.com:acme/shop.git",
+            "ssh://git@github.com/acme/shop.git",
+        ] {
+            let out = std::process::Command::new("git")
+                .args(["ls-remote", "--get-url", origin])
+                .current_dir(tmp.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .output()
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "https://github.com/acme/shop.git",
+                "{origin}"
+            );
+        }
+        let other = push_env(&gh, "gitlab.com/acme/shop", true);
+        assert_eq!(other.ok(), Some(Vec::new()), "no account elsewhere");
+        let someone = crate::account::Gh::signed_in(&home, &bin, "other-bot");
+        assert!(push_env(&someone, "acme/shop", true).is_err());
     }
 
     #[test]

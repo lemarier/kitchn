@@ -589,7 +589,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         return Ok(());
     }
     let subject = collect(&home, &home.load(&subject_id)?)?;
-    crate::account::use_root(&home, &subject.root)?;
+    crate::launch::use_checked(&home, &subject)?;
     let artifact_path = output_path(&home, &subject);
     let artifact = inspectable(&subject, &artifact_path)?;
     self_checked(&subject, &artifact, &artifact_path)?;
@@ -623,7 +623,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         artifact,
         (&requester, args.checks.is_some()),
     )?;
-    let mut extra = BTreeMap::new();
+    let mut extra = BTreeMap::from_iter(crate::account::for_record(&subject.repo));
     extra.insert("requested_by".into(), requester.clone().into());
     extra.insert(MODEL.into(), model.clone().into());
     extra.insert(STARTER_PID.into(), std::process::id().into());

@@ -450,7 +450,7 @@ fn mutate(host: &CodeHost, query: &str, fields: &[String], path: &str) -> Result
     for f in fields {
         args.extend(["-f", f.as_str()]);
     }
-    let text = host.gh_api(&args)?;
+    let text = host.gh_api_write(&args)?;
     let v: serde_json::Value = serde_json::from_str(&text).context("reading GitHub's answer")?;
     let at = v
         .pointer(path)
@@ -500,7 +500,7 @@ pub fn comment(host: &CodeHost, number: u64, body: &str) -> Result<String> {
     let CodeHost::GitHub { slug, .. } = host else {
         bail!("kitchn replies on GitHub only for now");
     };
-    let text = host.gh_api(&[
+    let text = host.gh_api_write(&[
         "--method",
         "POST",
         &format!("repos/{slug}/issues/{number}/comments"),

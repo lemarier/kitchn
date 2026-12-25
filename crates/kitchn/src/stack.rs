@@ -1603,7 +1603,7 @@ mod tests {
     #[test]
     fn a_file_list_cut_short_is_said_and_a_whole_one_is_not() {
         // No such program: GitHub's full list cannot be read.
-        let host = CodeHost::from_repo("acme/app", "/no/such/gh".into());
+        let host = CodeHost::from_repo("acme/app", "/no/such/gh");
         let sized = |count: u64| {
             let (n, p) = pull(5, "five", "main", &["a", "b"]);
             let sized = p.map(|mut p| {
@@ -1734,7 +1734,7 @@ mod tests {
                 name: "app".into(),
                 project: "app".into(),
                 slug: slug.into(),
-                host: CodeHost::from_repo(slug, "no-such-gh".into()),
+                host: CodeHost::from_repo(slug, "no-such-gh"),
             };
             let got = ok(at_start(&home, &repo, "Fix src/a.rs", "origin/main".into()));
             assert_eq!(got, ("origin/main".to_owned(), None), "{slug}");

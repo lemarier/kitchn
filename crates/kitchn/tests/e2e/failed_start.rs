@@ -206,6 +206,7 @@ fn a_cook_not_logged_in_is_retried_once_with_the_other_agent() {
         json!({"projects": {"shop": {"ghUser": "shop-bot"}}}).to_string(),
     )
     .unwrap_or_else(|e| unreachable!("{e}"));
+    k.sign_in("shop-bot");
     let (id, block, _) = k.cook(TASK);
     let failed = watch_until(&k, &id, "failed");
     assert_eq!(failed["incident"]["cause"]["kind"], "auth", "{failed}");
@@ -216,11 +217,11 @@ fn a_cook_not_logged_in_is_retried_once_with_the_other_agent() {
     let account = |b: &str| {
         k.pane(b)
             .map(|p| crate::harness::read_json(&p.dir.join("command.json")))
-            .and_then(|c| c["env"]["KR_GH_DIR"].as_str().map(str::to_owned))
+            .and_then(|c| c["env"]["GH_CONFIG_DIR"].as_str().map(str::to_owned))
             .unwrap_or_default()
     };
     let retried = account(done["block"].as_str().unwrap_or_default());
-    assert!(retried.ends_with("gh/shop-bot"), "{retried:?}");
+    assert!(retried.ends_with("accounts/github/shop-bot"), "{retried:?}");
     // The failed pane, its agent ended, was closed.
     assert!(k.pane(&block).is_none());
     let agents: Vec<String> = k

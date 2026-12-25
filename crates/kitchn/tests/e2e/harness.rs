@@ -419,6 +419,9 @@ fn machine(cores: u16, load: &str) -> String {
     format!("cores {cores} {load}\n")
 }
 
+/// The GitHub account of a kitchen on GitHub.
+pub const ACCOUNT: &str = "shop-bot";
+
 impl Kitchen {
     /// A fresh kitchen: an empty kitchn home and a repository `shop` with
     /// one commit on `main`, pushed to its bare origin (a local path, so
@@ -430,7 +433,8 @@ impl Kitchen {
     /// [`Kitchen::new`], with origin named `git@github.com:acme/shop.git`:
     /// kitchn sees a GitHub repository and asks the fake `gh`, while git
     /// reaches the local bare repository through a fake `ssh`
-    /// (`core.sshCommand`), with no network.
+    /// (`core.sshCommand`), with no network. Every project uses [`ACCOUNT`],
+    /// signed in.
     pub fn on_github() -> Self {
         Self::build(true)
     }
@@ -482,6 +486,13 @@ impl Kitchen {
         );
         fs::create_dir_all(fakes.join("panes").join("owner"))
             .unwrap_or_else(|e| unreachable!("{e}"));
+        if github {
+            kitchen.sign_in(ACCOUNT);
+            write(
+                &kitchen.kr_home().join("config.json"),
+                &json!({"ghUser": ACCOUNT}).to_string(),
+            );
+        }
         kitchen
     }
 
@@ -1108,8 +1119,8 @@ impl Kitchen {
             .collect()
     }
 
-    /// Every call the fake gh was given, with the token it ran with.
-    pub fn gh_calls_with_tokens(&self) -> Vec<(Vec<String>, String)> {
+    /// Every call the fake gh was given, with the login it ran as.
+    pub fn gh_calls_by_login(&self) -> Vec<(Vec<String>, String)> {
         read_lines(&self.fakes().join("gh-calls.jsonl"))
             .iter()
             .map(|c| {
@@ -1119,14 +1130,65 @@ impl Kitchen {
                     .flatten()
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
-                (argv, c["token"].as_str().unwrap_or_default().to_owned())
+                (argv, c["login"].as_str().unwrap_or_default().to_owned())
             })
             .collect()
     }
 
-    /// The GitHub accounts the fake gh is logged in to (see fakes/gh.py).
+    /// The GitHub accounts signed in for kitchn (see fakes/gh.py), instead
+    /// of [`ACCOUNT`]; no project names one yet.
     pub fn gh_accounts(&self, accounts: &Value) {
         write(&self.fakes().join("accounts.json"), &accounts.to_string());
+        if self.account_dir(ACCOUNT).is_dir() {
+            self.sign_out(ACCOUNT);
+            let _ = fs::remove_file(self.kr_home().join("config.json"));
+        }
+        for login in accounts.as_object().into_iter().flat_map(|a| a.keys()) {
+            self.sign_in(login);
+        }
+    }
+
+    /// The folder of a GitHub account.
+    pub fn account_dir(&self, login: &str) -> PathBuf {
+        self.kr_home().join("accounts").join("github").join(login)
+    }
+
+    /// Signs `login` in, as `kitchn account add github` leaves it.
+    pub fn sign_in(&self, login: &str) {
+        let dir = self.account_dir(login);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        write(&dir.join("hosts.yml"), login);
+    }
+
+    /// Has every project use `login`, signed in, instead of [`ACCOUNT`].
+    pub fn use_account(&self, login: &str) {
+        self.sign_in(login);
+        let config = json!({"ghUser": login});
+        write(&self.kr_home().join("config.json"), &config.to_string());
+    }
+
+    /// Takes `login`'s sign-in away.
+    pub fn sign_out(&self, login: &str) {
+        fs::remove_dir_all(self.account_dir(login)).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// What the agents of `task` printed in their login shells, in order.
+    pub fn shells_of(&self, task: &str) -> Vec<String> {
+        read_lines(&self.fakes().join("shells.jsonl"))
+            .iter()
+            .filter(|s| s["task"] == task)
+            .map(|s| s["out"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// Sets `vars` in Rex's server, which gives them to every pane.
+    pub fn server_env(&self, vars: &[(&str, &str)]) {
+        let path = self.fakes().join("pane-env.json");
+        let mut env = read_json(&path);
+        for (name, value) in vars {
+            env[*name] = json!(value);
+        }
+        write(&path, &env.to_string());
     }
 
     /// Has the fake gh print `out` for every call with all of `args`.
@@ -1609,7 +1671,8 @@ exit 1
 
 /// git's settings in the kitchen: an identity for commits and no signing.
 const GITCONFIG: &str = "[user]\n\tname = E2E Cook\n\temail = cook@example.com\n\
-[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n";
+[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n\
+[url \"git@github.com:acme/shop.git\"]\n\tinsteadOf = git@github.com:acme/shop.git\n";
 
 /// The message [`run_until`] fails with for the shell command `script`,
 /// whose time is up once it has made the file `$1`, however slow the machine.

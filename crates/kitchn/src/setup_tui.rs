@@ -95,7 +95,9 @@ impl Field {
         match self {
             Self::Owner => "How briefs and the sous-chef address you: \"ask Dana\".",
             Self::Prefix => "New branches start with this, e.g. dana/fix-login.",
-            Self::GhUser => "The gh login kitchn and its agents use (gh auth login adds one).",
+            Self::GhUser => {
+                "The gh login kitchn and its agents use (kitchn account add github adds one)."
+            }
             Self::MinFree => "Below this, kitchn warns you and cleans idle worktrees.",
             Self::Palette => {
                 "Links kitchn's skill for Claude and Codex, and loads its palette from ~/.config/rex/init.lua (backed up; an older kitchn line is commented out)."
@@ -226,7 +228,7 @@ pub struct Form {
     tools: Vec<Tool>,
     home: String,
     fields: &'static [Field],
-    /// Logged-in accounts; `gh` 0 is "gh's active account".
+    /// Signed-in accounts; `gh` 0 names none.
     accounts: Vec<GhAccount>,
     gh: usize,
     project: Option<String>,
@@ -617,7 +619,7 @@ impl Form {
             && !a.ok()
         {
             return Err(format!(
-                "{}'s gh login doesn't work: gh auth login -u {}",
+                "{}'s login doesn't work: kitchn account add github {}",
                 a.login, a.login
             ));
         }
@@ -739,7 +741,7 @@ impl Form {
             }
             Field::ReviewGuide => Line::from(self.review_guide.as_str()),
             Field::GhUser if self.accounts.is_empty() => Line::from(Span::styled(
-                "gh is not logged in: gh auth login",
+                "none signed in: kitchn account add github",
                 Style::new().fg(crate::palette::BAD),
             )),
             Field::GhUser => {
@@ -747,14 +749,7 @@ impl Form {
                 let label = match self.gh.checked_sub(1).and_then(|i| self.accounts.get(i)) {
                     Some(a) if a.ok() => a.login.clone(),
                     Some(a) => format!("{} ✗", a.login),
-                    None => {
-                        let active = self
-                            .accounts
-                            .iter()
-                            .find(|a| a.active)
-                            .map_or("?", |a| a.login.as_str());
-                        format!("gh's active ({active})")
-                    }
+                    None => "none named".to_owned(),
                 };
                 Line::from(vec![
                     Span::styled("‹", crate::palette::quiet()),
@@ -1106,21 +1101,14 @@ impl Form {
                 spans
             }
             Field::GhUser if self.accounts.is_empty() => vec![Span::styled(
-                "gh is not logged in: gh auth login",
+                "none signed in: kitchn account add github",
                 Style::new().fg(look::BAD),
             )],
             Field::GhUser => {
                 let label = match self.gh.checked_sub(1).and_then(|i| self.accounts.get(i)) {
                     Some(a) if a.ok() => a.login.clone(),
                     Some(a) => format!("{} ✗", a.login),
-                    None => {
-                        let active = self
-                            .accounts
-                            .iter()
-                            .find(|a| a.active)
-                            .map_or("?", |a| a.login.as_str());
-                        format!("gh's active ({active})")
-                    }
+                    None => "none named".to_owned(),
                 };
                 if on {
                     vec![
@@ -1387,12 +1375,12 @@ impl Form {
                 ));
                 if self.accounts.is_empty() {
                     lines.push(Line::from(Span::styled(
-                        "    none: gh auth login",
+                        "    none: kitchn account add github",
                         Style::new().fg(look::BAD),
                     )));
                 }
                 for (i, a) in self.accounts.iter().enumerate() {
-                    let chosen = self.gh == i + 1 || (self.gh == 0 && a.active);
+                    let chosen = self.gh == i + 1;
                     let mut row = vec![
                         Span::styled(
                             if chosen { "    ● " } else { "    ○ " },
@@ -1400,9 +1388,6 @@ impl Form {
                         ),
                         Span::raw(a.login.clone()),
                     ];
-                    if a.active {
-                        row.push(Span::styled("  gh's active account", look::quiet()));
-                    }
                     if !a.ok() {
                         row.push(Span::styled("  login broken", Style::new().fg(look::BAD)));
                     }
@@ -1416,7 +1401,7 @@ impl Form {
     fn draw_accounts(&self, frame: &mut Frame, area: Rect) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .title(" GitHub accounts (gh) ")
+            .title(" GitHub accounts ")
             .border_style(crate::palette::quiet());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1425,7 +1410,7 @@ impl Form {
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                let chosen = self.gh == i + 1 || (self.gh == 0 && a.active);
+                let chosen = self.gh == i + 1;
                 let (mark, color) = if a.ok() {
                     ("✓", crate::palette::GOOD)
                 } else {
@@ -1442,22 +1427,18 @@ impl Form {
                             Style::new()
                         },
                     ),
-                    Span::styled(
-                        if a.active { "  active" } else { "" },
-                        crate::palette::quiet(),
-                    ),
                 ])
             })
             .collect();
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
-                "none: gh auth login",
+                "none: kitchn account add github",
                 Style::new().fg(crate::palette::BAD),
             )));
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "add one: gh auth login",
+            "add one: kitchn account add github",
             crate::palette::quiet(),
         )));
         frame.render_widget(
@@ -1627,8 +1608,7 @@ mod tests {
             .iter()
             .map(|l| GhAccount {
                 login: (*l).into(),
-                active: *l == "work",
-                state: "success".into(),
+                works: true,
             })
             .collect()
     }
@@ -1646,14 +1626,14 @@ mod tests {
         press(&mut f, KeyCode::Right);
         assert_eq!(pick(&f).as_deref(), Some("home"));
         press(&mut f, KeyCode::Right);
-        assert_eq!(pick(&f), None, "wraps back to gh's active account");
+        assert_eq!(pick(&f), None, "wraps back to none");
     }
 
     #[test]
     fn project_form_shows_only_overrides_and_refuses_a_broken_login() {
         let mut broken = accounts();
         if let Some(a) = broken.get_mut(1) {
-            a.state = "failure".into();
+            a.works = false;
         }
         let mut f = Form::new(
             &Config::for_name("Dana"),
@@ -1667,7 +1647,7 @@ mod tests {
         press(&mut f, KeyCode::Left);
         assert!(
             f.result(&Config::default())
-                .is_err_and(|e| e.contains("gh auth login -u home"))
+                .is_err_and(|e| e.contains("kitchn account add github home"))
         );
     }
 

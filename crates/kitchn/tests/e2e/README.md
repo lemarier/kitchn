@@ -120,11 +120,13 @@ pull request is in `reviews.json`: the status query counts it, `query
 KitchnReview` reads it, and kitchn's replies change it. It does not evaluate
 `--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.
-Accounts come from `accounts.json` (`Kitchen::gh_accounts`): `auth status`
-lists them, `auth token --user <login>` prints a stand-in `for-<login>`, and
-`api repos/acme/shop`, `api user` and `api user/emails` answer as the account
-whose token is in `GH_TOKEN` (`"user": false` makes `api user` fail). Each
-logged call keeps that token.
+It runs as the login in `GH_CONFIG_DIR` (`Kitchen::sign_in`), or, as gh does,
+as the one a token in `GH_TOKEN` and the like names (`for-<login>`).
+`on_github()` signs `shop-bot` in for every project; `Kitchen::gh_accounts`
+puts others in its place, with what `accounts.json` has `api repos/acme/shop`,
+`api user` and `api user/emails` answer each (`"user": false` makes `api user`
+fail). Each logged call keeps its login. An agent's `login_shell` step runs a
+script in a login shell and logs what it prints (`Kitchen::shells_of`).
 
 ## Adding a scenario
 

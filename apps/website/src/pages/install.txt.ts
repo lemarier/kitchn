@@ -50,12 +50,14 @@ Run these and report what is there and what is missing, in one short list:
 
     sw_vers -productVersion        (macOS; kitchn needs macOS)
     git --version
-    gh auth status                 (GitHub; or glab for GitLab, az for Azure DevOps)
+    gh --version                   (GitHub; or glab for GitLab, az for Azure DevOps)
     claude --version               (Claude Code)
     codex --version                (Codex, optional: it inspects Claude's work)
 
 kitchn needs git, and Claude Code or Codex logged in. The code host's CLI
-(gh, glab or az) is needed for that host, logged in; a repository without a
+(gh, glab or az) is needed for that host. glab and az must be logged in; for
+GitHub, once kitchn is installed, the person signs in themselves with
+`kitchn account add github` in their own terminal. A repository without a
 remote works with written tasks only. Offer the person the steps; install
 nothing without their yes.
 

@@ -327,11 +327,13 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
         return Ok(());
     }
     println!("saved {}", Config::path(&home).display());
-    if let Scope::Project(name) = &set.key.scope
-        && set.key.fields == [GH_USER]
-        && let Some(line) = crate::identity::settle_project(&home, name)
-    {
-        println!("{line}");
+    if set.key.fields == [GH_USER] {
+        if let Scope::Project(name) = &set.key.scope
+            && let Some(line) = crate::identity::settle_project(&home, name)
+        {
+            println!("{line}");
+        }
+        crate::sous::name_accounts(&home)?;
     }
     Ok(())
 }

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::board_keep::{self, Relaunches, Running};
 use crate::changes::Moment;
 use crate::keepalive::{self, Cause, SousLock, Trigger, agent_open, present};
-use crate::launch::{Interactive, kitchn_exe, repo_place, sous_tab_env, tab_command};
+use crate::launch::{Interactive, board_tab_env, kitchn_exe, repo_place, tab_command};
 use crate::repo::run;
 use crate::util::{now_utc, say};
 
@@ -96,6 +96,10 @@ pub struct SousMeta {
     /// The nonce its board was launched with, which the board reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_nonce: Option<String>,
+    /// The GitHub account it runs as, which every way back into it takes
+    /// from here; none: not on GitHub, or not started since accounts are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account: Option<String>,
     /// When it last started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -694,7 +698,7 @@ fn open_board(
     let root = meta.root.clone();
     let launch = |nonce: &str| board_launch(home, sous, &root, block, window, share, nonce);
     let nonce = uuid::Uuid::new_v4().to_string();
-    let pane = rex.open(&launch(&nonce))?;
+    let pane = rex.open(&launch(&nonce)?)?;
     record_board(rex, sous, meta, &pane.block, &nonce)?;
     // Rex sometimes splits a freshly made pane evenly whatever the share
     // asked; then the board is added again once, which takes, and counts.
@@ -721,7 +725,7 @@ fn open_board(
         sous.save(meta)?;
         std::thread::sleep(std::time::Duration::from_millis(500));
         let nonce = uuid::Uuid::new_v4().to_string();
-        let again = rex.open(&launch(&nonce))?;
+        let again = rex.open(&launch(&nonce)?)?;
         record_board(rex, sous, meta, &again.block, &nonce)?;
     }
     Ok(())
@@ -738,10 +742,10 @@ fn board_launch(
     window: &str,
     share: u8,
     nonce: &str,
-) -> Launch {
-    let mut env = sous_tab_env(home, &format!("{}-board", sous.name), root);
+) -> Result<Launch> {
+    let mut env = board_tab_env(home, &format!("{}-board", sous.name), root)?;
     env.push((board_keep::BOARD_NONCE.to_owned(), nonce.to_owned()));
-    Launch {
+    Ok(Launch {
         title: format!("board · {}", sous.name),
         cwd: root.to_owned(),
         env,
@@ -753,7 +757,7 @@ fn board_launch(
             // Rex gives the new pane (the board) this share.
             ratio: share,
         },
-    }
+    })
 }
 
 /// Records the board just opened in `block` with `nonce`, before anything
@@ -916,8 +920,11 @@ fn ensure_locked(
     };
     match board_keep::agent(&rex, &home, &name, meta.block.as_ref()) {
         // Its own record, and Rex shows no program there now: recovered
-        // like a missing pane.
-        Running::Idle { .. } => close_idle_agent_pane(&rex, &home, &sous, &mut meta)?,
+        // like a missing pane, once its account lets it start again.
+        Running::Idle { .. } => {
+            crate::launch::check_sous(&home, &name, &root, &slug, meta.github_account.clone())?;
+            close_idle_agent_pane(&rex, &home, &sous, &mut meta)?;
+        }
         Running::Missing | Running::Ours | Running::Unidentified | Running::Unknown => {}
     }
     if present(&rex, meta.block.as_ref())? {
@@ -944,6 +951,8 @@ fn ensure_locked(
             return Ok(ensured);
         }
     }
+    // Refused before a start is counted or anything of the last one closed.
+    crate::launch::check_sous(&home, &name, &root, &slug, meta.github_account.clone())?;
     if !admit(&home, &sous, now, force, trigger)? {
         return Ok(Ensured::Capped);
     }
@@ -1155,6 +1164,7 @@ impl Start<'_> {
             session_exists,
             |c| c.session(sessions.as_deref()?, &self.root),
         );
+        let github_account = account_of(home, &name, &self.slug)?;
         let ensured = started(sous, open.resumes, had_session, self.trigger)?;
         let prompt = self.prompt(&meta, open.resumes, first, had_codex)?;
         meta = SousMeta {
@@ -1164,6 +1174,7 @@ impl Start<'_> {
             block: None,
             board_block: None,
             starting: Some(now_utc()),
+            github_account: meta.github_account.take().or(github_account),
             starting_on: self.rex.server_address()?.map(|s| s.as_str().to_owned()),
             fresh_start: (ensured == Ensured::FreshNoSession).then(now_utc),
             ..meta
@@ -1751,6 +1762,92 @@ fn turn_off(rex: &RexCli, home: &Home, sous: &Sous<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The account a sous-chef of `project` on `repo` starts with: the one the
+/// project names, for work that may be on GitHub.
+fn account_of(home: &Home, project: &str, repo: &str) -> Result<Option<String>> {
+    let hosted =
+        repo.starts_with(crate::workspace::PREFIX) || crate::github_status::on_github(repo);
+    let named = kitchn_core::Config::load(home)?
+        .for_project(project)
+        .gh_user;
+    Ok(named.filter(|_| hosted))
+}
+
+/// Has the record of `project`'s sous-chef, when it has one, name the
+/// account the owner just chose for the project: its next start uses it.
+///
+/// # Errors
+/// When the settings cannot be read, or the record read or saved.
+pub fn name_account(home: &Home, project: &str) -> Result<()> {
+    let sous = Sous::new(home, project);
+    if sous.meta().is_none() {
+        return Ok(());
+    }
+    let Some(_lock) = SousLock::take(&sous.dir(), ACCOUNT_WAIT)? else {
+        bail!(
+            "another kitchn works on the {project} sous-chef: its account is as before; choose it again"
+        );
+    };
+    let Some(mut meta) = sous.meta() else {
+        return Ok(());
+    };
+    let account = account_of(home, project, &meta.repo)?;
+    if meta.github_account != account {
+        meta.github_account = account;
+        sous.save(&meta)?;
+    }
+    Ok(())
+}
+
+/// [`name_account`] for every project with a sous-chef: after a change of the
+/// account of projects that name no other.
+///
+/// # Errors
+/// As [`name_account`]'s.
+pub fn name_accounts(home: &Home) -> Result<()> {
+    for project in names(home)? {
+        name_account(home, &project)?;
+    }
+    Ok(())
+}
+
+/// How long [`name_account`] waits for a start under way.
+const ACCOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Every sous-chef's name with the account its record names.
+///
+/// # Errors
+/// When the records cannot be listed.
+pub fn accounts_recorded(home: &Home) -> Result<Vec<(String, String)>> {
+    let mut all = Vec::new();
+    for name in names(home)? {
+        if let Some(login) = Sous::new(home, &name)
+            .meta_checked()?
+            .and_then(|m| m.github_account)
+        {
+            all.push((name, login));
+        }
+    }
+    Ok(all)
+}
+
+/// The projects with a sous-chef's folder.
+fn names(home: &Home) -> Result<Vec<String>> {
+    let dirs = match fs::read_dir(home.root().join("sous")) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("listing the sous-chefs"),
+    };
+    let mut all = Vec::new();
+    for dir in dirs {
+        if let Ok(name) = dir?.file_name().into_string() {
+            all.push(name);
+        }
+    }
+    all.sort_unstable();
+    Ok(all)
 }
 
 /// Every sous-chef, as JSON with `alive` and `off`.

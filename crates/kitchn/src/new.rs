@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use kitchn_core::Home;
 
 use crate::caller::Caller;
@@ -183,11 +183,11 @@ pub fn run_new(dir: &Path) -> Result<()> {
         ));
     }
     facts.extend(first_time(&home));
-    match crate::identity::settle_repo(&home, &repo) {
-        Ok(Some(s)) => facts.push(("identity", s.line())),
-        Ok(None) => {}
-        Err(e) => facts.push(("identity", format!("not inferred: {e:#}"))),
-    }
+    let identity = match crate::identity::settle_repo(&home, &repo) {
+        Ok(s) => s.map(|s| s.line()),
+        Err(e) => Some(format!("not inferred: {e:#}")),
+    };
+    facts.extend(identity.clone().map(|line| ("identity", line)));
     let told = told_to_use(&home, &caller, &[&repo.root]);
     facts.extend(
         trust_lines(&home, &repo.project, &repo.root, told)
@@ -206,7 +206,8 @@ pub fn run_new(dir: &Path) -> Result<()> {
         Err(e) => facts.push(("checkout", format!("could not compare with origin: {e:#}"))),
     }
     crate::watch::ensure_running(&home)?;
-    let ready = crate::sous::ensure(&repo.root, None, false)?;
+    let ready = crate::sous::ensure(&repo.root, None, false)
+        .with_context(|| format!("identity: {}", identity.as_deref().unwrap_or("as set")))?;
     if let Ok(Some(s)) = &standing {
         crate::sync::offer(&home, &repo.project, s)?;
     }

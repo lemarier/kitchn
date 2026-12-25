@@ -292,9 +292,9 @@ fn kitchn_ci_answers_from_the_heartbeats_read_and_waits_on_the_next() {
     );
 }
 
-/// Changes the budget of gh's active account (the fake names none).
+/// Changes the budget of the kitchen's account.
 fn budget(k: &Kitchen, change: impl FnOnce(&mut Value)) {
-    let path = k.kr_home().join("github/budget/_active.json");
+    let path = k.kr_home().join("github/budget/shop-bot.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
     let mut budget: Value = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
     change(&mut budget);
@@ -317,8 +317,7 @@ fn a_refusal_stops_every_process_until_github_takes_calls_again() {
 
     let before = k.gh_calls().len();
     let run = k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
-    let said =
-        "GitHub calls as gh's active account are paused for 10 min: GitHub asked for fewer calls";
+    let said = "GitHub calls as shop-bot are paused for 10 min: GitHub asked for fewer calls";
     assert!(run.stderr.contains(said), "{}", run.stderr);
     // Neither the next tick nor another command asks again.
     k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");

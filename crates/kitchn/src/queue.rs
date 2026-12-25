@@ -20,7 +20,8 @@
 //! the queue. With no reading of the load, nothing starts but by `--now`.
 //!
 //! `kitchn cancel` drops what still waits. A `kitchn fix` whose cook is idle
-//! at its prompt is never queued: that cook gets the round ([`Admit::Hand`]).
+//! at its prompt is not queued: that cook gets the round ([`Admit::Hand`]),
+//! unless pauses hold every start ([`crate::pause::hold`]).
 
 use std::fmt;
 use std::fs;
@@ -589,7 +590,7 @@ struct Reading<'a> {
 /// counts, decides, and either reserves a slot (an entry starting, held by
 /// `ask.pid`, released when its agent's task is at work or its process
 /// ends) or queues the command with the reason, unless an idle agent can
-/// take it (`ask.taker`). No reading of the load
+/// take it (`ask.taker`) and no pause holds what starts. No reading of the load
 /// queues it ("load unknown"); only `--now` starts without one.
 ///
 /// # Errors
@@ -597,9 +598,12 @@ struct Reading<'a> {
 fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<Reserved> {
     let _lock = AdmitLock::take(home)?;
     settle_ended(home, read.alive)?;
+    // New work is new work: a hold keeps it from an idle agent too.
+    let mut taker = ask.taker;
     let full = if ask.now {
         Ok(())
     } else if let Some(held) = crate::pause::hold(home, now_secs())? {
+        taker = false;
         Err(held)
     } else {
         let sample = (read.sample)();
@@ -618,7 +622,7 @@ fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<Reserved
             save(home, &entry)?;
             Ok(Reserved::Slot(entry))
         }
-        Door::Queue(_) if ask.taker => Ok(Reserved::Hand),
+        Door::Queue(_) if taker => Ok(Reserved::Hand),
         Door::Queue(why) => {
             let entry = enqueue(home, ask, &why)?;
             Ok(Reserved::Waits { entry, why })
@@ -1490,6 +1494,62 @@ mod tests {
         assert!(matches!(at_work(6), Reserved::Hand));
         assert!(all(&home).is_empty(), "nothing queued, no slot held");
         assert!(matches!(at_work(5), Reserved::Slot(_)));
+    }
+
+    #[test]
+    fn an_idle_taker_gets_nothing_while_a_pause_holds() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let by = Caller::Owner;
+        let read = Reading {
+            max: 6,
+            threshold: 150,
+            sample: &|| Some(calm()),
+            count: &|| Ok(6),
+            alive: &|_| true,
+        };
+        // Handed over, or why it was queued; the queue is left empty.
+        let fix = || {
+            let ask = Asking {
+                kind: Kind::Fix,
+                now: false,
+                by: &by,
+                pid: 7,
+                task_text: None,
+                taker: true,
+            };
+            match reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}")) {
+                Reserved::Hand => None,
+                Reserved::Waits { entry, why } => {
+                    cancel(&home, &entry.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+                    Some(why)
+                }
+                Reserved::Slot(entry) => unreachable!("started: {entry:?}"),
+            }
+        };
+        let mark = |key: &str, value: Option<serde_json::Value>| {
+            let mut cook = task("acme-i7", "cook", None);
+            if let Some(v) = value {
+                cook.extra.insert(key.into(), v);
+            }
+            home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        assert_eq!(fix(), None, "full, no hold: handed over");
+
+        let auto = serde_json::json!({"at": "2026-12-24T14:10:00Z", "why": "load", "auto": true});
+        mark(kitchn_core::PAUSED, Some(auto.clone()));
+        assert_eq!(fix(), Some(Full::Paused { cooks: 1 }.to_string()));
+        mark(crate::pause::PAUSE_ASKED, Some(auto));
+        assert_eq!(fix(), Some(Full::Pausing.to_string()));
+        mark("", None);
+        assert_eq!(fix(), None, "the hold is over");
+
+        let just = crate::load::History {
+            paused_at: Some(now_secs()),
+            ..Default::default()
+        };
+        just.save(&home).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(fix(), Some(Full::JustPaused.to_string()));
     }
 
     #[test]

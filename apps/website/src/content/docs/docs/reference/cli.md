@@ -348,7 +348,8 @@ the pull request's reviews.
 
 When the house has no room for another agent, a cook that is done and idle at
 its prompt takes the round itself, in its own tab. `--quick`, or `--agent`
-with another agent than the cook's, waits for room instead.
+with another agent than the cook's, waits for room instead. So does any fix
+while a cook is paused, being paused or was just paused for load.
 
 ```sh
 kitchn fix [options] <task>

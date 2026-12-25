@@ -1142,21 +1142,38 @@ fn note_made_move(home: &Home, meta: &TaskMeta, wt: &Path, branch: &str) -> Resu
     Ok(())
 }
 
-/// The pull requests under `meta`'s cook, lowest first, and the branch its
-/// own goes into; no numbers when `status` has none for that branch.
+/// What is under a stacked cook's own pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Below {
+    /// These pull requests, lowest first; none when kitchn knows of none for
+    /// the branch it is on.
+    Pulls(Vec<u64>),
+    /// This one, closed without merging.
+    Closed(u64),
+}
+
+/// What is under a cook stacked on `stack`: as `status` has it, else the
+/// number on its record.
 #[must_use]
-pub fn below(status: Option<&Status>, stack: &StackInfo) -> Vec<u64> {
+pub fn below(status: Option<&Status>, stack: &StackInfo) -> Below {
+    let recorded = || Below::Pulls(stack.pr.into_iter().collect());
     let Some(status) = status else {
-        return stack.pr.into_iter().collect();
+        return recorded();
     };
     let open = Open::all(status);
-    match open.all.get(stack.branch.as_str()) {
-        Some(pull) => {
-            let mut numbers: Vec<u64> = open.down(pull).iter().map(|p| p.change.number).collect();
-            numbers.reverse();
-            numbers
+    if let Some(pull) = open.all.get(stack.branch.as_str()) {
+        let mut numbers: Vec<u64> = open.down(pull).iter().map(|p| p.change.number).collect();
+        numbers.reverse();
+        return Below::Pulls(numbers);
+    }
+    match lower(status, stack) {
+        Some(pull)
+            if ChangeState::of_github(&pull.change.state)
+                .is_ok_and(|state| state == ChangeState::Closed) =>
+        {
+            Below::Closed(pull.change.number)
         }
-        None => stack.pr.into_iter().collect(),
+        Some(_) | None => recorded(),
     }
 }
 
@@ -1438,9 +1455,39 @@ mod tests {
             branch: branch.into(),
             ..StackInfo::default()
         };
-        assert_eq!(below(Some(&s), &stack(None, "six")), [5, 6]);
-        assert_eq!(below(Some(&s), &stack(None, "no-pr")), Vec::<u64>::new());
-        assert_eq!(below(None, &stack(Some(9), "six")), [9]);
+        let pulls = |numbers: &[u64]| Below::Pulls(numbers.to_vec());
+        assert_eq!(below(Some(&s), &stack(None, "six")), pulls(&[5, 6]));
+        assert_eq!(below(Some(&s), &stack(None, "no-pr")), pulls(&[]));
+        assert_eq!(below(None, &stack(Some(9), "six")), pulls(&[9]));
+    }
+
+    #[test]
+    fn a_pull_request_closed_below_is_no_base_unless_its_branch_has_another() {
+        let ended = |number, state: &str| {
+            let (n, mut p) = pull(number, "five", "main", &["a"]);
+            if let Some(p) = p.as_mut() {
+                p.change.state = state.into();
+            }
+            (n, p)
+        };
+        let on = |pr| StackInfo {
+            pr,
+            branch: "five".into(),
+            ..StackInfo::default()
+        };
+        let mut closed = status([ended(5, "CLOSED")]);
+        assert_eq!(below(Some(&closed), &on(Some(5))), Below::Closed(5));
+        // Its number not recorded yet: found by its branch.
+        closed.by_branch.insert("five".into(), Some(5));
+        assert_eq!(below(Some(&closed), &on(None)), Below::Closed(5));
+        // Opened again as another.
+        let again = status([ended(5, "CLOSED"), pull(8, "five", "main", &["a"])]);
+        assert_eq!(below(Some(&again), &on(Some(5))), Below::Pulls(vec![8]));
+        // Merged, the heartbeat moves it; unread, the record is all there is.
+        let merged = status([ended(5, "MERGED")]);
+        assert_eq!(below(Some(&merged), &on(Some(5))), Below::Pulls(vec![5]));
+        let unread = status([]);
+        assert_eq!(below(Some(&unread), &on(Some(5))), Below::Pulls(vec![5]));
     }
 
     #[test]

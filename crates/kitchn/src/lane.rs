@@ -130,6 +130,8 @@ pub enum Waiting {
     Push(usize),
     /// Pushed or never pushed, with no pull request.
     Pr,
+    /// A job of its own ([`crate::ready::waits`]): it has not finished.
+    Job,
     /// Git could not read its branch or its base: what waits is unknown,
     /// so it is never taken for nothing.
     Unreadable,
@@ -150,8 +152,8 @@ pub fn record_settles(meta: &TaskMeta) -> bool {
 /// `step` and `waiting` are a cook's stage and what its work waits on,
 /// read only for a finished cook the record does not settle. A cook's
 /// question goes to its sous-chef, so its work goes on: Working. A finished
-/// cook works only while it is being inspected; one not inspected, or asked
-/// to revise, is Waiting for its sous-chef.
+/// cook works only while it is being inspected or its own job runs; one not
+/// inspected, or asked to revise, is Waiting for its sous-chef.
 #[must_use]
 pub fn lane(
     state: &TaskState,
@@ -167,7 +169,7 @@ pub fn lane(
         TaskState::Blocked(kind) if kind != "question" => Lane::NeedsYou,
         TaskState::Blocked(_) | TaskState::Working | TaskState::Starting => Lane::Working,
         TaskState::Done => match (step, waiting) {
-            (Some(Stage::Inspecting), _) => Lane::Working,
+            (Some(Stage::Inspecting), _) | (_, Some(Waiting::Job)) => Lane::Working,
             (Some(Stage::ToInspect | Stage::Revise), _) => Lane::Waiting,
             (Some(Stage::Ready), Some(Waiting::Push(_) | Waiting::Pr))
             | (Some(Stage::InReview), Some(Waiting::Push(_)))
@@ -256,6 +258,9 @@ pub fn of_task(
 fn waiting_of(m: &TaskMeta, state: &TaskState) -> Option<Waiting> {
     if m.role != Role::Cook || *state != TaskState::Done || record_settles(m) {
         return None;
+    }
+    if crate::ready::waits(m).is_some() {
+        return Some(Waiting::Job);
     }
     let nothing_to_read = m.worktree.is_none() || m.branch.is_none();
     let unpushed = match crate::push::preview(m, String::new()) {
@@ -393,6 +398,18 @@ mod tests {
         assert_eq!(done_lane(false, Stage::InReview, None), Lane::Settled);
         assert_eq!(done_lane(false, Stage::Ready, None), Lane::Settled);
         assert_eq!(lane(&TaskState::Done, false, None, None), Lane::Settled);
+    }
+
+    #[test]
+    fn a_finished_cook_whose_job_runs_works_until_settled() {
+        for step in [Stage::ToInspect, Stage::Ready, Stage::InReview] {
+            assert_eq!(
+                done_lane(false, step, Some(Waiting::Job)),
+                Lane::Working,
+                "{step:?}"
+            );
+            assert_eq!(done_lane(true, step, Some(Waiting::Job)), Lane::Settled);
+        }
     }
 
     #[test]

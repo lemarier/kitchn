@@ -394,7 +394,12 @@ fn facts(home: &Home, rex: &RexCli, open: &[TaskMeta], meta: &TaskMeta) -> Facts
             .any(|q| q.answered_at.is_none()),
         push_waiting: matches!(
             waiting,
-            Some(crate::lane::Waiting::Push(_) | crate::lane::Waiting::Pr)
+            Some(
+                crate::lane::Waiting::Push(_)
+                    | crate::lane::Waiting::Pr
+                    // Its push comes after the job.
+                    | crate::lane::Waiting::Job
+            )
         ),
         session: crate::hook::recorded_session(home, &meta.id),
     }

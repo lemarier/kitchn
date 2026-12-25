@@ -698,10 +698,14 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
                 .extra_str("fix_round")
                 .and_then(|r| r.parse().ok())
                 .unwrap_or(0);
-            row.ready.map_or_else(
-                || (f.step.label(round, m.pr), f.step.color()),
-                |ready| (ready.to_string(), crate::palette::GOOD),
-            )
+            let waits = (f.waiting == Some(Waiting::Job))
+                .then(|| crate::ready::waits(m))
+                .flatten();
+            match (waits, row.ready) {
+                (Some(pending), _) => (pending.to_string(), crate::palette::BUSY),
+                (None, Some(ready)) => (ready.to_string(), crate::palette::GOOD),
+                (None, None) => (f.step.label(round, m.pr), f.step.color()),
+            }
         }
         None => (
             look.state.to_string(),
@@ -6122,6 +6126,32 @@ mod tests {
         assert_eq!(
             shown(Stage::InReview, None, Some(12)),
             (Lane::Settled, "PR #12".into())
+        );
+    }
+
+    #[test]
+    fn a_finished_cook_names_the_job_it_waits_for() {
+        use crate::board_detail::Stage;
+        let mut meta = task("/r/p");
+        meta.extra.insert(
+            crate::ready::READY_WAITS.into(),
+            serde_json::json!({"kind": "job", "id": 3, "name": "check"}),
+        );
+        let mut look = look_of(TaskState::Done, "2026-12-21T10:00:05Z");
+        look.facts = Some(crate::lane::CookFacts {
+            inspection: String::new(),
+            step: Stage::Ready,
+            waiting: Some(Waiting::Job),
+        });
+        let shown = with_look(&meta, row("p-i1", TaskState::Working, true), &look);
+        let at = look::place(&shown);
+        assert_eq!(
+            (at.lane, at.why.as_str(), shown.stage.as_str()),
+            (
+                Lane::Working,
+                "waits for its job 3 (check)",
+                "waits for its job 3 (check)"
+            )
         );
     }
 

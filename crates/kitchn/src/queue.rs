@@ -3,7 +3,9 @@
 //! the settings' `maxActiveAgents`, the load under `loadThresholdPercent`,
 //! memory not critical). Otherwise the command is queued, "waiting for
 //! room", in `<home>/queue/<id>.json`, and the watcher's minute
-//! (`kitchn load --confirm`) runs it once there is room, oldest first.
+//! (`kitchn load --confirm`) runs it once there is room, oldest first. A
+//! cook's `--from` file is read as it is queued and its text kept in the
+//! entry: the file may change or go before the cook starts.
 //!
 //! Every start, the queue's and a command's own, reserves its slot under
 //! one lock: the count, the decision and an entry marked starting with the
@@ -17,7 +19,7 @@
 
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -104,6 +106,9 @@ pub struct Entry {
     pub kind: Kind,
     /// kitchn's arguments, as typed.
     pub args: Vec<String>,
+    /// The task its `--from` file held when it was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_text: Option<String>,
     /// The folder it was typed in.
     pub cwd: PathBuf,
     /// The kitchn settings in its environment that change what it does.
@@ -130,6 +135,28 @@ impl Entry {
         let tail = words.join(" ");
         let tail: String = tail.chars().take(60).collect();
         format!("{} {tail}", self.kind).trim_end().to_owned()
+    }
+
+    /// The `--from` file of a cook whose text the entry does not hold:
+    /// there is nothing to start it from. (`kitchn fix --from` names a task.)
+    fn missing_task_file(&self) -> Option<&str> {
+        if self.kind != Kind::Cook || self.task_text.is_some() {
+            return None;
+        }
+        let mut args = self
+            .args
+            .iter()
+            .map(String::as_str)
+            .take_while(|a| *a != "--");
+        while let Some(arg) = args.next() {
+            if arg == "--from" {
+                return args.next();
+            }
+            if let Some(path) = arg.strip_prefix("--from=") {
+                return Some(path);
+            }
+        }
+        None
     }
 
     /// Whether it still waits for room.
@@ -402,22 +429,30 @@ pub fn door(
 static RESERVATION: OnceLock<String> = OnceLock::new();
 
 /// What admission decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admit {
-    /// Run it; call [`finish`] once it ends.
-    Go,
+    /// Run it, with the task its `--from` file held when it was typed; call
+    /// [`finish`] once it ends.
+    Go(Option<String>),
     /// It was queued (and said so).
     Queued,
 }
 
 /// The admission check for a launching command: under the admission lock,
 /// counts, decides and reserves a slot (an entry starting, held by this
-/// process) or queues the command.
+/// process) or queues the command. `from` is a cook's `--from` file, read
+/// before anything is reserved or queued.
 ///
 /// # Errors
-/// When a worker asks for `--now`, when a command claiming to be admitted
-/// names no entry it holds, or when the queue cannot be written.
-pub fn admit(kind: Kind, now: bool, inspect_subject: Option<&str>) -> Result<Admit> {
+/// When `from` holds no usable task, when a worker asks for `--now`, when a
+/// command claiming to be admitted names no entry it holds, or when the
+/// queue cannot be written.
+pub fn admit(
+    kind: Kind,
+    now: bool,
+    inspect_subject: Option<&str>,
+    from: Option<&Path>,
+) -> Result<Admit> {
     let home = Home::from_env()?;
     if let Some(id) = std::env::var(ADMITTED).ok().filter(|v| !v.is_empty()) {
         // Waits for the queue to finish recording this start.
@@ -435,8 +470,9 @@ pub fn admit(kind: Kind, now: bool, inspect_subject: Option<&str>) -> Result<Adm
             bail!("{id} is not this process's start: {ADMITTED} names only the queue's own run");
         }
         let _ = RESERVATION.set(id);
-        return Ok(Admit::Go);
+        return Ok(Admit::Go(entry.task_text));
     }
+    let task_text = from.map(crate::cook::read_task).transpose()?;
     // Who asks matters only for --now and an inspection (finding out reads
     // the panes, so the others skip it).
     let by = if now || kind == Kind::Inspect {
@@ -447,7 +483,7 @@ pub fn admit(kind: Kind, now: bool, inspect_subject: Option<&str>) -> Result<Adm
     let own_inspection = kind == Kind::Inspect
         && crate::caller::task_of(&by).is_some_and(|t| Some(t.as_str()) == inspect_subject);
     if own_inspection && door(now, &by, true, false, Ok(()))? == Door::Go {
-        return Ok(Admit::Go);
+        return Ok(Admit::Go(task_text));
     }
     let config = Config::load(&home)?;
     let rex = RexCli::from_env();
@@ -456,6 +492,7 @@ pub fn admit(kind: Kind, now: bool, inspect_subject: Option<&str>) -> Result<Adm
         now,
         by: &by,
         pid: std::process::id(),
+        task_text: task_text.as_deref(),
     };
     let read = Reading {
         max: max_agents(&config),
@@ -467,7 +504,7 @@ pub fn admit(kind: Kind, now: bool, inspect_subject: Option<&str>) -> Result<Adm
     match reserve(&home, &ask, &read)? {
         (Door::Go, entry) => {
             let _ = RESERVATION.set(entry.id);
-            Ok(Admit::Go)
+            Ok(Admit::Go(task_text))
         }
         (Door::Queue(why), entry) => {
             let ahead = waiting(&home)
@@ -489,6 +526,8 @@ struct Asking<'a> {
     now: bool,
     by: &'a Caller,
     pid: u32,
+    /// The task its `--from` file holds.
+    task_text: Option<&'a str>,
 }
 
 /// What the door reads, under the admission lock.
@@ -536,7 +575,7 @@ fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<(Door, E
             save(home, &entry)?;
             entry
         }
-        Door::Queue(why) => enqueue(home, ask.kind, why)?,
+        Door::Queue(why) => enqueue(home, ask, why)?,
     };
     Ok((door, entry))
 }
@@ -595,6 +634,7 @@ fn new_entry(kind: Kind, state: State) -> Result<Entry> {
         id: format!("queued-{}", simple.get(..8).unwrap_or(&simple)),
         kind,
         args,
+        task_text: None,
         cwd: std::env::current_dir().context("reading the current folder")?,
         env,
         queued_at: now_secs(),
@@ -603,16 +643,17 @@ fn new_entry(kind: Kind, state: State) -> Result<Entry> {
 }
 
 /// Queues this process's command.
-fn enqueue(home: &Home, kind: Kind, why: &str) -> Result<Entry> {
+fn enqueue(home: &Home, ask: &Asking<'_>, why: &str) -> Result<Entry> {
     if waiting(home).len() >= MAX_WAITING {
         bail!("{MAX_WAITING} commands wait already; try again later or use --now");
     }
-    let entry = new_entry(
-        kind,
+    let mut entry = new_entry(
+        ask.kind,
         State::Waiting {
             why: why.to_owned(),
         },
     )?;
+    entry.task_text = ask.task_text.map(str::to_owned);
     save(home, &entry)?;
     crate::watch::append_event(
         home,
@@ -637,8 +678,9 @@ pub fn note_started(home: &Home, task: &TaskId) {
 /// Starts waiting entries while there is room, oldest first, at most
 /// [`PER_TICK`]: each under the admission lock, `room_now` counts and
 /// decides, `start` starts its command and gives its process, recorded as
-/// the entry's start. Each still waiting keeps the latest reason. Returns
-/// the ids started.
+/// the entry's start. Each still waiting keeps the latest reason. A cook
+/// whose `--from` text the entry lacks fails at once, room or not; its file
+/// is not read. Returns the ids started.
 ///
 /// # Errors
 /// When an entry cannot be saved or the lock taken.
@@ -650,6 +692,11 @@ pub fn admit_waiting(
     let mut started = Vec::new();
     for mut entry in waiting(home) {
         let lock = AdmitLock::take(home)?;
+        if let Some(path) = entry.missing_task_file() {
+            let why = format!("its task was not kept; queue it again: kitchn cook --from {path}");
+            fail(home, entry, why)?;
+            continue;
+        }
         let why = match room_now() {
             Ok(()) if started.len() < PER_TICK => None,
             Ok(()) => Some("others started this minute".to_owned()),
@@ -671,17 +718,23 @@ pub fn admit_waiting(
                 save(home, &entry)?;
                 started.push(entry.id.clone());
             }
-            Err(e) => {
-                entry.state = State::Failed {
-                    at: now_secs(),
-                    why: format!("{e:#}"),
-                };
-                save(home, &entry)?;
-            }
+            Err(e) => fail(home, entry, format!("{e:#}"))?,
         }
         drop(lock);
     }
     Ok(started)
+}
+
+/// Records that a waiting entry could not start, and says so in the
+/// watcher's events.
+fn fail(home: &Home, mut entry: Entry, why: String) -> Result<()> {
+    let text = format!("{} failed to start: {why}", entry.what());
+    entry.state = State::Failed {
+        at: now_secs(),
+        why,
+    };
+    save(home, &entry)?;
+    crate::watch::append_event(home, crate::watch::EventLevel::Info, &text)
 }
 
 /// Starts one entry's command as it was typed, in its folder, with its kept
@@ -810,6 +863,7 @@ mod tests {
             id: id.into(),
             kind: Kind::Cook,
             args: vec!["cook".into(), "-C".into(), "/r/app".into(), "41".into()],
+            task_text: None,
             cwd: "/r/app".into(),
             env: vec![],
             queued_at,
@@ -1016,6 +1070,7 @@ mod tests {
                             now: false,
                             by: &by,
                             pid: 100 + n,
+                            task_text: None,
                         };
                         let read = Reading {
                             max: 3,
@@ -1117,6 +1172,7 @@ mod tests {
             now,
             by: &by,
             pid: 7,
+            task_text: None,
         };
         let (door, entry) =
             reserve(&home, &ask(false), &read).unwrap_or_else(|e| unreachable!("{e:#}"));
@@ -1139,10 +1195,106 @@ mod tests {
                 now: true,
                 by: &worker,
                 pid: 8,
+                task_text: None,
             },
             &read,
         );
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_queued_entry_keeps_its_files_task() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let by = Caller::Owner;
+        let ask = Asking {
+            kind: Kind::Cook,
+            now: false,
+            by: &by,
+            pid: 7,
+            task_text: Some("Add a footer\n\nIn blue.\n"),
+        };
+        let read = Reading {
+            max: 6,
+            threshold: 150,
+            sample: &|| None,
+            count: &|| Ok(0),
+            alive: &|_| true,
+        };
+        let (_, entry) = reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(
+            load(&home, &entry.id).ok().and_then(|e| e.task_text),
+            Some("Add a footer\n\nIn blue.\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_cook_without_its_files_task_fails_at_once_and_the_next_one_starts() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        // The files are there: they must not be read.
+        let file = tmp.path().join("task.md");
+        fs::write(&file, "Add a footer").unwrap_or_else(|e| unreachable!("{e}"));
+        let path = file.display().to_string();
+        let without = |id: &str, at, args: Vec<String>| {
+            let mut e = fixture(&home, id, at);
+            e.args = args;
+            save(&home, &e).unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        without(
+            "queued-0001",
+            100,
+            vec!["cook".into(), "--from".into(), path.clone()],
+        );
+        without(
+            "queued-0002",
+            200,
+            vec!["cook".into(), format!("--from={path}")],
+        );
+        let mut kept = fixture(&home, "queued-0003", 300);
+        kept.args = vec!["cook".into(), "--from".into(), path.clone()];
+        kept.task_text = Some("Add a footer".into());
+        save(&home, &kept).unwrap_or_else(|e| unreachable!("{e}"));
+        // A fix's --from names a task, not a file.
+        let mut fix = fixture(&home, "queued-0004", 400);
+        fix.kind = Kind::Fix;
+        fix.args = ["fix", "acme-i7", "--from", "acme-i7-inspect-1"]
+            .map(str::to_owned)
+            .to_vec();
+        save(&home, &fix).unwrap_or_else(|e| unreachable!("{e}"));
+
+        let why = format!("its task was not kept; queue it again: kitchn cook --from {path}");
+        let failed = |id: &str| {
+            matches!(load(&home, id).map(|e| e.state),
+                Ok(State::Failed { why: w, .. }) if w == why)
+        };
+        // At once: even with no room for the others.
+        let none = admit_waiting(&home, &mut full, &mut |_| Ok(7))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(none.is_empty());
+        assert!(failed("queued-0001") && failed("queued-0002"));
+        let events = crate::watch::recent_events(&home, 10);
+        let told = events
+            .iter()
+            .filter(|e| e.contains("failed to start: its task was not kept") && e.contains(&path))
+            .count();
+        assert_eq!(told, 2, "{events:?}");
+
+        // In front of the line again, it takes no place from the next ones.
+        without(
+            "queued-0001",
+            100,
+            vec!["cook".into(), "--from".into(), path.clone()],
+        );
+        let mut ran = Vec::new();
+        let started = admit_waiting(&home, &mut || Ok(()), &mut |e| {
+            ran.push(e.id.clone());
+            Ok(43)
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(started, ["queued-0003", "queued-0004"]);
+        assert_eq!(ran, started, "the one without its task was never started");
+        assert!(failed("queued-0001"));
     }
 
     #[test]
@@ -1264,6 +1416,7 @@ mod tests {
             id: "queued-00dd".into(),
             kind: Kind::Cook,
             args: vec!["cook".into(), "--agent".into(), "codex".into(), "41".into()],
+            task_text: None,
             cwd: "/r".into(),
             env: vec![],
             queued_at: 0,

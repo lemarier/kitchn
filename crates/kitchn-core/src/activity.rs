@@ -3,15 +3,13 @@
 //! Each task keeps `activity.jsonl`, appended to and never rewritten. An entry
 //! with a `head` is a checkpoint: the commit the worktree was on at that time.
 
-use std::fs;
-use std::io::Read as _;
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::home::Home;
+use crate::lines::{self, Lines};
 use crate::task::TaskId;
 
 /// The longest entry kept, in characters; longer text is cut.
@@ -130,60 +128,17 @@ pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
 }
 
 /// A task's feed as read: its entries, and what of it did not read.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[must_use]
-pub struct Feed {
-    /// Its entries, oldest first.
-    pub entries: Vec<Activity>,
-    /// Lines, or ends of lines, that hold no entry, and entries whose time
-    /// does not read: something was noted, nobody knows what or when.
-    pub unreadable: usize,
-    /// When it was last written to, so the latest an unreadable line can
-    /// be from; `None` without a feed.
-    pub written: Option<SystemTime>,
-}
+pub type Feed = Lines<Activity>;
 
 /// The task's whole feed; none yet reads as empty.
 ///
 /// # Errors
 /// [`Error::Read`] when the feed exists but cannot be read.
 pub fn read(home: &Home, id: &TaskId) -> Result<Feed> {
-    let p = path(home, id);
-    let mut bytes = Vec::new();
-    // Its time is taken after its lines: never older than one of them.
-    let written = fs::File::open(&p).and_then(|mut f| {
-        f.read_to_end(&mut bytes)?;
-        f.metadata()?.modified()
-    });
-    match written {
-        Ok(written) => Ok(Feed {
-            written: Some(written),
-            ..parse(&String::from_utf8_lossy(&bytes))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Feed::default()),
-        Err(source) => Err(Error::Read { path: p, source }),
-    }
-}
-
-/// The feed in `text`. A line may hold several entries: an older kitchn
-/// wrote the line break apart, and another's entry could come before it.
-fn parse(text: &str) -> Feed {
-    let mut feed = Feed::default();
-    for line in text.lines() {
-        // Entries from before kitchn redacted its feed show no secret either.
-        let line = crate::redact(line);
-        for entry in serde_json::Deserializer::from_str(&line).into_iter::<Activity>() {
-            let Ok(entry) = entry else {
-                feed.unreadable = feed.unreadable.saturating_add(1);
-                break;
-            };
-            if crate::unix_nanos_from_utc(&entry.at).is_none() {
-                feed.unreadable = feed.unreadable.saturating_add(1);
-            }
-            feed.entries.push(entry);
-        }
-    }
-    feed
+    // Entries from before kitchn redacted its feed show no secret either.
+    lines::read(path(home, id), crate::redact, |a: &Activity| {
+        crate::unix_nanos_from_utc(&a.at).is_some()
+    })
 }
 
 /// The task's last `limit` entries, oldest first, to show: what does not
@@ -196,6 +151,8 @@ pub fn recent(home: &Home, id: &TaskId, limit: usize) -> Vec<Activity> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::task::TaskId;
 

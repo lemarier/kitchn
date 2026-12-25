@@ -1,6 +1,7 @@
 //! The heartbeat tells the sous-chef about an idle cook, but not about one
 //! that has started a turn since its last ended, nor for the minutes one
-//! spent in `kitchn wait-proc`.
+//! spent in `kitchn wait-proc`, nor one whose questions or run log cannot be
+//! read.
 
 use std::fs;
 use std::path::PathBuf;
@@ -77,4 +78,33 @@ fn a_cook_is_idle_from_the_end_of_its_wait_not_from_its_last_turn() {
     // The wait ended long ago too: idle again.
     write(&dir, "waited.at", "2026-01-01T00:30:00.000Z");
     assert!(told(&k), "idle since its wait");
+}
+
+#[test]
+fn a_cook_whose_questions_or_run_log_cannot_be_read_is_not_called_idle() {
+    let (k, _id, dir) = long_idle();
+    for file in ["questions.jsonl", "runs.jsonl"] {
+        let path = dir.join(file);
+        let before = fs::read(&path).ok();
+        fs::write(&path, "{torn\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let run = k.kitchn(&["heartbeat"]).ok("kitchn heartbeat");
+        assert!(!run.stdout.contains(TOLD), "{file}: {}", run.stdout);
+        assert!(
+            run.stderr.contains("not called idle: its "),
+            "{file}: {}",
+            run.stderr
+        );
+        // Written long ago, the broken line holds nothing back.
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(told(&k), "{file}");
+        match before {
+            Some(bytes) => fs::write(&path, bytes),
+            None => fs::remove_file(&path),
+        }
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    }
 }

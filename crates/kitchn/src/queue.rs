@@ -197,6 +197,12 @@ const KEPT_ENV: &[&str] = &[
 /// Set on a command the queue runs: names its entry, which lets it start.
 pub const ADMITTED: &str = "KITCHN_ADMITTED";
 
+/// Whether the queue runs this command, its start reserved already.
+#[must_use]
+pub fn admitted() -> bool {
+    std::env::var_os(ADMITTED).is_some_and(|v| !v.is_empty())
+}
+
 /// The most entries that may wait at once.
 pub const MAX_WAITING: usize = 100;
 
@@ -295,7 +301,7 @@ impl AdmitLock {
 }
 
 /// Whether a process with this id runs.
-fn running(pid: u32) -> bool {
+pub fn running(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(Stdio::null())
@@ -717,9 +723,11 @@ fn enqueue(home: &Home, ask: &Asking<'_>, why: &str) -> Result<Entry> {
     Ok(entry)
 }
 
-/// Records, from the admitted command, the task it started: the queue reads
+/// Records, from the admitted command, the task it started, or the running
+/// inspection it joined: the queue reads
 /// it once the command ends. Called where every run starts
-/// ([`crate::launch::Worker::note_started`]); best effort.
+/// ([`crate::launch::Worker::note_started`]) and where one is joined; best
+/// effort.
 pub fn note_started(home: &Home, task: &TaskId) {
     let Some(id) = RESERVATION.get() else {
         return;

@@ -239,6 +239,7 @@ pub struct Kitchen {
 }
 
 /// What a `kitchn` run printed and how it ended.
+#[derive(Debug)]
 pub struct Run {
     /// Its standard output.
     pub stdout: String,

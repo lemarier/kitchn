@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use kitchn_core::{Home, TaskMeta};
 
 use super::{
-    Checks, ChecksPassed, Env, NotPassed, Policy, Run, Scratch, git, is_ancestor, shell, short,
+    Checks, ChecksPassed, Env, NotPassed, Policy, Run, Scratch, docs, git, is_ancestor, shell,
+    short,
 };
 
 /// The check of a Rust repository that sets none.
@@ -36,6 +37,8 @@ pub(super) struct Passed {
     pub(super) ran: usize,
     /// It had passed on these trees before.
     pub(super) cached: usize,
+    /// These change only documents, which [`RUST`] does not read.
+    pub(super) documents: usize,
 }
 
 /// A few checkouts that the branches of one landing take in turn, each with
@@ -136,7 +139,7 @@ impl Checks<'_> {
     /// first) in one of `checkouts`, which moves from commit to commit, its
     /// ignored build output kept between them. [`RUST`] builds in a folder
     /// beside it, whatever the repository ignores or the caller's
-    /// `CARGO_TARGET_DIR` is. A pass is kept by the
+    /// `CARGO_TARGET_DIR` is, and skips a commit of documents. A pass is kept by the
     /// commit's tree, as [`Checks::repository`]'s is. Stops at the first
     /// commit that does not pass, naming it.
     pub(super) fn commits(
@@ -167,6 +170,12 @@ impl Checks<'_> {
             let Some(command) = command_for(&scratch.dir, setting) else {
                 continue;
             };
+            if setting.is_none()
+                && docs::only(&scratch.dir, None, sha).map_err(|e| could_not(sha, &e))?
+            {
+                passed.documents = passed.documents.saturating_add(1);
+                continue;
+            }
             let what = format!("the commit check ({command})");
             let (cmd, said) = shell(&command);
             let run = Run {
@@ -174,7 +183,9 @@ impl Checks<'_> {
                 cmd,
                 said,
                 log: &log,
-                target: setting.is_none().then_some(target.as_path()),
+                set: setting
+                    .is_none()
+                    .then_some(("CARGO_TARGET_DIR", target.as_os_str())),
             };
             match self.run_in(scratch, sha, run) {
                 Ok(ChecksPassed::Ran) => passed.ran = passed.ran.saturating_add(1),
@@ -254,13 +265,20 @@ pub(super) fn check_branch(
         )));
     }
     let built = passed.ran.saturating_add(passed.cached);
-    let per_commit = if built == 0 {
+    let per_commit = if built == 0 && passed.documents > 0 {
+        "no commit check needed: only documents change".to_owned()
+    } else if built == 0 {
         "no commit check to run: set commitCheckCommand (kitchn config edit), or have a Cargo.toml"
             .to_owned()
     } else {
         format!(
-            "commit check passed on {built} ({} already known)",
-            passed.cached
+            "commit check passed on {built} ({} already known{})",
+            passed.cached,
+            if passed.documents == 0 {
+                String::new()
+            } else {
+                format!("; {} of documents only skipped", passed.documents)
+            }
         )
     };
     Ok(Ok(format!(
@@ -501,6 +519,46 @@ mod tests {
         // The project's own command keeps the caller's.
         let own = "test \"$CARGO_TARGET_DIR\" = /elsewhere";
         assert!(checks.commits(&checkouts, &[&sha], Some(own)).is_ok());
+    }
+
+    #[test]
+    fn the_built_in_check_skips_commits_of_documents_only() {
+        let k = Kit::new();
+        let code = k.commit("Cargo.toml", "", &format!("build: add a crate{WHY}"));
+        let docs = k.commit("README.md", "hours\n", &format!("docs: add the hours{WHY}"));
+        let bin = k.home.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| unreachable!("{e}"));
+        // A build that fails: it must not run for the documents.
+        crate::test_exe::write(&bin.join("cargo"), "#!/bin/sh\nexit 7\n");
+        let policy = |setting: Option<&str>| Policy {
+            commit_check: setting.map(str::to_owned),
+            env: vec![(
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", bin.display()).into(),
+            )],
+            ..policy()
+        };
+        let run = |setting| {
+            check_branch(&k.home, &k.cook, None, &policy(setting), &[])
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let why = run(None).err().unwrap_or_default();
+        assert!(
+            why.len() == 1 && why[0].starts_with(short(&code)),
+            "{why:?}"
+        );
+        super::super::tests::sh(&k.wt, &["push", "-q", "origin", &format!("{code}:main")]);
+        let said = run(None).unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(
+            said.ends_with("1 commit pass landing's fixed checks for origin/main; no commit check needed: only documents change"),
+            "{said}"
+        );
+        // The project's own check runs on every commit: it may read them.
+        let why = run(Some("test ! -f README.md")).err().unwrap_or_default();
+        assert!(
+            why.len() == 1 && why[0].starts_with(short(&docs)),
+            "{why:?}"
+        );
     }
 
     #[test]

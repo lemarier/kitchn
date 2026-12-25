@@ -113,6 +113,13 @@ globally or under projects.<name>)
 
 A failing command, or one that cannot start, refuses the landing.
 
+When everything about to land changes only documents (`*.md`, `*.mdx`),
+kitchn runs `just check-docs` instead, if the justfile has that recipe. Put
+in it the checks that read your documents. `CHECK_BASE` holds the commit the
+change starts from. Without the recipe, the full checks run. A document
+below `crates/` counts as code, and so does one that a Rust file or a
+`Cargo.toml` may name.
+
 ### 3. The pass
 
 Next, a read-only agent reads the whole history (`git log -p` of the

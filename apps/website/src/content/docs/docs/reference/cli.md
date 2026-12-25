@@ -266,7 +266,9 @@ with `--reviewed`; no commit already pushed was rewritten; and
 the repository's checks pass, run by kitchn once the pass is over, in a clean
 checkout of what would be pushed,
 without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
-or a justfile `just` cannot read, nothing lands). Report text is never taken for a result. Each refusal names
+or a justfile `just` cannot read, nothing lands). When all that lands changes only documents (`*.md`, `*.mdx`, none
+below `crates/` or named by a Rust file or a `Cargo.toml`), `just check-docs` runs instead if the justfile has it, with
+`CHECK_BASE` set to the commit the change starts from. Report text is never taken for a result. Each refusal names
 the commit and the line. The checks' output goes to a log in the task's
 folder, and a failure shows the end of it.
 
@@ -287,7 +289,7 @@ Every commit must also pass a fast check of its own, `commitCheckCommand`
 (format and build by default in a Rust repository), kept by tree like the
 others, so a commit that passed is skipped. The branches of a batch take turns
 in two clean checkouts, two branches at once, and each commit builds only what
-changed since the one before it; the default check builds in a folder kitchn
+changed since the one before it; the default check skips commits that change only documents, and builds in a folder kitchn
 removes afterwards, whatever `CARGO_TARGET_DIR` says. A failure
 names the commit and shows the output, before any agent runs.
 

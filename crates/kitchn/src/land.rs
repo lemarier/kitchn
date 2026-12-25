@@ -11,7 +11,7 @@
 //! (`--decided`).
 //! Nothing is installed here: kitchn prints what to install.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +27,7 @@ use crate::land_checks::{self, Commit};
 
 mod batch;
 mod commits;
+mod docs;
 mod fold;
 mod identity;
 mod reading;
@@ -650,8 +651,8 @@ struct Run<'a> {
     said: String,
     /// Where its output goes.
     log: &'a Path,
-    /// The `CARGO_TARGET_DIR` it gets, over the environment's.
-    target: Option<&'a Path>,
+    /// A variable it gets, over the environment's.
+    set: Option<(&'a str, &'a OsStr)>,
 }
 
 /// What a task's check runs share: where they run and are kept, what they
@@ -675,7 +676,8 @@ impl Checks<'_> {
 
     /// Runs the repository's checks on `head` in a clean checkout: `just
     /// check` when its justfile has the recipe, else `command` with `sh
-    /// -c`. A pass kitchn recorded for the same tree, command, `rustc -V`
+    /// -c`. When only `documents` changed since that commit, `just
+    /// check-docs` goes first, if there is one. A pass kitchn recorded for the same tree, command, `rustc -V`
     /// and lockfile counts instead, and a pass now is recorded; a failure
     /// never is. `Err` says why they did not pass, and any failure to find
     /// or run them is one; report text is never taken for a result.
@@ -683,6 +685,7 @@ impl Checks<'_> {
         &self,
         head: &str,
         command: Option<&str>,
+        documents: Option<&str>,
     ) -> std::result::Result<ChecksPassed, NotPassed> {
         let could_not = |e: String| {
             NotPassed::Unknown(format!("the checks could not run on {}: {e}", short(head)))
@@ -696,7 +699,14 @@ impl Checks<'_> {
                 short(head)
             )),
         })?;
-        let (cmd, said) = if recipes.iter().any(|r| r == "check") {
+        let has = |recipe: &str| recipes.iter().any(|r| r == recipe);
+        let documents = documents.filter(|_| has(docs::RECIPE));
+        let (cmd, said) = if let Some(base) = documents {
+            let mut c = Command::new("just");
+            c.arg(docs::RECIPE);
+            // What it checks depends on the base: a pass is kept with it.
+            (c, format!("{}={base} just {}", docs::BASE, docs::RECIPE))
+        } else if has("check") {
             let mut c = Command::new("just");
             c.arg("check");
             (c, "just check".to_owned())
@@ -713,7 +723,7 @@ impl Checks<'_> {
             cmd,
             said,
             log: &dir.with_extension("log"),
-            target: None,
+            set: documents.map(|base| (docs::BASE, OsStr::new(base))),
         };
         self.run_in(&scratch, head, run)
     }
@@ -731,7 +741,7 @@ impl Checks<'_> {
             mut cmd,
             said,
             log,
-            target,
+            set,
         } = run;
         let unknown = |did: &str, e: &anyhow::Error| {
             NotPassed::Unknown(format!("{what} {did} on {}: {e:#}", short(head)))
@@ -751,7 +761,7 @@ impl Checks<'_> {
         );
         cmd.env_clear()
             .envs(clean_env.iter().cloned())
-            .envs(target.map(|t| ("CARGO_TARGET_DIR", t)))
+            .envs(set)
             .current_dir(&scratch.dir);
         let ended = crate::bounded::logged(&mut cmd, log, self.until)
             .map_err(|e| unknown("could not run", &e))?;
@@ -2789,7 +2799,7 @@ mod tests {
             env,
             until,
         }
-        .repository(&k.head(), Some(command))
+        .repository(&k.head(), Some(command), None)
     }
 
     /// Why checks failed on what they ran on.
@@ -3113,6 +3123,53 @@ mod tests {
         let out = land_with(&k, &policy());
         assert!(
             matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the checks failed on"))),
+            "{out:?}"
+        );
+    }
+
+    /// Lands a change to the README and `more`, on a target whose justfile
+    /// is `recipes`.
+    fn land_a_readme(recipes: &str, more: &[&str]) -> (Kit, Outcome) {
+        let k = Kit::new();
+        k.commit("justfile", recipes, "build: add the checks");
+        sh(&k.wt, &["push", "-q", "origin", "cook:main"]);
+        for file in ["README.md"].iter().chain(more) {
+            k.commit(
+                file,
+                "open late\n",
+                &format!("docs: say when {file} opens\n\nShoppers came too early."),
+            );
+        }
+        k.reviewed();
+        let out = land_with(&k, &policy());
+        (k, out)
+    }
+
+    #[test]
+    fn documents_alone_land_on_their_own_checks() {
+        let recipes = "check:\n    exit 4\n\ncheck-docs:\n    test \"$(git diff --name-only \"$CHECK_BASE\" HEAD)\" = README.md\n";
+        let (k, out) = land_a_readme(recipes, &[]);
+        assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
+        assert_eq!(k.remote_main(), k.head());
+        // With any other file, every check runs.
+        let (_, out) = land_a_readme(recipes, &["lamp.txt"]);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("exit status: 4"))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn documents_that_fail_their_checks_or_have_none_do_not_land() {
+        let (_, out) = land_a_readme("check:\n\ncheck-docs:\n    exit 5\n", &[]);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("exit status: 5"))),
+            "{out:?}"
+        );
+        // Without the recipe, `check` speaks for them as before.
+        let (_, out) = land_a_readme("check:\n    exit 4\n", &[]);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("exit status: 4"))),
             "{out:?}"
         );
     }

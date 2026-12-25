@@ -221,6 +221,8 @@ end)
 -- Sous-chefs whose context is past the settings' threshold: compacted when
 -- nothing runs or waits there; kitchn souschef compact.
 rex.every(60, function() kitchn_detached({ "souschef", "compact", "--confirm" }) end)
+-- Idle sous-chefs are handed the next of their own to-dos; kitchn todo next.
+rex.every(60, function() kitchn_detached({ "todo", "next", "--confirm" }) end)
 -- Cooks' latest messages into their feeds; quiet ones asked for a status.
 rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)
 

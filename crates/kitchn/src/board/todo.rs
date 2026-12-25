@@ -458,7 +458,8 @@ fn column(span: &Span<'static>, width: usize) -> Span<'static> {
 /// One to-do's rows at `room` columns: whose it is, when it is due and its
 /// text on one row; on a phone the text goes under the rest. The selected
 /// one (`on`) shows its whole text, then its number, the task it is about
-/// and who added it. `all`: its project comes before its text.
+/// and who added it. `all`: its project comes before its text. "last
+/// handed" leads the open one the sous-chef was handed last.
 fn block(r: &TodoRow, on: bool, all: bool, now: u64, room: usize) -> Vec<Line<'static>> {
     let t = &r.todo;
     let phone = room < usize::from(look::PHONE);
@@ -472,10 +473,11 @@ fn block(r: &TodoRow, on: bool, all: bool, now: u64, room: usize) -> Vec<Line<'s
             Side::Owner | Side::SousChef => quiet(),
         },
     );
+    let handed = if r.last_handed { "last handed · " } else { "" };
     let text = if all {
-        format!("{} · {}", r.project, t.text)
+        format!("{handed}{} · {}", r.project, t.text)
     } else {
-        t.text.clone()
+        format!("{handed}{}", t.text)
     };
     let style = if on {
         Style::new().fg(ACCENT).bold()
@@ -545,6 +547,7 @@ mod tests {
         TodoRow {
             project: "acme".into(),
             todo,
+            last_handed: false,
         }
     }
 
@@ -623,6 +626,25 @@ mod tests {
         );
         tab.key(KeyCode::Char('h'), &rows, None);
         assert_eq!(text(&tab, &rows, false, 80, 20).len(), 6);
+    }
+
+    #[test]
+    fn the_one_handed_last_says_so() {
+        let mut rows = list();
+        rows.retain(|r| r.todo.id != id(2));
+        if let Some(r) = rows.last_mut() {
+            r.last_handed = true;
+        }
+        let shown = |all, room| text(&tab(&rows), &rows, all, room, 20);
+        assert_eq!(
+            shown(false, 80).last().map(String::as_str),
+            Some(" sous-chef  due in 3h    last handed · file the login issue")
+        );
+        // On a phone, over every project, it still leads the text.
+        assert_eq!(
+            shown(true, 44).last().map(String::as_str),
+            Some("  last handed · acme · file the login issue")
+        );
     }
 
     #[test]

@@ -199,13 +199,14 @@ file, a check to run again). Each row has whose it is (`you` or `sous-chef`),
 when it is due (red once it is past) and what to do. Yours come first, each
 side's soonest due first, then the ones without a due time. The selected row
 shows its whole text, its number, the task it is about and who added it. The
-count in the header is yours alone.
+count in the header is yours alone. "last handed" leads the open
+one kitchn handed the sous-chef last.
 
 | Key | Does |
 | --- | --- |
 | ↑ ↓ | Select a to-do; one taller than the pane scrolls first. |
 | x | Tick it, whoever's it is. |
-| s | Ask the sous-chef to do it: it becomes the sous-chef's, and the sous-chef is told once, or as soon as it can take the message. |
+| s | Ask the sous-chef to do it: it joins the sous-chef's own, and the sous-chef gets it in its turn. |
 | a | Add one of yours, on a single project's board. |
 | h | Show or hide the done ones. |
 | r | Read the list again. |
@@ -213,6 +214,15 @@ count in the header is yours alone.
 You and the sous-chef add and tick them; a cook only proposes one to its
 sous-chef. kitchn keeps the list with the project's records, so the
 sous-chef's follow-ups outlast a restart or a compaction of its conversation.
+
+The sous-chef works through its own to-dos by itself. When it is idle, kitchn
+hands it the next one, the soonest due first, each once: its last turn ended at
+least two minutes ago, nothing waits to be typed into it, its prompt is empty,
+and the house has room for another agent. It asks you on the board where a
+to-do needs your yes. One it leaves open stays on the list. `kitchn todo next`
+says which to-do is next, or what it waits for; `kitchn souschef off` stops
+the sous-chef, and its to-dos with it.
+
 From a terminal in the project:
 
 ```sh

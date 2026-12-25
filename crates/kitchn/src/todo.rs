@@ -107,6 +107,9 @@ pub struct Todo {
     pub due: Option<String>,
     pub added_at: String,
     pub added_by: Side,
+    /// When kitchn handed it to the sous-chef ([`crate::todo_next`]), in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_at: Option<String>,
     /// When it was ticked, in UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_at: Option<String>,
@@ -117,6 +120,12 @@ impl Todo {
     #[must_use]
     pub const fn open(&self) -> bool {
         self.done_at.is_none()
+    }
+
+    /// Whether it is still to be handed to the sous-chef.
+    #[must_use]
+    pub fn to_hand(&self) -> bool {
+        self.open() && self.side == Side::SousChef && self.handed_at.is_none()
     }
 }
 
@@ -205,12 +214,13 @@ impl Store {
         if !kitchn_core::valid_project(project) {
             bail!("{project:?} is not a project name");
         }
+        let projects = home.root().join("projects");
+        let dir = projects.join(project);
+        // Another house's list is neither read nor written. One that is not
+        // there yet is made when a to-do is kept.
+        crate::util::own_folder(home, [&projects, &dir])?;
         Ok(Self {
-            path: home
-                .root()
-                .join("projects")
-                .join(project)
-                .join("todos.json"),
+            path: dir.join("todos.json"),
         })
     }
 
@@ -341,6 +351,7 @@ fn add_in(home: &Home, project: &str, by: Side, new: NewTodo, now: u64) -> Resul
         due: new.due.map(utc_from_unix),
         added_at: utc_from_unix(now),
         added_by: by,
+        handed_at: None,
         done_at: None,
     };
     book.next = n.checked_add(1).context("no to-do number left")?;
@@ -371,13 +382,40 @@ fn done_in(home: &Home, project: &str, id: TodoId, now: u64) -> Result<Todo> {
     Ok(done)
 }
 
-/// Whether `project` has to-do `id` and it is open.
+/// Records that `project`'s to-do `id` is handed to its sous-chef at `at`,
+/// under the house lock, before it is typed: what comes of the typing, it
+/// is not handed again. `false`: it is not the sous-chef's open one any
+/// more, or was handed already, and nothing changes.
 ///
 /// # Errors
-/// When the list cannot be read.
-pub fn is_open(home: &Home, project: &str, id: TodoId) -> Result<bool> {
-    let book = Store::open(home, project)?.read()?;
-    Ok(book.todos.iter().any(|t| t.id == id && t.open()))
+/// When the list cannot be read or written.
+pub fn mark_handed(home: &Home, project: &str, id: TodoId, at: &str) -> Result<bool> {
+    let store = Store::open(home, project)?;
+    let _lock = home.lock()?;
+    let mut book = store.read()?;
+    let due = |t: &&mut Todo| t.id == id && t.to_hand();
+    let Some(todo) = book.todos.iter_mut().find(due) else {
+        return Ok(false);
+    };
+    todo.handed_at = Some(at.to_owned());
+    store.write(book)?;
+    Ok(true)
+}
+
+/// Takes back what [`mark_handed`] recorded at `at`: nothing was typed.
+///
+/// # Errors
+/// When the list cannot be read or written.
+pub fn unmark_handed(home: &Home, project: &str, id: TodoId, at: &str) -> Result<()> {
+    let store = Store::open(home, project)?;
+    let _lock = home.lock()?;
+    let mut book = store.read()?;
+    let marked = |t: &&mut Todo| t.id == id && t.handed_at.as_deref() == Some(at);
+    let Some(todo) = book.todos.iter_mut().find(marked) else {
+        return Ok(());
+    };
+    todo.handed_at = None;
+    store.write(book)
 }
 
 /// A to-do with its project, as the board and `kitchn todo list` show it.
@@ -387,6 +425,8 @@ pub struct TodoRow {
     pub project: String,
     #[serde(flatten)]
     pub todo: Todo,
+    /// Of the sous-chef's open ones, the one it was handed last.
+    pub last_handed: bool,
 }
 
 /// The projects with a to-do file.
@@ -428,15 +468,28 @@ pub fn rows(home: &Home, project: Option<&str>) -> (Vec<TodoRow>, Vec<String>) {
     let mut errors = Vec::new();
     for name in names {
         match Store::open(home, &name).and_then(|s| s.read()) {
-            Ok(book) => rows.extend(book.todos.into_iter().map(|todo| TodoRow {
-                project: name.clone(),
-                todo,
-            })),
+            Ok(book) => {
+                let last = last_handed(&book.todos);
+                rows.extend(book.todos.into_iter().map(|todo| TodoRow {
+                    project: name.clone(),
+                    last_handed: Some(todo.id) == last,
+                    todo,
+                }));
+            }
             Err(e) => errors.push(format!("{name}'s to-dos: {e:#}")),
         }
     }
     sort(&mut rows);
     (rows, errors)
+}
+
+/// Of the sous-chef's open to-dos, the one it was handed last.
+fn last_handed(todos: &[Todo]) -> Option<TodoId> {
+    todos
+        .iter()
+        .filter(|t| t.open() && t.side == Side::SousChef && t.handed_at.is_some())
+        .max_by(|a, b| a.handed_at.cmp(&b.handed_at))
+        .map(|t| t.id)
 }
 
 /// Open first (the owner's, then the sous-chef's; soonest due, then
@@ -638,43 +691,17 @@ fn hand_over_in(home: &Home, project: &str, id: TodoId) -> Result<Todo> {
     Ok(handed)
 }
 
-/// The line that asks the sous-chef to do `todo`.
-fn ask_line(todo: &Todo) -> String {
-    let about = todo
-        .about
-        .as_ref()
-        .map(|a| format!(" (about {a})"))
-        .unwrap_or_default();
-    format!(
-        "kitchn todo: the owner asks you to do to-do {}: {}{about}. Tick it once it is done: kitchn todo done {}",
-        todo.id, todo.text, todo.id
-    )
-}
-
-/// Hands to-do `id` to `project`'s sous-chef and tells it so, once for each
-/// to-do however often it is asked. It is the sous-chef's before the line
-/// goes, so a line that cannot go leaves it on the sous-chef's list.
-fn ask(home: &Home, rex: &kitchn_core::RexCli, project: &str, id: TodoId) -> Result<String> {
-    let sous = crate::sous::Sous::new(home, project);
-    if sous.meta().is_none() {
+/// Puts to-do `id` on the list of `project`'s sous-chef, which is handed
+/// each of its own in turn while it is at rest ([`crate::todo_next`]).
+fn ask(home: &Home, project: &str, id: TodoId) -> Result<String> {
+    if crate::sous::Sous::new(home, project).meta().is_none() {
         bail!("{project} has no sous-chef: kitchn new starts one");
     }
     let todo = hand_over_in(home, project, id)?;
-    let told = crate::outbox::tell_sous(
-        home,
-        rex,
-        &sous,
-        &crate::outbox::Key::Todo(id),
-        &crate::outbox::Sender::Owner,
-        &ask_line(&todo),
-    )
-    .with_context(|| format!("to-do {id} is the sous-chef's now, but it was not told"))?;
-    Ok(match told {
-        crate::outbox::Told::Delivered => format!("asked the sous-chef to do to-do {id}"),
-        crate::outbox::Told::Already => format!("the sous-chef was asked to do to-do {id} already"),
-        crate::outbox::Told::Queued => {
-            format!("asked the sous-chef to do to-do {id}: it gets it once it can take it")
-        }
+    Ok(if todo.handed_at.is_some() {
+        format!("the sous-chef was handed to-do {id} already")
+    } else {
+        format!("to-do {id} is the sous-chef's: it gets it in its turn, once it is idle")
     })
 }
 
@@ -684,14 +711,7 @@ fn ask(home: &Home, rex: &kitchn_core::RexCli, project: &str, id: TodoId) -> Res
 /// # Errors
 /// When the caller may not, or the to-do cannot be kept, ticked or handed
 /// over; the message says which.
-pub fn act(
-    home: &Home,
-    rex: &kitchn_core::RexCli,
-    caller: &Caller,
-    project: &str,
-    act: &Act,
-    now: u64,
-) -> Result<String> {
+pub fn act(home: &Home, caller: &Caller, project: &str, act: &Act, now: u64) -> Result<String> {
     let done = match act {
         Act::Add(text) => allowed(caller, project).and_then(|()| {
             let side = own_side(caller);
@@ -704,7 +724,7 @@ pub fn act(
             Ok(format!("done: to-do {}: {}", todo.id, todo.text))
         }),
         Act::Ask(id) => match caller {
-            Caller::Owner => ask(home, rex, project, *id),
+            Caller::Owner => ask(home, project, *id),
             Caller::SousChef { .. } | Caller::Worker(_) => {
                 Err(anyhow!("only the owner asks the sous-chef"))
             }
@@ -751,6 +771,9 @@ fn listing(home: &Home, project: &str, all: bool, json: bool, now: u64) -> Resul
     for r in shown {
         let t = &r.todo;
         let mut tail = Vec::new();
+        if r.last_handed {
+            tail.push("last handed".to_owned());
+        }
         if let Some(due) = &t.due {
             tail.push(due_text(due, now));
         }
@@ -1068,140 +1091,128 @@ mod tests {
         );
     }
 
-    /// Project `acme`'s sous-chef, in pane `b1` when `open`, and a fake
-    /// Rex that takes every line.
-    fn sous(dir: &Path, home: &Home, open: bool) -> kitchn_core::RexCli {
-        fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
-        let block = "block:01900000-0000-7000-8000-000000000001";
+    /// Gives project `acme` a sous-chef.
+    fn sous(home: &Home) {
         crate::sous::Sous::new(home, "acme")
             .save(&crate::sous::SousMeta {
                 name: "acme".into(),
-                block: open.then(|| {
-                    kitchn_core::BlockId::new(block).unwrap_or_else(|e| unreachable!("{e}"))
-                }),
                 ..crate::sous::SousMeta::default()
             })
             .unwrap_or_else(|e| unreachable!("{e:#}"));
-        if open {
-            crate::test_rex::agent_said(home, "acme", block);
+    }
+
+    #[test]
+    fn asking_puts_the_to_do_on_the_sous_chef_s_list() {
+        let (_tmp, home) = home();
+        sous(&home);
+        add(&home, "rotate the key", None);
+        let ask = || {
+            act(&home, &Caller::Owner, "acme", &Act::Ask(TodoId(1)), NOW)
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let queued = "to-do 1 is the sous-chef's: it gets it in its turn, once it is idle";
+        assert_eq!(ask(), queued);
+        let (kept, _) = rows(&home, Some("acme"));
+        let kept = kept.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(kept.todo.side, Side::SousChef);
+        assert_eq!(kept.todo.added_by, Side::Owner);
+        assert_eq!(kept.todo.handed_at, None, "its turn has not come");
+        assert!(!kept.last_handed);
+        assert_eq!(ask(), queued);
+        assert_eq!(
+            mark_handed(&home, "acme", TodoId(1), "2027-01-15T08:00:00.000Z").ok(),
+            Some(true)
+        );
+        assert_eq!(ask(), "the sous-chef was handed to-do 1 already");
+    }
+
+    #[test]
+    fn the_open_one_handed_last_is_marked_and_each_is_handed_once() {
+        let (_tmp, home) = home();
+        for text in ["first", "second", "third"] {
+            add_sous(&home, text, None).unwrap_or_else(|e| unreachable!("{e:#}"));
         }
-        crate::test_rex::script(
-            dir,
-            &format!(
-                "{}\n  'block inspect'*|send*) exit 0 ;;",
-                crate::test_rex::AGENT_RUNNING
-            ),
-        )
-    }
-
-    #[test]
-    fn asking_hands_the_to_do_over_and_tells_the_sous_chef_once() {
-        let (tmp, home) = home();
-        let rex = sous(tmp.path(), &home, true);
-        add(&home, "rotate the key", None);
-        let ask = |id| act(&home, &rex, &Caller::Owner, "acme", &Act::Ask(id), NOW);
-        assert_eq!(
-            ask(TodoId(1)).unwrap_or_else(|e| unreachable!("{e:#}")),
-            "asked the sous-chef to do to-do 1"
-        );
-        let (rows, _) = rows(&home, Some("acme"));
-        assert_eq!(rows.first().map(|r| r.todo.side), Some(Side::SousChef));
-        assert_eq!(rows.first().map(|r| r.todo.added_by), Some(Side::Owner));
-        let line = "the owner asks you to do to-do 1: rotate the key. Tick it once it is done: kitchn todo done 1";
-        let typed = |dir: &Path| crate::test_rex::calls(dir).matches(line).count();
-        assert_eq!(typed(tmp.path()), 1);
-        assert_eq!(
-            ask(TodoId(1)).unwrap_or_else(|e| unreachable!("{e:#}")),
-            "the sous-chef was asked to do to-do 1 already"
-        );
-        assert_eq!(typed(tmp.path()), 1, "typed once");
-    }
-
-    #[test]
-    fn a_to_do_asked_of_a_closed_sous_chef_waits_for_it() {
-        let (tmp, home) = home();
-        let rex = sous(tmp.path(), &home, false);
-        add(&home, "rotate the key", None);
-        let said = act(
-            &home,
-            &rex,
-            &Caller::Owner,
-            "acme",
-            &Act::Ask(TodoId(1)),
-            NOW,
-        )
-        .unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert!(said.ends_with("it gets it once it can take it"), "{said}");
-        add(&home, "sign in", None);
+        let on = || -> Vec<TodoId> {
+            let (rows, _) = rows(&home, Some("acme"));
+            rows.iter()
+                .filter(|r| r.last_handed)
+                .map(|r| r.todo.id)
+                .collect()
+        };
+        let mark = |id, at: &str| {
+            mark_handed(&home, "acme", TodoId(id), at).unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert_eq!(on(), []);
+        assert!(mark(2, "2027-01-15T08:00:00.000Z"));
+        assert_eq!(on(), [TodoId(2)]);
+        assert!(mark(1, "2027-01-15T09:00:00.000Z"));
+        assert_eq!(on(), [TodoId(1)]);
+        // Not twice, nor one that is gone or the owner's.
+        let own = add(&home, "sign in", None).id;
+        for id in [2, 9, own.0] {
+            assert!(!mark(id, "2027-01-15T10:00:00.000Z"), "{id}");
+        }
+        assert_eq!(on(), [TodoId(1)]);
+        let text = listing(&home, "acme", false, false, NOW).unwrap_or_default();
         assert!(
-            act(
-                &home,
-                &rex,
-                &Caller::Owner,
-                "acme",
-                &Act::Ask(TodoId(2)),
-                NOW
-            )
-            .is_ok()
+            text.contains("1  sous-chef  first  (last handed)"),
+            "{text}"
         );
-        let chef = crate::sous::Sous::new(&home, "acme");
-        let waits = |id| crate::outbox::waiting(&chef, &crate::outbox::Key::Todo(TodoId(id)));
-        assert!(waits(1) && waits(2));
-        // Ticked before it could go: once the sous-chef is back it hears
-        // only of what is still open.
+        assert_eq!(text.matches("last handed").count(), 1, "{text}");
+        // Ticked: of the open ones, it is the one before.
         done_in(&home, "acme", TodoId(1), NOW).unwrap_or_else(|e| unreachable!("{e:#}"));
-        let rex = sous(tmp.path(), &home, true);
-        let sent = crate::outbox::drain(&home, &rex, &chef);
-        assert_eq!(sent.unwrap_or_else(|e| unreachable!("{e:#}")), 1);
-        let calls = crate::test_rex::calls(tmp.path());
-        assert!(calls.contains("asks you to do to-do 2"), "{calls}");
-        assert!(!calls.contains("asks you to do to-do 1"), "{calls}");
-        assert!(!waits(1) && !waits(2));
+        assert_eq!(on(), [TodoId(2)]);
+        // Ticked before it was handed: not handed.
+        done_in(&home, "acme", TodoId(3), NOW).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(!mark(3, "2027-01-15T11:00:00.000Z"));
+        // Taken back only by the handing that recorded it.
+        let unmark = |at| unmark_handed(&home, "acme", TodoId(2), at).is_ok();
+        assert!(unmark("2027-01-15T11:00:00.000Z"));
+        assert_eq!(on(), [TodoId(2)]);
+        assert!(unmark("2027-01-15T08:00:00.000Z"));
+        assert_eq!(on(), []);
     }
 
     #[test]
     fn what_cannot_be_asked_stays_the_owner_s() {
-        let (tmp, home) = home();
+        let (_tmp, home) = home();
         add(&home, "rotate the key", None);
         add(&home, "sign in", None);
         done_in(&home, "acme", TodoId(2), NOW).unwrap_or_else(|e| unreachable!("{e:#}"));
         // No sous-chef to ask.
-        let none = kitchn_core::RexCli::with_bin(tmp.path().join("no-rex"));
-        let ask = |rex: &kitchn_core::RexCli, id| {
-            act(&home, rex, &Caller::Owner, "acme", &Act::Ask(id), NOW)
+        let ask = |id| {
+            act(&home, &Caller::Owner, "acme", &Act::Ask(id), NOW)
                 .err()
                 .map(|e| format!("{e:#}"))
                 .unwrap_or_default()
         };
-        assert!(ask(&none, TodoId(1)).starts_with("not asked: acme has no sous-chef"));
-        let rex = sous(tmp.path(), &home, true);
-        assert!(ask(&rex, TodoId(2)).contains("was done at"));
-        assert!(ask(&rex, TodoId(9)).contains("no to-do 9"));
+        assert!(ask(TodoId(1)).starts_with("not asked: acme has no sous-chef"));
+        sous(&home);
+        assert!(ask(TodoId(2)).contains("was done at"));
+        assert!(ask(TodoId(9)).contains("no to-do 9"));
         // A full list on the sous-chef's side takes no more.
         for n in 0..MAX_OPEN {
             add_sous(&home, &format!("follow-up {n}"), None)
                 .unwrap_or_else(|e| unreachable!("{e:#}"));
         }
-        assert!(ask(&rex, TodoId(1)).contains("open to-dos for the sous-chef"));
+        assert!(ask(TodoId(1)).contains("open to-dos for the sous-chef"));
         let (rows, _) = rows(&home, Some("acme"));
         assert_eq!(
             rows.first().map(|r| (r.todo.id, r.todo.side)),
             Some((TodoId(1), Side::Owner))
         );
-        assert!(!crate::test_rex::calls(tmp.path()).contains("asks you to do"));
     }
 
     #[test]
     fn the_board_acts_for_who_runs_it() {
-        let (tmp, home) = home();
-        let rex = kitchn_core::RexCli::with_bin(tmp.path().join("no-rex"));
+        let (_tmp, home) = home();
         let own = Caller::SousChef {
             project: "acme".into(),
         };
         let other = Caller::SousChef {
             project: "shop".into(),
         };
-        let run = |caller: &Caller, a: Act| act(&home, &rex, caller, "acme", &a, NOW);
+        let run = |caller: &Caller, a: Act| act(&home, caller, "acme", &a, NOW);
         let add = Act::Add("sign in".into());
         assert_eq!(
             run(&Caller::Owner, add.clone()).ok().as_deref(),

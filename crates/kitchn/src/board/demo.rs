@@ -650,7 +650,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
 }
 
 /// The to-dos: the owner's (one overdue, one due later today, one undated,
-/// one done), then two follow-ups of the sous-chef's.
+/// one done), then two follow-ups of the sous-chef's, the first handed to it.
 fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
     use crate::todo::{Side, Todo, TodoRow};
     let todo =
@@ -668,11 +668,13 @@ fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
                 "due": due.map(at),
                 "addedAt": ago(600),
                 "addedBy": Side::SousChef,
+                "handedAt": (id == 6).then(|| ago(5)),
                 "doneAt": done.then(|| ago(30)),
             }))
             .ok();
             parsed.map(|todo| TodoRow {
                 project: "acme".into(),
+                last_handed: todo.handed_at.is_some(),
                 todo,
             })
         };

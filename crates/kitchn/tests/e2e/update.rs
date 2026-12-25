@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::harness::{Kitchen, PROJECT, Run, output_within, wait_for};
+use crate::harness::{Kitchen, PROJECT, Run, output_within, unread, wait_for};
 use crate::test_exe;
 
 /// The version the fake release holds.
@@ -340,4 +340,22 @@ fn a_worker_cannot_update_kitchn() {
         version(&k, &exe),
         format!("kitchn {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[test]
+fn an_update_nobody_reads_restarts_what_ran_the_old_one() {
+    let k = Kitchen::new();
+    let exe = install(&k);
+    let release = release(&k);
+    run(&k, &exe, &release, &["new"]).ok("kitchn new");
+    let board = running_board(&k, &exe);
+    let watcher = running_watcher(&k, None);
+
+    assert_eq!(
+        unread(&mut command(&k, &exe, &release, &["update"])),
+        Some(0)
+    );
+    assert_eq!(version(&k, &exe), format!("kitchn {NEW}"));
+    assert_ne!(running_board(&k, &exe), board);
+    running_watcher(&k, Some(watcher));
 }

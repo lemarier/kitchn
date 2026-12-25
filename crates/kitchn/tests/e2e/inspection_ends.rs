@@ -234,3 +234,26 @@ fn a_queued_request_that_joins_a_running_inspection_is_waited_for_as_it() {
     assert!(waited.stdout.contains(&first), "{waited:?}");
     assert!(!exists(&k, &id, 2), "a second inspection started");
 }
+
+#[test]
+fn a_lifted_hold_delivers_what_waited_when_nobody_reads() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade());
+    let (id, block, _) = k.cook(TASK);
+    wait_for(&format!("{id} to report"), || {
+        Some(row(&k, &id)).filter(|r| r["state"] == "done")
+    });
+    k.kitchn(&["hold", &id]).ok("kitchn hold");
+    let run = k.kitchn(&["inspect", &id]).ok("kitchn inspect");
+    let inspection = named(&run.stdout);
+    wait_for(&format!("{inspection} to end"), || {
+        Some(row(&k, &inspection)).filter(|r| r["state"] == "done")
+    });
+    assert!(!typed(&k, &block).contains("verdict revise"), "it is held");
+
+    assert_eq!(k.kitchn_unread(&["hold", "--off", &id]), Some(0));
+    let input = typed(&k, &block);
+    assert_eq!(input.matches("verdict revise").count(), 1, "{input}");
+    assert!(k.task(&inspection)["delivered_at"].is_string());
+}

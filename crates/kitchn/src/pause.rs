@@ -468,6 +468,8 @@ fn step_live(
 pub fn run_pause(task: &str, why: &str) -> Result<()> {
     let home = Home::from_env()?;
     crate::caller::require_lead(&home, "kitchn pause")?;
+    // Once told to reach a checkpoint, the cook is paused at it.
+    crate::pipe::outlive_reader();
     let rex = RexCli::from_env();
     let id = TaskId::new(task)?;
     let why = if why.trim().is_empty() {
@@ -552,6 +554,8 @@ fn resume_live(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<()> {
 pub fn run_resume(task: &str) -> Result<()> {
     let home = Home::from_env()?;
     crate::caller::require_lead(&home, "kitchn resume")?;
+    // As `kitchn reopen`: the tab is made ready after it is printed.
+    crate::pipe::outlive_reader();
     let meta = home.load(&TaskId::new(task)?)?;
     resume_live(&home, &RexCli::from_env(), &meta)
 }

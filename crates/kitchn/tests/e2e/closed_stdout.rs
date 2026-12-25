@@ -1,11 +1,13 @@
 //! `kitchn status --json | head -c1` in a kitchen with a cook: kitchn ends
 //! quietly when its reader goes away, before or while it writes. An answer
 //! is delivered whoever reads what `kitchn answer` prints, also when the
-//! board that sent it quits.
+//! board that sent it quits; so is the work of the other commands that act
+//! after they print.
 
 use serde_json::json;
 
-use crate::harness::{Kitchen, run_within, wait_for};
+use crate::harness::{Kitchen, run_within, unread, wait_for};
+use crate::trust::trusted;
 
 #[test]
 fn status_into_head_exits_quietly() {
@@ -166,4 +168,139 @@ fn an_answer_sent_from_a_board_that_quits_is_delivered() {
         (q["answered_at"].is_string() && q["delivering"].is_null()).then_some(())
     });
     delivered(&k, &id, &block);
+}
+
+/// `kitchn args` finishes with nobody reading, and says so by its status.
+#[track_caller]
+fn finishes(k: &Kitchen, args: &[&str]) {
+    assert_eq!(k.kitchn_unread(args), Some(0), "kitchn {args:?}");
+}
+
+/// A cook marked done, its tab still open: its id and pane.
+fn finished(k: &Kitchen, task: &str) -> (String, String) {
+    let (id, block, _) = k.cook(task);
+    k.kitchn(&["done", &id, "closing it"]).ok("kitchn done");
+    (id, block)
+}
+
+#[test]
+fn a_tab_opened_with_nobody_reading_gets_its_trust_prompt_answered() {
+    let k = Kitchen::on_github();
+    k.start();
+    k.agents(&json!([{"when": "", "trust": true, "do": []}]));
+    finishes(&k, &["issue", "draft", "Show the opening hours"]);
+    assert_eq!(trusted(&k).len(), 1, "the drafter's");
+    // Codex keeps its own list of trusted folders.
+    finishes(&k, &["cook", "--agent", "codex", "Show the prices"]);
+    assert_eq!(trusted(&k).len(), 2, "the cook's");
+}
+
+#[test]
+fn a_tab_opened_again_with_nobody_reading_gets_its_conversation() {
+    let k = Kitchen::new();
+    k.start();
+    let (id, mut block, _) = k.cook("Show the shop's opening hours");
+    k.agents(&json!([
+        {"when": "", "args": "--continue", "do": [{"resume_question": true}]}
+    ]));
+    for (n, command) in ["recover", "reopen"].into_iter().enumerate() {
+        k.restore_as_shell(&block);
+        finishes(&k, &[command, &id]);
+        assert_eq!(k.resume_choices().len(), n + 1, "{command}: how to resume");
+        block = k.task(&id)["block"].as_str().unwrap_or_default().to_owned();
+    }
+}
+
+#[test]
+fn every_task_named_or_found_is_acted_on_with_nobody_reading() {
+    let k = Kitchen::new();
+    k.start();
+    let cooks = [
+        finished(&k, "Show the shop's opening hours"),
+        finished(&k, "Show the shop's prices"),
+    ];
+    let [(first, _), (second, _)] = &cooks;
+
+    let protected = |id: &str| k.task(id)["protected_at"].is_string();
+    finishes(&k, &["protect", first, second]);
+    assert!(protected(first) && protected(second));
+    finishes(&k, &["protect", "--off", first, second]);
+    assert!(!protected(first) && !protected(second));
+    // An unknown task still fails, after those before it.
+    assert_eq!(k.kitchn_unread(&["protect", first, "no-such"]), Some(2));
+    assert!(protected(first));
+    k.kitchn(&["protect", "--off", first]).ok("protect --off");
+
+    finishes(&k, &["tidy", "--confirm"]);
+    for (id, block) in &cooks {
+        assert!(k.pane(block).is_none(), "{id}'s tab is open");
+    }
+
+    let targets = [first, second].map(|id| {
+        let wt = k.task(id)["worktree"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        std::path::Path::new(&wt).join("target")
+    });
+    for target in &targets {
+        std::fs::create_dir_all(target).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    // Without --confirm it only prints, and stops with its reader.
+    assert_eq!(k.kitchn_unread(&["clean"]), Some(141));
+    finishes(&k, &["clean", "--confirm"]);
+    for target in &targets {
+        assert!(!target.exists(), "{} is kept", target.display());
+    }
+}
+
+#[test]
+fn a_setup_nobody_reads_saves_the_settings_and_installs_the_skill() {
+    let k = Kitchen::new();
+    finishes(&k, &["setup", "--yes"]);
+    let kr = k.kr_home();
+    assert!(kr.join("config.json").is_file(), "the settings");
+    assert!(kr.join("standards/working.md").is_file(), "the standards");
+    assert!(
+        k.root().join("home/.claude/skills/kitchn-rex").exists(),
+        "the skill's link"
+    );
+}
+
+#[test]
+fn a_drafter_s_issue_is_recorded_before_it_is_printed() {
+    let k = Kitchen::on_github();
+    k.start();
+    let run = k
+        .kitchn(&["issue", "draft", "Show the opening hours"])
+        .ok("kitchn issue draft");
+    let id = run.stdout.split('\t').next().unwrap_or_default().to_owned();
+    let body = k.root().join("body.md");
+    std::fs::write(&body, "On the front page.\n").unwrap_or_else(|e| unreachable!("{e}"));
+    let body = body.display().to_string();
+    let new = [
+        "issue",
+        "new",
+        "--title",
+        "Show the opening hours",
+        "--body-file",
+        &body,
+    ];
+    k.kitchn_as(&id, &[&new[..], &["--ask"]].concat())
+        .ok("the drafter's ask");
+    k.kitchn(&["answer", "--by", "owner", "--q", "1", &id, "do all of it"])
+        .ok("the owner's answer");
+
+    // Printing is all that is left once it is recorded.
+    assert_eq!(unread(k.cmd().env("KR_TASK", &id).args(new)), Some(141));
+    let dir = k.kr_home().join("tasks").join(&id);
+    let outcome = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| std::fs::read_to_string(f.path()).ok())
+        .find(|t| t.starts_with("Outcome: created #1001\n"));
+    assert!(outcome.is_some(), "no outcome in {}", dir.display());
+    assert!(!dir.join("creating.json").exists(), "nothing is in flight");
+    assert_eq!(k.gh_writes().len(), 1);
 }

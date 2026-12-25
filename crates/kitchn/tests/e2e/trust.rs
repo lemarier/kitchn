@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::harness::{Kitchen, wait_for};
 
 /// The trust prompts answered so far.
-fn trusted(k: &Kitchen) -> Vec<Value> {
+pub fn trusted(k: &Kitchen) -> Vec<Value> {
     std::fs::read_to_string(k.fakes().join("trusted.jsonl"))
         .unwrap_or_default()
         .lines()

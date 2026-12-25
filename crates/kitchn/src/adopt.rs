@@ -1105,6 +1105,10 @@ pub fn run(args: &AdoptArgs<'_>) -> Result<()> {
             agent,
         )?);
     }
+    if args.start {
+        // Every one starts, whoever reads about the first.
+        crate::pipe::outlive_reader();
+    }
     let look = crate::human::Look::stdout();
     for o in &mut done {
         if args.start {

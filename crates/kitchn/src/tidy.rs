@@ -816,8 +816,12 @@ pub fn close_landed(
         .collect())
 }
 
-/// `kitchn tidy`: shows what would close; `--confirm` closes it.
+/// `kitchn tidy`: shows what would close; `--confirm` closes it, all of it
+/// whoever reads what this prints.
 pub fn run(confirm: bool) -> Result<()> {
+    if confirm {
+        crate::pipe::outlive_reader();
+    }
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let (tasks, _) = home.open_tasks()?;
@@ -1018,6 +1022,8 @@ pub(crate) fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Resul
 /// Reopens a closed cook's tab on its conversation; `say` is its first
 /// message.
 pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
+    // Its conversation loads, and its lines are typed, after it is printed.
+    crate::pipe::outlive_reader();
     let opened = reopen_with(&Home::from_env()?, &RexCli::from_env(), id, say, None)?;
     match opened {
         Reopened::Forward | Reopened::Ready => Ok(()),

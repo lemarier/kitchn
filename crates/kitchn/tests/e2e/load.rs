@@ -284,3 +284,32 @@ fn a_cook_paused_for_load_resumes_before_queued_work_starts() {
     });
     k.settle();
 }
+
+#[test]
+fn a_pause_nobody_reads_waits_for_the_checkpoint_and_pauses() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": JUMPS, "do": [
+        {"status": "working"},
+        {"await": "checkpoint"},
+        {"stop": "The footer is committed."},
+        {"await": "never"}
+    ]}]));
+    let (id, block, _) = k.cook(JUMPS);
+    let session = k.kr_home().join("tasks").join(&id).join("session.id");
+    fs::write(&session, "6f0c2a52-3f0e-4c4b-9d0a-3f1d2c7b8a90")
+        .unwrap_or_else(|e| unreachable!("writing {}: {e}", session.display()));
+
+    let code = std::thread::scope(|s| {
+        let pausing = s.spawn(|| k.kitchn_unread(&["pause", &id]));
+        // Recorded once typed: the turn that ends after it is the boundary.
+        wait_for("the checkpoint order", || {
+            (!k.task(&id)["pause_asked"].is_null()).then_some(())
+        });
+        k.let_go("checkpoint");
+        pausing.join().unwrap_or_else(|_| unreachable!("the pause"))
+    });
+    assert_eq!(code, Some(0));
+    assert!(!k.task(&id)["paused"].is_null(), "{}", k.task(&id));
+    assert!(k.pane(&block).is_none(), "its tab closed");
+}

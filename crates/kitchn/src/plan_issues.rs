@@ -868,6 +868,13 @@ fn reserve(path: &Path, id: &TaskId) -> Result<()> {
     }
 }
 
+/// Records the issue `number` just created, before anything prints it. It
+/// exists on the host whatever happens here, so a failure names it.
+fn save_created(path: &Path, record: &Record, number: u64, url: &str) -> Result<()> {
+    save_record(path, record)
+        .with_context(|| format!("created #{number} ({url}), but it is not recorded"))
+}
+
 fn save_record(path: &Path, record: &Record) -> Result<()> {
     let json = serde_json::to_string_pretty(record)?;
     kitchn_core::private::write(path, format!("{json}\n"))
@@ -877,7 +884,8 @@ fn save_record(path: &Path, record: &Record) -> Result<()> {
 /// Creates the issues the owner approved, then the tracking issue, then
 /// (on GitHub) the sub-issue and blocked-by links: only from the plan's own
 /// gardener, and only once the owner answered "do all of it" to them, in
-/// this run of the plan.
+/// this run of the plan. Each issue is recorded, then printed, and the rest
+/// are created whoever reads that.
 fn create(home: &Home, plan: &Plan) -> Result<()> {
     if !is_gardener(home, plan)? {
         bail!(
@@ -908,6 +916,7 @@ fn create(home: &Home, plan: &Plan) -> Result<()> {
 
     let record_path = plan.tdir.join(CREATED);
     reserve(&record_path, &plan.meta.id)?;
+    crate::pipe::outlive_reader();
     let mut record = Record::default();
     for item in picked {
         let body = issue_body(item, &record.issues);
@@ -930,24 +939,24 @@ fn create(home: &Home, plan: &Plan) -> Result<()> {
                     }
                 )
             })?;
-        println!("{number}\t{url}\t{}", item.title);
         record.issues.push(Created {
             key: item.key.clone(),
             title: item.title.clone(),
             number,
-            url,
+            url: url.clone(),
             depends_on: item.depends_on.clone(),
         });
-        save_record(&record_path, &record)?;
+        save_created(&record_path, &record, number, &url)?;
+        println!("{number}\t{url}\t{}", item.title);
     }
 
     let goal = plan.meta.extra_str("goal").unwrap_or_default();
     let title = tracking_title(&goal);
     let (tracking, tracking_url) =
         create_tracking(&host, &title, &tracking_body(&goal, &record.issues))?;
+    record.tracking = Some(tracking_url.clone());
+    save_created(&record_path, &record, tracking, &tracking_url)?;
     println!("{tracking}\t{tracking_url}\t{title}");
-    record.tracking = Some(tracking_url);
-    save_record(&record_path, &record)?;
 
     if let CodeHost::GitHub { slug, .. } = &host {
         record.unlinked = link_github(&host, slug, tracking, &record.issues);
@@ -1065,6 +1074,25 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_created_issue_that_cannot_be_recorded_is_named() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let path = tmp.path().join(CREATED);
+        let url = "https://github.com/acme/shop/issues/7";
+        assert!(save_created(&path, &Record::default(), 7, url).is_ok());
+        assert!(path.is_file());
+        // A folder stands where the record goes.
+        let taken = tmp.path().join("taken");
+        fs::create_dir(&taken).unwrap_or_else(|e| unreachable!("{e}"));
+        let failed = save_created(&taken, &Record::default(), 7, url)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            failed,
+            Some(format!("created #7 ({url}), but it is not recorded"))
+        );
+    }
 
     const PLAN: &str = r#"[
       {"key": "1", "title": "Add the export model", "body": "Scope: model.", "labels": ["export"]},

@@ -83,6 +83,16 @@ pub fn append(path: impl AsRef<Path>) -> io::Result<File> {
     options().append(true).create(true).open(path)
 }
 
+/// Appends `line` and its line break to `path`, created 0600, in one write:
+/// of several processes adding lines at once, none writes inside another's.
+/// Every file more than one kitchn adds lines to is written with this.
+///
+/// # Errors
+/// When the file cannot be opened or written.
+pub fn append_line(path: impl AsRef<Path>, line: &str) -> io::Result<()> {
+    append(path)?.write_all(format!("{line}\n").as_bytes())
+}
+
 /// [`OpenOptions`] that create the file 0600; the caller picks the access.
 #[must_use]
 pub fn options() -> OpenOptions {
@@ -231,6 +241,22 @@ mod tests {
         assert_eq!(copy(&shared, dir.join("copy.md")).ok(), Some(1));
         assert_eq!(mode(&dir.join("copy.md")), 0o600);
         assert!(copy(tmp.path().join("none"), dir.join("c")).is_err());
+    }
+
+    #[test]
+    fn a_line_is_added_with_its_break_after_what_is_there() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let log = tmp.path().join("log");
+        for line in ["one", "", "two"] {
+            append_line(&log, line).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        assert_eq!(
+            fs::read_to_string(&log).ok().as_deref(),
+            Some("one\n\ntwo\n")
+        );
+        assert_eq!(mode(&log), 0o600);
+        assert!(append_line(tmp.path().join("none/log"), "x").is_err());
+        assert!(!tmp.path().join("none").exists());
     }
 
     #[test]

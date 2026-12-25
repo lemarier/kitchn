@@ -29,8 +29,8 @@ mod test_exe_tests;
 mod time;
 
 pub use activity::{
-    Activity, Kind as ActivityKind, recent as recent_activity,
-    recent_matching as recent_activity_matching, record as record_activity,
+    Activity, Feed, Kind as ActivityKind, read as read_activity, recent as recent_activity,
+    record as record_activity,
 };
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{

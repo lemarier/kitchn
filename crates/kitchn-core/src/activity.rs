@@ -4,8 +4,9 @@
 //! with a `head` is a checkpoint: the commit the worktree was on at that time.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::Read as _;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -124,43 +125,73 @@ pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
         path: p.clone(),
         source,
     })?;
-    let mut f = crate::private::options()
-        .create(true)
-        .append(true)
-        .open(&p)
-        .map_err(|source| Error::Write {
-            path: p.clone(),
-            source,
-        })?;
-    let line = crate::redact(&line);
-    writeln!(f, "{line}").map_err(|source| Error::Write { path: p, source })
+    crate::private::append_line(&p, &crate::redact(&line))
+        .map_err(|source| Error::Write { path: p, source })
 }
 
-/// The task's last `limit` entries, oldest first. Unreadable lines are skipped.
+/// A task's feed as read: its entries, and what of it did not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Feed {
+    /// Its entries, oldest first.
+    pub entries: Vec<Activity>,
+    /// Lines, or ends of lines, that hold no entry, and entries whose time
+    /// does not read: something was noted, nobody knows what or when.
+    pub unreadable: usize,
+    /// When it was last written to, so the latest an unreadable line can
+    /// be from; `None` without a feed.
+    pub written: Option<SystemTime>,
+}
+
+/// The task's whole feed; none yet reads as empty.
+///
+/// # Errors
+/// [`Error::Read`] when the feed exists but cannot be read.
+pub fn read(home: &Home, id: &TaskId) -> Result<Feed> {
+    let p = path(home, id);
+    let mut bytes = Vec::new();
+    // Its time is taken after its lines: never older than one of them.
+    let written = fs::File::open(&p).and_then(|mut f| {
+        f.read_to_end(&mut bytes)?;
+        f.metadata()?.modified()
+    });
+    match written {
+        Ok(written) => Ok(Feed {
+            written: Some(written),
+            ..parse(&String::from_utf8_lossy(&bytes))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Feed::default()),
+        Err(source) => Err(Error::Read { path: p, source }),
+    }
+}
+
+/// The feed in `text`. A line may hold several entries: an older kitchn
+/// wrote the line break apart, and another's entry could come before it.
+fn parse(text: &str) -> Feed {
+    let mut feed = Feed::default();
+    for line in text.lines() {
+        // Entries from before kitchn redacted its feed show no secret either.
+        let line = crate::redact(line);
+        for entry in serde_json::Deserializer::from_str(&line).into_iter::<Activity>() {
+            let Ok(entry) = entry else {
+                feed.unreadable = feed.unreadable.saturating_add(1);
+                break;
+            };
+            if crate::unix_nanos_from_utc(&entry.at).is_none() {
+                feed.unreadable = feed.unreadable.saturating_add(1);
+            }
+            feed.entries.push(entry);
+        }
+    }
+    feed
+}
+
+/// The task's last `limit` entries, oldest first, to show: what does not
+/// read is skipped. What acts on silence uses [`read`] instead.
 #[must_use]
 pub fn recent(home: &Home, id: &TaskId, limit: usize) -> Vec<Activity> {
-    recent_matching(home, id, limit, |_| true)
-}
-
-/// The task's last `limit` entries that `keep` accepts, oldest first:
-/// entries it refuses take no place in the `limit`. Unreadable lines are
-/// skipped.
-#[must_use]
-pub fn recent_matching(
-    home: &Home,
-    id: &TaskId,
-    limit: usize,
-    keep: impl Fn(&Activity) -> bool,
-) -> Vec<Activity> {
-    let all: Vec<Activity> = fs::read_to_string(path(home, id))
-        .unwrap_or_default()
-        .lines()
-        // Entries from before kitchn redacted its feed show no secret either.
-        .filter_map(|l| serde_json::from_str(&crate::redact(l)).ok())
-        .filter(|a| keep(a))
-        .collect();
-    let skip = all.len().saturating_sub(limit);
-    all.into_iter().skip(skip).collect()
+    let mut all = read(home, id).unwrap_or_default().entries;
+    all.split_off(all.len().saturating_sub(limit))
 }
 
 #[cfg(test)]
@@ -267,24 +298,81 @@ mod tests {
     }
 
     #[test]
-    fn refused_entries_take_no_place_in_the_limit() {
+    fn entries_written_at_once_are_each_a_line() {
+        const WRITERS: usize = 8;
+        const EACH: usize = 200;
         let (_tmp, home, id) = setup();
-        let not_guard = |a: &Activity| a.kind != Kind::Guard;
-        assert!(recent_matching(&home, &id, 5, not_guard).is_empty());
-        record(&home, &id, &Activity::new("t1", Kind::Ping, "news"))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        for _ in 0..60 {
-            record(&home, &id, &Activity::new("t2", Kind::Guard, "idle"))
-                .unwrap_or_else(|e| unreachable!("{e}"));
-        }
-        let kept = recent_matching(&home, &id, 50, not_guard);
-        assert_eq!(
-            kept.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(),
-            ["news"]
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (home, id, start) = (&home, &id, &start);
+                s.spawn(move || {
+                    start.wait();
+                    for n in 0..EACH {
+                        let ping = Activity::new("t", Kind::Ping, &format!("{w}-{n}"));
+                        record(home, id, &ping).unwrap_or_else(|e| unreachable!("{e}"));
+                    }
+                });
+            }
+        });
+        let text = fs::read_to_string(path(&home, &id)).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut read: Vec<String> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Activity>(l)
+                    .unwrap_or_else(|e| unreachable!("not one entry: {e}: {l:?}"))
+                    .text
+            })
+            .collect();
+        read.sort();
+        let mut wrote: Vec<String> = (0..WRITERS)
+            .flat_map(|w| (0..EACH).map(move |n| format!("{w}-{n}")))
+            .collect();
+        wrote.sort();
+        assert_eq!(read, wrote);
+    }
+
+    #[test]
+    fn a_feed_says_what_of_it_did_not_read() {
+        let (_tmp, home, id) = setup();
+        assert_eq!(read(&home, &id).ok(), Some(Feed::default()), "no feed");
+        let entry = |at: &str, text: &str| {
+            serde_json::to_string(&Activity::new(at, Kind::Ping, text))
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let (one, two) = (
+            entry("2026-12-25T10:00:00Z", "one"),
+            entry("2026-12-25T10:00:01.500Z", "two"),
         );
-        // A plain window of the same size sees only guards.
-        assert!(recent(&home, &id, 50).iter().all(|a| a.kind == Kind::Guard));
-        assert!(recent_matching(&home, &id, 0, not_guard).is_empty());
+        let texts = |f: &Feed| f.entries.iter().map(|a| a.text.clone()).collect::<Vec<_>>();
+        let read_back = |bytes: &[u8]| {
+            fs::write(path(&home, &id), bytes).unwrap_or_else(|e| unreachable!("{e}"));
+            read(&home, &id).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        // Two entries on one line, then an empty one, as two writers left them.
+        let merged = read_back(format!("{one}{two}\n\n").as_bytes());
+        assert_eq!(texts(&merged), ["one", "two"]);
+        assert_eq!(merged.unreadable, 0);
+        assert!(merged.written.is_some());
+        // An entry cut short, one whose time does not read, a byte that is
+        // no text: each counted, and the whole entries still read.
+        let torn = one.get(..20).unwrap_or_default();
+        let bad_time = entry("noon", "when?");
+        let mut bytes = format!("{torn}\n{two}\n{bad_time}\n").into_bytes();
+        bytes.extend(b"\xff\n");
+        let feed = read_back(&bytes);
+        assert_eq!(texts(&feed), ["two", "when?"]);
+        assert_eq!(feed.unreadable, 3);
+        assert_eq!(recent(&home, &id, 1).len(), 1);
+        assert!(recent(&home, &id, 0).is_empty());
+    }
+
+    #[test]
+    fn a_feed_that_cannot_be_read_is_an_error() {
+        let (_tmp, home, id) = setup();
+        fs::create_dir(path(&home, &id)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(read(&home, &id), Err(Error::Read { .. })));
+        assert!(recent(&home, &id, 5).is_empty());
     }
 
     #[test]

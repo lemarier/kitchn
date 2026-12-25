@@ -669,15 +669,13 @@ impl<'a> GivenAnswer<'a> {
 /// Notes `given` beside `task`'s questions, before anything acts on it. A
 /// task that asked nothing has no such folder and nothing to answer.
 fn note_given(home: &Home, task: &TaskId, given: &GivenAnswer<'_>) -> Result<()> {
-    use std::io::Write as _;
     let dir = home.task_dir(task);
     if !dir.is_dir() {
         return Ok(());
     }
     let path = dir.join(GIVEN);
-    let line = kitchn_core::redact(&serde_json::to_string(given)?).into_owned();
-    kitchn_core::private::append(&path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+    let line = serde_json::to_string(given)?;
+    kitchn_core::private::append_line(&path, &kitchn_core::redact(&line))
         .with_context(|| format!("noting the answer in {}; nothing answered", path.display()))
 }
 

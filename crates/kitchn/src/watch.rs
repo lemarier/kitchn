@@ -402,19 +402,18 @@ pub fn redact(text: &str) -> String {
 /// # Errors
 /// When the log cannot be written.
 pub fn append_event(home: &Home, level: EventLevel, text: &str) -> Result<()> {
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     let path = home.root().join("watch.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
         fs::rename(&path, home.root().join("watch.log.1"))
             .with_context(|| format!("rotating {}", path.display()))?;
     }
-    let mut file = kitchn_core::private::append(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
     // A file made before this rule may be wider.
-    file.set_permissions(fs::Permissions::from_mode(0o600))
+    kitchn_core::private::append(&path)
+        .and_then(|file| file.set_permissions(fs::Permissions::from_mode(0o600)))
         .with_context(|| format!("restricting {}", path.display()))?;
-    writeln!(file, "{} {level} {}", now_utc(), redact(text))
+    let line = format!("{} {level} {}", now_utc(), redact(text));
+    kitchn_core::private::append_line(&path, &line)
         .with_context(|| format!("writing {}", path.display()))
 }
 

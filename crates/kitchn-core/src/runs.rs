@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -419,16 +418,7 @@ pub fn record(home: &Home, entry: &RunEntry) -> Result<()> {
         path: p.clone(),
         source,
     })?;
-    let line = format!("{}\n", crate::redact(&line));
-    let mut f = crate::private::options()
-        .create(true)
-        .append(true)
-        .open(&p)
-        .map_err(|source| Error::Write {
-            path: p.clone(),
-            source,
-        })?;
-    f.write_all(line.as_bytes())
+    crate::private::append_line(&p, &crate::redact(&line))
         .map_err(|source| Error::Write { path: p, source })
 }
 

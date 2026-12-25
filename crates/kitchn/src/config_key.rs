@@ -322,20 +322,28 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
     let caller = Caller::here(&home)?;
     let known = projects(&home, &Config::read(&home)?);
     let set = set_in(&home, &caller, &known, key, value)?;
+    // Settled before anything is printed: nobody may read that.
+    let settled = match &set.key.scope {
+        Scope::Project(name) if set.was != set.now && set.key.fields == [GH_USER] => {
+            crate::identity::settle_project(&home, name)
+        }
+        Scope::Project(_) | Scope::Global => None,
+    };
+    let named = if set.was != set.now && set.key.fields == [GH_USER] {
+        crate::sous::name_accounts(&home)
+    } else {
+        Ok(())
+    };
     println!("{}", set.line());
     if set.was == set.now {
         return Ok(());
     }
     println!("saved {}", Config::path(&home).display());
-    if set.key.fields == [GH_USER] {
-        if let Scope::Project(name) = &set.key.scope
-            && let Some(line) = crate::identity::settle_project(&home, name)
-        {
-            println!("{line}");
-        }
-        crate::sous::name_accounts(&home)?;
+    if let Some(line) = settled {
+        println!("{line}");
     }
-    Ok(())
+    // The setting is saved all the same.
+    named
 }
 
 #[cfg(test)]

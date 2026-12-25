@@ -13,7 +13,8 @@
 //! reopens the same conversation with a note saying when and why it was
 //! paused. Until then it keeps its agent slot and no queued work starts
 //! ([`hold`]). A cook with an open question or a push waiting on the owner is
-//! never paused.
+//! never paused, nor one whose questions or run log cannot be read
+//! ([`crate::silence`]).
 
 use std::process::Command;
 use std::time::Duration;
@@ -102,6 +103,9 @@ pub struct Facts {
     pub last_run: Option<String>,
     /// It has a question nobody answered.
     pub open_question: bool,
+    /// Why its records cannot tell whether it asked or ran something
+    /// ([`crate::silence`]), if they cannot.
+    pub unclear: Option<String>,
     /// Its finished work waits on the owner's push or pull request.
     pub push_waiting: bool,
     /// Its conversation, to resume.
@@ -125,6 +129,9 @@ pub fn refusal(meta: &TaskMeta, facts: &Facts, auto: bool) -> Option<String> {
     }
     if facts.open_question {
         return Some(format!("{} has an open question", meta.id));
+    }
+    if let Some(why) = &facts.unclear {
+        return Some(format!("{}: {why}", meta.id));
     }
     if facts.push_waiting {
         return Some(format!("{}'s push waits on the owner", meta.id));
@@ -385,18 +392,36 @@ fn checkpoint(
     Ok(covered.map_or(Step::Asked, Step::Covered))
 }
 
+/// Whether the task has a question nobody answered, and when it last ran
+/// something; `Err`, why its records cannot tell. A turn file that cannot
+/// be read needs no word here: without a turn's end it is at no boundary.
+fn asked_and_ran(
+    home: &Home,
+    id: &TaskId,
+    now: std::time::SystemTime,
+) -> Result<(bool, Option<String>), String> {
+    let asked = crate::silence::questions(home, id, now)?
+        .iter()
+        .any(|q| q.answered_at.is_none());
+    Ok((asked, crate::silence::last_run_at(home, id, now)?))
+}
+
 /// What the pause rules read about `meta` now.
 fn facts(home: &Home, rex: &RexCli, open: &[TaskMeta], meta: &TaskMeta) -> Facts {
     let state = crate::status::steady_state(home, meta, kitchn_core::state_of(home, meta, rex))
         .unwrap_or(kitchn_core::TaskState::Failed);
     let waiting = crate::lane::cook_facts(home, rex, open, meta, &state).waiting;
+    let now = std::time::SystemTime::now();
+    let (last_run, open_question, unclear) = match asked_and_ran(home, &meta.id, now) {
+        Ok((asked, ran)) => (ran, asked, None),
+        Err(why) => (None, false, Some(why)),
+    };
     Facts {
         turn_at: crate::hook::last_turn(home, &meta.id).map(|t| t.at),
         prompt_at: crate::hook::last_prompt_at(home, &meta.id),
-        last_run: crate::hook::last_run_at(home, &meta.id),
-        open_question: kitchn_core::questions(home, &meta.id)
-            .iter()
-            .any(|q| q.answered_at.is_none()),
+        last_run,
+        open_question,
+        unclear,
         push_waiting: matches!(
             waiting,
             Some(
@@ -468,6 +493,8 @@ fn step_live(
 pub fn run_pause(task: &str, why: &str) -> Result<()> {
     let home = Home::from_env()?;
     crate::caller::require_lead(&home, "kitchn pause")?;
+    // Once told to reach a checkpoint, the cook is paused at it.
+    crate::pipe::outlive_reader();
     let rex = RexCli::from_env();
     let id = TaskId::new(task)?;
     let why = if why.trim().is_empty() {
@@ -552,6 +579,8 @@ fn resume_live(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<()> {
 pub fn run_resume(task: &str) -> Result<()> {
     let home = Home::from_env()?;
     crate::caller::require_lead(&home, "kitchn resume")?;
+    // As `kitchn reopen`: the tab is made ready after it is printed.
+    crate::pipe::outlive_reader();
     let meta = home.load(&TaskId::new(task)?)?;
     resume_live(&home, &RexCli::from_env(), &meta)
 }

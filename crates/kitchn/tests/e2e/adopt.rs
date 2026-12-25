@@ -465,3 +465,16 @@ fn the_palette_lists_open_requests_not_yet_adopted() {
     assert!(palette.contains(r#"local args = { "adopt", "-C", root, pr }"#));
     assert!(k.gh_writes().is_empty());
 }
+
+#[test]
+fn a_whole_stack_starts_when_nobody_reads() {
+    let (k, _) = kitchen();
+    assert_eq!(
+        k.kitchn_unread(&["adopt", "81", "--stack", "--start"]),
+        Some(0)
+    );
+    for id in ["shop-pr80", "shop-pr81"] {
+        let t = k.task(id);
+        assert!(t["block"].is_string(), "{id} did not start: {t}");
+    }
+}

@@ -788,7 +788,9 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
         let connect = ready || yes(&mut input, &mut out, &places.question())?;
         (c, connect)
     };
-    let mut out = std::io::stdout();
+    // The settings are chosen: the rest is done whoever reads about it.
+    crate::pipe::outlive_reader();
+    let mut out = crate::pipe::Out;
     writeln!(out, "kitchn setup · {}", home.root().display())?;
     let path = config.save(&home)?;
     writeln!(out, "  settings  {} (kitchn config edit)", path.display())?;
@@ -998,9 +1000,10 @@ pub fn run_config(edit: bool) -> Result<()> {
             path.display()
         )
     })?;
+    // Named before anything is printed: nobody may read that.
+    let named = crate::sous::name_accounts(&home);
     println!("saved {}", path.display());
-    crate::sous::name_accounts(&home)?;
-    Ok(())
+    named
 }
 
 #[cfg(test)]

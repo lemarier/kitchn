@@ -705,6 +705,8 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         numbers => {
             let repo = Repo::resolve(args.dir)?;
             same_repo(&repo.host.repo(), args.repo)?;
+            // The queue starts after it is printed.
+            crate::pipe::outlive_reader();
             desk::queue::run_queue(&home, &rex, &repo, numbers, &opts)
         }
     }

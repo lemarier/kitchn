@@ -193,3 +193,25 @@ fn without_an_identity_a_push_is_not_asked_for() {
     );
     assert!(k.questions("shop-sous").is_empty());
 }
+
+#[test]
+fn a_new_account_s_identity_is_settled_when_nobody_reads() {
+    let k = Kitchen::on_github();
+    k.gh_accounts(&two_accounts(true));
+    let file = k.kr_home().join("config.json");
+    k.kitchn(&["identity", "set", "--account", "acme-work"])
+        .ok("identity set");
+    k.start();
+    assert_eq!(
+        read_json(&file)["projects"]["shop"]["commit"]["name"],
+        "Acme Work"
+    );
+
+    // All it does is done before it prints: it ends as a closed pipe ends it.
+    let set = ["config", "set", "projects.shop.ghUser", "acme-home"];
+    assert_eq!(k.kitchn_unread(&set), Some(141));
+    let shop = read_json(&file)["projects"]["shop"].clone();
+    assert_eq!(shop["ghUser"], "acme-home");
+    assert_eq!(shop["commit"]["name"], "Acme Home", "{shop}");
+    assert_eq!(k.sous()["github_account"], "acme-home");
+}

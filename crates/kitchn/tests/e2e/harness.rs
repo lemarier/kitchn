@@ -635,18 +635,9 @@ impl Kitchen {
     }
 
     /// Runs `kitchn args` as the owner with nobody reading its output or
-    /// errors, as once the board that ran it has quit: its exit code.
+    /// errors ([`unread`]): its exit code.
     pub fn kitchn_unread(&self, args: &[&str]) -> Option<i32> {
-        let (reader, writer) = std::io::pipe().unwrap_or_else(|e| unreachable!("{e}"));
-        drop(reader);
-        let errors = writer.try_clone().unwrap_or_else(|e| unreachable!("{e}"));
-        run_within(
-            self.cmd().args(args),
-            Some(writer.into()),
-            Some(errors.into()),
-        )
-        .status
-        .code()
+        unread(self.cmd().args(args))
     }
 
     /// Runs `script` with bash, in the kitchen's environment, from the main
@@ -1400,6 +1391,18 @@ fn path_with(git: &Path, first: &[&Path]) -> String {
 #[track_caller]
 pub fn output_within(cmd: &mut Command) -> Output {
     run_within(cmd, None, None)
+}
+
+/// Runs `cmd` with nobody reading its output or errors, as once the board
+/// or the pane that ran it has gone: its exit code.
+#[track_caller]
+pub fn unread(cmd: &mut Command) -> Option<i32> {
+    let (reader, writer) = std::io::pipe().unwrap_or_else(|e| unreachable!("{e}"));
+    drop(reader);
+    let errors = writer.try_clone().unwrap_or_else(|e| unreachable!("{e}"));
+    run_within(cmd, Some(writer.into()), Some(errors.into()))
+        .status
+        .code()
 }
 
 /// [`run_until`] with [`patience`] as the bound.

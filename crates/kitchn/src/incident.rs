@@ -1245,6 +1245,8 @@ pub enum By {
 /// # Errors
 /// When the task cannot be restarted.
 pub fn recover(id: &str, auto: bool) -> Result<()> {
+    // Its tab is made ready, and a retry marked, after it is printed.
+    crate::pipe::outlive_reader();
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let by = if auto {

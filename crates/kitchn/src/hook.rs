@@ -356,19 +356,17 @@ pub(crate) fn tail_of(path: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// When a task's agent last started or finished a command.
+/// When a task's agent last started or finished a command. What acts on
+/// its silence uses [`crate::silence::last_run_at`] instead.
 #[must_use]
 pub fn last_run_at(home: &Home, id: &TaskId) -> Option<String> {
     let path = home.task_dir(id).join("runs.jsonl");
     tail_of(&path.to_string_lossy())
         .lines()
         .rev()
-        .find_map(|l| match serde_json::from_str::<RunEvent>(l).ok()? {
-            RunEvent::Start { at, .. }
-            | RunEvent::End { at, .. }
-            | RunEvent::SubagentStart { at, .. }
-            | RunEvent::SubagentStop { at, .. } => Some(at),
-            RunEvent::Session { .. } => None,
+        .find_map(|l| {
+            let event = serde_json::from_str::<RunEvent>(l).ok()?;
+            event.ran_at().map(str::to_owned)
         })
 }
 
@@ -442,7 +440,8 @@ fn record_prompt(home: &Home, id: &TaskId, at: &str) -> std::io::Result<()> {
     fs::rename(&tmp, &path)
 }
 
-/// A task's latest turn end, if its agent has a stop hook.
+/// A task's latest turn end, if its agent has a stop hook. What acts on its
+/// silence uses [`crate::silence::last_turn`] instead.
 #[must_use]
 pub fn last_turn(home: &Home, id: &TaskId) -> Option<Turn> {
     serde_json::from_str(&fs::read_to_string(home.task_dir(id).join("turn.json")).ok()?).ok()
@@ -514,6 +513,20 @@ pub enum RunEvent {
     /// The agent's process started (or was resumed): every subagent of an
     /// earlier one is gone, whether or not it said it ended.
     Session { at: String },
+}
+
+impl RunEvent {
+    /// When a command or a subagent started or ended; `None` for the
+    /// agent's own start, which ran nothing.
+    pub fn ran_at(&self) -> Option<&str> {
+        match self {
+            Self::Start { at, .. }
+            | Self::End { at, .. }
+            | Self::SubagentStart { at, .. }
+            | Self::SubagentStop { at, .. } => Some(at),
+            Self::Session { .. } => None,
+        }
+    }
 }
 
 /// A command the agent launched that has not ended.

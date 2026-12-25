@@ -60,3 +60,40 @@ fn a_failed_research_tells_the_sous_chef_why() {
         typed_into_sous(&k).contains(&line).then_some(())
     });
 }
+
+#[test]
+fn a_run_whose_output_nobody_reads_still_tells_the_sous_chef() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([
+        {"when": "# Research brief", "do": [{"result": "The cache is cleared on deploy."}]},
+    ]));
+    let id = "shop-research-cache";
+    let dir = k.kr_home().join("tasks").join(id);
+    let meta = json!({
+        "id": id, "role": "commis", "repo": "local/shop", "root": k.repo, "agent": "claude",
+    });
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("meta.json"), meta.to_string()))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let at = |name: &str| dir.join(name).display().to_string();
+    let (out, exit) = (at("research.md"), at("exit.code"));
+    let repo = k.repo.display().to_string();
+    let bin = k.fakes().join("claude").display().to_string();
+    let run = [
+        "headless",
+        "claude",
+        &repo,
+        &out,
+        "# Research brief",
+        &exit,
+        &bin,
+        "research",
+    ];
+    assert_eq!(k.kitchn_unread(&run), Some(0));
+    wait_for("the run's end in the sous-chef's pane", || {
+        typed_into_sous(&k)
+            .contains(&format!("({id}) — {out}"))
+            .then_some(())
+    });
+}

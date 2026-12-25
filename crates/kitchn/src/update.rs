@@ -347,6 +347,8 @@ pub fn run(check: bool) -> Result<()> {
         ),
         (false, Origin::Release) => {}
     }
+    // The boards and the watcher are restarted after the update is printed.
+    crate::pipe::outlive_reader();
     println!("Downloading kitchn {latest} for {target}");
     let binary = fetch(&source, &asset, dir.path())?;
     replace(&exe, &binary, latest)?;

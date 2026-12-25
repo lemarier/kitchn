@@ -12,6 +12,7 @@ mod config;
 mod error;
 mod home;
 mod identity;
+mod lines;
 mod memory;
 mod pane_server;
 pub mod private;
@@ -47,6 +48,7 @@ pub use config::{
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};
 pub use identity::{CommitIdentity, SignFormat, Signing};
+pub use lines::{Lines, read as read_lines};
 pub use memory::{
     AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
     DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,
@@ -57,8 +59,8 @@ pub use pane_server::RexServer;
 pub use question::{
     AskAction, Asking, IncidentRef, Pick, Question, answer, answer_open as answer_open_questions,
     ask, ask_held, claim as claim_answer, delivered as answer_delivered, not_answered,
-    open_questions, questions, questions_checked, record as record_question,
-    record_held as record_question_held,
+    open_questions, questions, questions_checked, read as read_questions,
+    record as record_question, record_held as record_question_held,
 };
 pub use redact::{REDACTED, redact};
 pub use rex::{

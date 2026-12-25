@@ -722,6 +722,8 @@ pub(crate) fn run_agent(
 /// # Errors
 /// When the agent cannot start or its files cannot be written.
 pub fn main(run: &Run) -> Result<()> {
+    // Its end is recorded and told to the sous-chef whoever watches it.
+    crate::pipe::outlive_reader();
     agent_status(run.agent, "working", &format!("{}: working", run.label));
     println!(
         "\x1b[1m{}\x1b[0m  {}\n\x1b[2mraw output: {}\x1b[0m\n",

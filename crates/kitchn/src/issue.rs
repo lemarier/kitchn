@@ -311,17 +311,19 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
             )));
         }
     };
-    println!("{number}\t{url}");
-    say(&format!("Created #{number} in {}: {title}", repo.name));
+    // Recorded before it is printed: nobody may read that.
     if let Some(meta) = drafter.as_deref_mut() {
         let outcome = home.task_dir(&meta.id).join(Role::Drafter.output_file());
         kitchn_core::private::write(
             &outcome,
             format!("Outcome: created #{number}\nIssue: {url}\nTitle: {title}\n"),
         )
-        .with_context(|| format!("writing {}", outcome.display()))?;
-        end_creation(&home, &meta.id)?;
+        .with_context(|| format!("writing {}", outcome.display()))
+        .and_then(|()| end_creation(&home, &meta.id))
+        .with_context(|| format!("created #{number} ({url}), but it is not recorded"))?;
     }
+    println!("{number}\t{url}");
+    say(&format!("Created #{number} in {}: {title}", repo.name));
     Ok(())
 }
 
@@ -538,8 +540,10 @@ fn drafter_meta(repo: &Repo, id: &TaskId, title: &str) -> TaskMeta {
 
 /// `kitchn issue draft`: a Claude tab, an issue drafter task, drafts the
 /// body with the owner, asks for approval on the board, and creates the
-/// issue once the owner approves it.
+/// issue once the owner approves it. The tab is made ready whoever reads
+/// what this prints.
 pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
+    crate::pipe::outlive_reader();
     let title = check_title(&words.join(" "))?.to_owned();
     let home = Home::from_env()?;
     let rex = RexCli::from_env();

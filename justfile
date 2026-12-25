@@ -41,6 +41,11 @@ changelog-test:
 doc-links-test:
     python3 tests/doc_links_test.py
 
+# The script that tests agents' logins in a sandbox, with fake agents. Where
+# no sandbox can start (Linux), only what needs none runs.
+sandbox-login-test:
+    python3 tests/sandbox_login_test.py
+
 # Release step: moves changes/*.md into CHANGES.md under the workspace
 # version (or the one given) and deletes them (docs/release.md).
 changelog *version:
@@ -50,7 +55,7 @@ changelog *version:
 msrv-check:
     cargo +1.98.1 check --workspace --all-targets --locked --offline
 
-check: fmt-check lint test install-test changelog-test doc-links-test build docs msrv-check workflow-check
+check: fmt-check lint test install-test changelog-test doc-links-test sandbox-login-test build docs msrv-check workflow-check
 
 # What a change to documents only (*.md, *.mdx) needs in place of `check`:
 # the change notes, the links, and the website when it changed. `kitchn land` runs it

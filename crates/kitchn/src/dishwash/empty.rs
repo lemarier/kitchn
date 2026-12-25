@@ -641,20 +641,17 @@ fn tool(program: &Path, args: &[&str], dir: &Path) -> std::result::Result<String
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
     let deadline = Instant::now() + TOOL_LIMIT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ToolError::Unsure(format!(
-                    "{shown} ran out of time after {}s",
-                    TOOL_LIMIT.as_secs()
-                )));
-            }
-            Err(e) => return Err(ToolError::Unsure(format!("waiting for {shown}: {e}"))),
+    let status = match kitchn_core::child::wait_until(&mut child, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ToolError::Unsure(format!(
+                "{shown} ran out of time after {}s",
+                TOOL_LIMIT.as_secs()
+            )));
         }
+        Err(e) => return Err(ToolError::Unsure(format!("waiting for {shown}: {e}"))),
     };
     let out = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
     let said = String::from_utf8_lossy(&err.join().unwrap_or_default())

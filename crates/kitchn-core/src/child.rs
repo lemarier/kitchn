@@ -12,14 +12,19 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How often a running child is looked at.
-const POLL: Duration = Duration::from_millis(10);
+/// The first pause between two looks at a running child; each next one is
+/// twice as long, up to [`LONGEST_PAUSE`]. macOS stretches the sleeps of a
+/// process at utility priority, as kitchn's agents are, about eight times.
+const FIRST_PAUSE: Duration = Duration::from_micros(50);
+
+/// The longest pause between two looks at a running child.
+const LONGEST_PAUSE: Duration = Duration::from_millis(50);
 
 thread_local! {
     static CURRENT: std::cell::RefCell<Option<Scope>> = const { std::cell::RefCell::new(None) };
@@ -180,35 +185,78 @@ fn finish(
             format!("no answer within {} s", limit.as_secs_f32()),
         )
     };
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            kill(child);
-            let _ = child.wait();
-            return Err(timed_out());
-        }
-        thread::sleep(POLL);
-    };
-    // A child it left behind may hold the pipes open: the group goes too.
     let mut out = [Vec::new(), Vec::new()];
-    for _ in 0..2 {
-        let Ok((i, buf)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            kill(child);
-            return Err(timed_out());
-        };
+    // A child it left behind may hold the pipes open: the group goes too.
+    let Some(status) = wait_with(child, &rx, deadline, |(i, buf)| {
         if let Some(slot) = out.get_mut(i) {
             *slot = buf;
         }
-    }
+    })?
+    else {
+        kill(child);
+        let _ = child.wait();
+        return Err(timed_out());
+    };
     let [stdout, stderr] = out;
     Ok(Output {
         status,
         stdout,
         stderr,
     })
+}
+
+/// Waits for `child` to end until `deadline`; `None` when it still runs then.
+///
+/// # Errors
+/// When it cannot be waited for.
+pub fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    // No output to read: closed from the start.
+    let (_, rx) = mpsc::channel::<()>();
+    wait_with(child, &rx, deadline, |()| {})
+}
+
+/// Waits until `deadline` for `child` to end and for every sender of `rx`,
+/// the threads that read its output, to be gone, giving `got` what they
+/// send; `None` when either is still to come then.
+///
+/// The end of the output wakes the caller at once, and a child ends right
+/// after it. The child is collected as soon as it is seen ended, whatever
+/// still holds its output open.
+///
+/// # Errors
+/// When it cannot be waited for.
+pub fn wait_with<T>(
+    child: &mut Child,
+    rx: &mpsc::Receiver<T>,
+    deadline: Instant,
+    mut got: impl FnMut(T),
+) -> io::Result<Option<ExitStatus>> {
+    let mut pause = FIRST_PAUSE;
+    let mut closed = false;
+    loop {
+        let status = child.try_wait()?;
+        if closed && status.is_some() {
+            return Ok(status);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let now = pause.min(left);
+        pause = pause.saturating_mul(2).min(LONGEST_PAUSE);
+        if closed {
+            thread::sleep(now);
+            continue;
+        }
+        match rx.recv_timeout(now) {
+            Ok(read) => got(read),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                closed = true;
+                pause = FIRST_PAUSE;
+            }
+        }
+    }
 }
 
 /// Kills process group `group`, every process in it.
@@ -255,7 +303,7 @@ mod tests {
                 return t.trim().to_owned();
             }
             assert!(Instant::now() < deadline, "no pid in {}", path.display());
-            thread::sleep(POLL);
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -321,6 +369,48 @@ mod tests {
         let kid = read_pid(&dir.path().join("kid"));
         thread::sleep(Duration::from_millis(100));
         assert!(!alive(&kid), "its child runs on");
+    }
+
+    #[test]
+    fn a_child_that_closes_its_output_first_is_still_waited_for() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(script);
+            cmd
+        };
+        let closes = "echo out; exec >&- 2>&-";
+        let out = output(
+            &mut sh(&format!("{closes}; sleep 0.2; exit 3")),
+            Duration::from_secs(60),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((out.status.code(), &*out.stdout), (Some(3), &b"out\n"[..]));
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let pid = dir.path().join("pid");
+        let err = output(
+            &mut sh(&format!(
+                "echo $$ > '{}'; {closes}; exec sleep 30",
+                pid.display()
+            )),
+            Duration::from_millis(500),
+        )
+        .err()
+        .map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::TimedOut));
+        assert!(!alive(&read_pid(&pid)), "it runs on");
+    }
+
+    #[test]
+    fn an_ended_child_is_collected_while_its_output_is_still_open() {
+        // The one left behind lets go once the shell is over and collected:
+        // until then the shell still takes signals.
+        let script = "echo out; (while kill -0 $$ 2>/dev/null; do sleep 0.05; done) &";
+        let out = output(
+            Command::new("/bin/sh").args(["-c", script]),
+            Duration::from_secs(60),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((out.status.code(), &*out.stdout), (Some(0), &b"out\n"[..]));
     }
 
     #[test]

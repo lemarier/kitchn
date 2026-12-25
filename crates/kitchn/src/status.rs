@@ -692,6 +692,36 @@ mod tests {
     }
 
     #[test]
+    fn a_look_that_loaded_its_cook_before_its_pause_records_no_failure() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        // Rex: the pane is gone.
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 3 ;;");
+        let mut loaded = ended_inspection(&home);
+        loaded.role = kitchn_core::Role::Cook;
+        home.save(&loaded).unwrap_or_else(|e| unreachable!("{e}"));
+        home.update(&loaded.id, |m| {
+            m.extra.insert(
+                kitchn_core::PAUSED.into(),
+                serde_json::json!({"at": "2026-12-25T13:08:27Z", "why": "load"}),
+            );
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let looked = look(&home, &rex, &loaded).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(looked.state, TaskState::Blocked("paused".into()));
+        assert_eq!(
+            events(&home, &loaded.id),
+            ["state working → blocked:paused (paused, no result)"]
+        );
+
+        // Not paused: its pane gone is a failure.
+        home.save(&loaded).unwrap_or_else(|e| unreachable!("{e}"));
+        let looked = look(&home, &rex, &loaded).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(looked.state, TaskState::Failed);
+        assert_eq!(looked.seen.to_string(), "pane gone, no result");
+    }
+
+    #[test]
     fn a_failed_look_at_an_unmarked_task_is_recorded_and_noted() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));

@@ -538,11 +538,24 @@ fn without_pane(meta: &TaskMeta) -> Observation {
     }
 }
 
-/// [`observe`] with what decided the state.
+/// [`observe`] with what decided the state. A pause is recorded before its
+/// pane closes, so a failure is checked against the record as it is now:
+/// `meta` may have been loaded before the pause.
 ///
 /// # Errors
 /// When Rex refuses or answers something unexpected.
 pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observation> {
+    let seen = observe_loaded(home, meta, rex)?;
+    if seen.state != TaskState::Failed {
+        return Ok(seen);
+    }
+    // A record that cannot be read now shows no pause: the failure stands.
+    let now = home.load(&meta.id).ok();
+    Ok(now.as_ref().and_then(paused).unwrap_or(seen))
+}
+
+/// [`observe_why`] on `meta` as it was loaded.
+fn observe_loaded(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observation> {
     let seen = |state, cause, result| Observation {
         state,
         cause,

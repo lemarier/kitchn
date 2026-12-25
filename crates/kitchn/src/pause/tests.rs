@@ -168,6 +168,139 @@ fn a_cook_moved_to_another_pane_meanwhile_is_not_paused() {
     assert!(Paused::of(&after).is_none());
 }
 
+/// A pane that closes as told, then runs a state check before the pause
+/// goes on.
+struct CheckedPane<'a> {
+    home: &'a Home,
+    rex: RexCli,
+    /// The record as a check that began before the pause loaded it.
+    loaded: TaskMeta,
+    /// The close fails.
+    refuses: bool,
+    /// The pane is gone.
+    gone: Cell<bool>,
+    /// What the checks saw: on the record then, and on `loaded`.
+    saw: RefCell<Vec<String>>,
+}
+
+impl Pane for CheckedPane<'_> {
+    fn open(&self) -> Result<bool> {
+        Ok(!self.gone.get())
+    }
+    fn say(&self, _: &str) -> Result<Typed> {
+        bail!("nothing is typed into an idle cook")
+    }
+    fn close(&self, _: &HouseLock, meta: &TaskMeta) -> Result<()> {
+        if self.refuses {
+            bail!("rex refuses");
+        }
+        let now = self.home.load(&meta.id)?;
+        for m in [&now, &self.loaded] {
+            let seen = kitchn_core::observe_why(self.home, m, &self.rex)?;
+            self.saw
+                .borrow_mut()
+                .push(format!("{} ({})", seen.state, seen.cause));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_state_check_right_after_the_tab_closes_reads_paused() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path().join("kr"));
+    let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let pane = CheckedPane {
+        home: &home,
+        // Rex: that pane is gone.
+        rex: crate::test_rex::script(tmp.path(), "  *) exit 3 ;;"),
+        loaded: meta.clone(),
+        refuses: false,
+        gone: Cell::new(false),
+        saw: RefCell::default(),
+    };
+    let got = step(&home, &meta, &idle(), &pane, "load", true, &mut |_| Ok(0))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(got, Step::Paused);
+    assert_eq!(
+        pane.saw.borrow().as_slice(),
+        ["blocked:paused (paused)", "blocked:paused (paused)"]
+    );
+}
+
+#[test]
+fn a_close_rex_refuses_takes_the_pause_back() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path().join("kr"));
+    let mut meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    // Told to reach its checkpoint, and at it since.
+    meta.extra.insert(
+        PAUSE_ASKED.into(),
+        serde_json::json!(Asked {
+            at: "2026-12-21T09:59:00.000Z".into(),
+            why: "load".into(),
+            auto: true,
+            covered: false
+        }),
+    );
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    let pane = CheckedPane {
+        home: &home,
+        rex: crate::test_rex::script(tmp.path(), ""),
+        loaded: meta.clone(),
+        refuses: true,
+        gone: Cell::new(false),
+        saw: RefCell::default(),
+    };
+    let got = step(&home, &meta, &idle(), &pane, "load", true, &mut |_| Ok(0));
+    assert!(got.is_err_and(|e| e.to_string().contains("rex refuses")));
+    // As it was: the watcher's next minute tries the same pause again.
+    let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(after.extra, meta.extra);
+    assert!(kitchn_core::recent_activity(&home, &meta.id, 10).is_empty());
+}
+
+#[test]
+fn a_failed_close_that_left_the_pane_gone_is_a_pause() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let pane = CheckedPane {
+        home: &home,
+        rex: crate::test_rex::script(tmp.path(), ""),
+        loaded: meta.clone(),
+        refuses: true,
+        gone: Cell::new(false),
+        saw: RefCell::default(),
+    };
+    let got = step(&home, &meta, &idle(), &pane, "load", true, &mut |_| {
+        // Open until now; the close then fails with the pane gone.
+        pane.gone.set(true);
+        Ok(0)
+    });
+    assert_eq!(got.ok(), Some(Step::Paused));
+    let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(Paused::of(&after).is_some());
+}
+
+#[test]
+fn a_cook_another_pause_took_meanwhile_keeps_that_pause() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let stale = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let mark = serde_json::json!({"at": "2026-12-21T10:00:06Z", "why": "by hand"});
+    home.update(&stale.id, |m| {
+        m.extra.insert(PAUSED.into(), mark.clone());
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    let pane = FakePane::new(true);
+    let got = step(&home, &stale, &idle(), &pane, "load", true, &mut |_| Ok(0));
+    assert!(matches!(got, Ok(Step::Refused(w)) if w.contains("paused already")));
+    assert!(!pane.closed.get());
+    let after = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(after.extra.get(PAUSED), Some(&mark));
+}
+
 #[test]
 fn a_cook_mid_turn_is_told_to_checkpoint_and_paused_once_that_turn_ends() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));

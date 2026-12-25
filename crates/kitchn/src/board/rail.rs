@@ -1526,6 +1526,9 @@ fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
             Vec::new(),
             room,
         )),
+        Some(Waiting::Job) => {
+            lines.push(row("", vec![Span::from(r.stage.clone())], Vec::new(), room));
+        }
         Some(Waiting::Unreadable) => lines.push(row(
             "",
             vec![Span::from("branch unreadable").fg(BAD)],

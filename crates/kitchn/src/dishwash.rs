@@ -26,9 +26,12 @@
 //! worktree is in the run and finished, one of them (the cook, else the first)
 //! owns the decision: the others are released and the owner is judged as the
 //! worktree's last user, so the worktree is either moved or keeps an open
-//! owner. A released task whose worktree still exists and no open task uses is
-//! judged again, so such a worktree is never left behind. Any task folder or
-//! worktree path that cannot be read keeps every worktree.
+//! owner. A run given task ids also takes the inspections of those tasks that
+//! are in their worktree, and leaves them alone when their task stays; a
+//! running one keeps the worktree. A released task whose worktree still
+//! exists and no open task uses is judged again, so such a worktree is never
+//! left behind. Any task folder or worktree path that cannot be read keeps
+//! every worktree.
 //!
 //! The preview writes nothing in kitchn's home: it reads worker output where
 //! it is. In each repository it only fetches the objects of origin's tips,
@@ -1668,8 +1671,31 @@ fn select(home: &Home, ids: &[String]) -> Result<(Vec<TaskMeta>, Inventory)> {
     Ok((tasks, inventory))
 }
 
+/// The open inspections of `tasks`, in their worktree, that `tasks` lacks.
+fn inspections_of(tasks: &[TaskMeta], inventory: &Inventory) -> Vec<TaskMeta> {
+    let inspects = |i: &TaskMeta, t: &TaskMeta| {
+        i.subject.as_ref() == Some(&t.id)
+            && i.worktree
+                .as_deref()
+                .zip(t.worktree.as_deref())
+                .is_some_and(|(a, b)| inventory.same_or_unsure(a, b))
+    };
+    inventory
+        .open
+        .iter()
+        .filter(|i| {
+            i.is_open()
+                && i.role == Role::Inspector
+                && !tasks.iter().any(|t| t.id == i.id)
+                && tasks.iter().any(|t| inspects(i, t))
+        })
+        .cloned()
+        .collect()
+}
+
 /// `kitchn dishwash [--confirm] [ids…]`: previews, or with `confirm` does,
-/// the release of the listed tasks (default: every open one).
+/// the release of the listed tasks and their inspections (default: every
+/// open one).
 pub fn run(confirm: bool, ids: &[String]) -> Result<()> {
     let cow = std::env::var_os("KR_NO_COW").is_none_or(|v| v.is_empty()) && on_path("git-cow");
     let home = Home::from_env()?;
@@ -1767,13 +1793,14 @@ pub enum Washed {
         /// What its release does.
         plan: Plan,
     },
-    /// Released; its worktree moved to this path in the trash, if it had one
-    /// to move.
+    /// Released, as planned.
     Released {
         /// The task.
         meta: TaskMeta,
-        /// Where the worktree went.
+        /// Where its worktree went in the trash, if it had one to move.
         trash: Option<PathBuf>,
+        /// The task its worktree was left to, if one uses it.
+        with: Option<TaskId>,
     },
 }
 
@@ -1809,8 +1836,12 @@ enum Section {
 
 impl Washed {
     /// Its section, what happens to its worktree or why it stays, and how
-    /// that reads.
-    fn shown(&self, look: &crate::human::Look) -> (Section, String, crate::human::Tone) {
+    /// that reads, in a run that decided `all`.
+    fn shown(
+        &self,
+        look: &crate::human::Look,
+        all: &[Self],
+    ) -> (Section, String, crate::human::Tone) {
         use crate::human::Tone;
         match self {
             Self::WouldRelease {
@@ -1820,11 +1851,18 @@ impl Washed {
             Self::WouldRelease {
                 plan: Plan::ReleaseShared { with },
                 ..
-            } => (
-                Section::Release,
-                format!("worktree stays: {with} uses it"),
-                Tone::Dim,
-            ),
+            }
+            | Self::Released {
+                with: Some(with), ..
+            } => {
+                let moves = all.iter().any(|w| w.meta().id == *with && w.moves());
+                let what = if moves {
+                    format!("worktree moves with {with}")
+                } else {
+                    format!("worktree stays: {with} uses it")
+                };
+                (Section::Release, what, Tone::Dim)
+            }
             Self::WouldRelease { .. } | Self::Released { trash: None, .. } => {
                 (Section::Release, "no worktree to move".into(), Tone::Dim)
             }
@@ -1866,7 +1904,12 @@ fn render(
     if washed.is_empty() {
         return "Nothing open to wash.\n".into();
     }
-    let count = |section| washed.iter().filter(|w| w.shown(look).0 == section).count();
+    let count = |section| {
+        washed
+            .iter()
+            .filter(|w| w.shown(look, washed).0 == section)
+            .count()
+    };
     let (released, kept, before) = (
         count(Section::Release),
         count(Section::Keep),
@@ -1897,7 +1940,7 @@ fn render(
     for (section, heading) in headings {
         let mut table = Table::with_flex(1);
         for w in washed {
-            let (at, what, tone) = w.shown(look);
+            let (at, what, tone) = w.shown(look, washed);
             if at == section {
                 table.row(vec![
                     Cell::new(w.meta().id.as_str()),
@@ -1965,9 +2008,15 @@ fn run_in(
             inventory.unreadable.join("\n")
         );
     }
+    let inspections = if ids.is_empty() {
+        Vec::new()
+    } else {
+        inspections_of(&tasks, &inventory)
+    };
+    let added: Vec<TaskId> = inspections.iter().map(|i| i.id.clone()).collect();
     let mut washed = Vec::with_capacity(tasks.len());
     let mut judged = Vec::with_capacity(tasks.len());
-    for meta in tasks {
+    for meta in tasks.into_iter().chain(inspections) {
         if let Some(at) = meta.released_at.clone()
             && !meta
                 .worktree
@@ -2001,7 +2050,21 @@ fn run_in(
             }),
         }
     }
-    for (meta, plan) in plan_batch(&judged, &inventory) {
+    let plans = plan_batch(&judged, &inventory);
+    let going: Vec<TaskId> = plans
+        .iter()
+        .filter(|(_, plan)| !matches!(plan, Plan::Keep(_)))
+        .map(|(m, _)| m.id.clone())
+        .collect();
+    // An inspection nobody named goes only with its task.
+    let left_alone = |m: &TaskMeta| {
+        added.contains(&m.id) && !m.subject.as_ref().is_some_and(|s| going.contains(s))
+    };
+    washed.retain(|w: &Washed| !left_alone(w.meta()));
+    for (meta, plan) in plans {
+        if left_alone(&meta) {
+            continue;
+        }
         if let Plan::Keep(why) = plan {
             washed.push(Washed::Kept { meta, why });
             continue;
@@ -2018,7 +2081,11 @@ fn run_in(
                 if meta.role == Role::Cook {
                     refresh_next(&meta.root);
                 }
-                washed.push(Washed::Released { meta, trash });
+                let with = match plan {
+                    Plan::ReleaseShared { with } => Some(with),
+                    Plan::Release { .. } | Plan::Keep(_) => None,
+                };
+                washed.push(Washed::Released { meta, trash, with });
             }
         }
     }
@@ -3271,19 +3338,158 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_inspection_left_with_the_worktree_goes_by_its_cooks_pull_request() {
-        let (k, host) = squashed(ChangeState::Merged);
+    /// [`Kitchen::inspection`] of `r-c1`, as `kitchn inspect` records it.
+    fn inspected(k: &Kitchen) -> TaskMeta {
         let mut insp = k.inspection();
         insp.subject = Some(task_id("r-c1"));
         k.home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(wash(&k, &host, &["r-c1"]), "released r-c1\n");
-        assert!(k.wt.is_dir(), "its inspection still uses it");
+        insp
+    }
+
+    /// The cook released by an earlier run while its inspection ran, which
+    /// has finished since.
+    fn released_before_its_inspection(k: &Kitchen, host: &CodeHost) {
+        let insp = inspected(k);
+        let code = k.home.task_dir(&insp.id).join("exit.code");
+        fs::remove_file(&code).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
-            wash(&k, &host, &["r-c1-inspect-1"]),
-            "released r-c1-inspect-1\n"
+            wash(k, host, &["r-c1"]),
+            "released r-c1\nkeep    r-c1-inspect-1: worker is working\n"
+        );
+        fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(k.wt.is_dir(), "its running inspection uses it");
+        assert_eq!(pinned(k), None);
+    }
+
+    #[test]
+    fn releasing_a_cook_releases_its_finished_inspection_and_moves_the_worktree() {
+        let (k, host) = squashed(ChangeState::Merged);
+        let own = head(&k.wt);
+        inspected(&k);
+        let rex = fake_rex(&k.dir, 0, 0);
+        assert_eq!(
+            run_in(&k.home, &rex, false, &["r-c1".into()], false, &|_| host
+                .clone())
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .iter()
+            .map(Washed::ledger)
+            .collect::<Vec<_>>(),
+            [
+                "release r-c1-inspect-1 (worktree stays: r-c1 uses it)".to_owned(),
+                format!("release r-c1: {}", k.wt.display()),
+            ]
+        );
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "released r-c1-inspect-1\nreleased r-c1\n"
         );
         assert!(!k.wt.exists());
+        assert_eq!(pinned(&k), Some(own));
+        assert!(!k.load("r-c1-inspect-1").is_open());
+    }
+
+    #[test]
+    fn a_cook_that_stays_keeps_its_finished_inspection() {
+        let (k, host) = squashed(ChangeState::Merged);
+        inspected(&k);
+        fs::write(k.wt.join("new.txt"), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: worktree has uncommitted or untracked changes\n"
+        );
+        fs::remove_file(k.wt.join("new.txt")).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut cook = k.load("r-c1");
+        cook.extra
+            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        k.home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: protected until you decide on it\n"
+        );
+        assert!(k.load("r-c1-inspect-1").is_open() && k.wt.is_dir());
+    }
+
+    #[test]
+    fn a_cook_whose_pane_would_not_close_is_finished_by_a_later_run() {
+        let (k, host) = squashed(ChangeState::Merged);
+        inspected(&k);
+        // Rex closes the inspection's pane and refuses the cook's.
+        let rex = fake_rex(&k.dir, 0, 0);
+        let bin = k.dir.join("rex");
+        let script = fs::read_to_string(&bin).unwrap_or_else(|e| unreachable!("{e}"));
+        let refuses = script.replace(
+            "  'block close'*)",
+            "  'block close'*block:1*) exit 1 ;;\n  'block close'*)",
+        );
+        assert_ne!(refuses, script);
+        crate::test_exe::write(&bin, &refuses);
+        let washed = run_in(&k.home, &rex, true, &["r-c1".into()], false, &|_| {
+            host.clone()
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            matches!(
+                washed.as_slice(),
+                [Washed::Released { meta: insp, trash: None, .. }, Washed::Kept { meta: cook, why: Keep::Rex(_) }]
+                    if insp.role == Role::Inspector && cook.role == Role::Cook
+            ),
+            "{washed:?}"
+        );
+        assert!(k.load("r-c1").is_open() && k.wt.is_dir());
+        assert_eq!(wash(&k, &host, &["r-c1"]), "released r-c1\n");
+        assert!(!k.wt.exists());
+    }
+
+    #[test]
+    fn an_inspection_in_another_worktree_is_not_released_with_the_cook() {
+        let (k, host) = squashed(ChangeState::Merged);
+        let mut insp = inspected(&k);
+        insp.worktree = Some(k.root.clone());
+        k.home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(wash(&k, &host, &["r-c1"]), "released r-c1\n");
+        assert!(k.load("r-c1-inspect-1").is_open());
+    }
+
+    #[test]
+    fn a_worktree_an_earlier_release_left_is_moved_by_a_later_run() {
+        for (ids, released) in [
+            (&[][..], "released r-c1-inspect-1\n"),
+            (&["r-c1"][..], "released r-c1-inspect-1\nreleased r-c1\n"),
+            (&["r-c1-inspect-1"][..], "released r-c1-inspect-1\n"),
+        ] {
+            let (k, host) = squashed(ChangeState::Merged);
+            released_before_its_inspection(&k, &host);
+            assert_eq!(wash(&k, &host, ids), released, "{ids:?}");
+            assert!(!k.wt.exists(), "{ids:?}");
+            assert!(pinned(&k).is_some(), "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_result_names_what_uses_a_worktree_that_stays() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/Users/dana");
+        let (k, host) = squashed(ChangeState::Merged);
+        let insp = inspected(&k);
+        let code = k.home.task_dir(&insp.id).join("exit.code");
+        fs::remove_file(&code).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = fake_rex(&k.dir, 0, 0);
+        let shown = || {
+            let ids = ["r-c1".to_owned()];
+            let washed = run_in(&k.home, &rex, true, &ids, false, &|_| host.clone())
+                .unwrap_or_else(|e| unreachable!("{e:#}"));
+            render(&look, &washed, true, Path::new(TRASH), &ids)
+        };
+        let text = shown();
+        assert!(
+            text.contains("worktree stays: r-c1-inspect-1 uses it"),
+            "{text}"
+        );
+        assert!(!text.contains("no worktree to move"), "{text}");
+        // Once it moves, nothing says that it stays.
+        fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let text = shown();
+        assert!(text.contains("worktree moves with r-c1"), "{text}");
+        assert!(!text.contains("worktree stays"), "{text}");
     }
 
     #[test]
@@ -3310,6 +3516,7 @@ mod tests {
             Washed::Released {
                 meta: m("r-c3"),
                 trash: None,
+                with: None,
             },
         ]);
         assert_eq!(
@@ -4704,10 +4911,12 @@ mod tests {
             Washed::Released {
                 meta: washed_meta("shop-i29", Some(29)),
                 trash: Some(format!("{TRASH}/shop-i29").into()),
+                with: None,
             },
             Washed::Released {
                 meta: washed_meta("shop-i30", Some(30)),
                 trash: None,
+                with: None,
             },
         ];
         assert_eq!(

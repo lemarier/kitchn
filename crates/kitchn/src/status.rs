@@ -437,14 +437,20 @@ fn count(lane: Lane, n: usize) -> String {
     }
 }
 
-/// Where a task stands: what its finished branch is ready for, its pull
-/// request in review, else its state.
+/// Where a task stands: the job of its own it waits for, what its finished
+/// branch is ready for, its pull request in review, else its state.
 fn stands(r: &Row) -> String {
     let in_review = r.lane == Lane::Settled
         && r.state == TaskState::Done
         && r.meta.role == kitchn_core::Role::Cook
         && r.meta.pr.is_some()
         && !crate::lane::record_settles(&r.meta);
+    let waits = (r.lane == Lane::Working && r.state == TaskState::Done)
+        .then(|| crate::ready::waits(&r.meta))
+        .flatten();
+    if let Some(pending) = waits {
+        return pending.to_string();
+    }
     match r.ready {
         Some(ready) => ready.to_string(),
         None if in_review => "in review".into(),
@@ -962,6 +968,15 @@ mod tests {
             );
         }
         assert!(!text.contains("working"), "{text}");
+        // Its own job runs: it is at work, and says on what.
+        let mut held = row("shop-i7", Some(7), TaskState::Done, NOW);
+        held.lane = Lane::Working;
+        held.meta.extra.insert(
+            crate::ready::READY_WAITS.into(),
+            serde_json::json!({"kind": "job", "id": 3, "name": "check"}),
+        );
+        let text = render(&look, &[held], &[], List::default());
+        assert!(text.contains("waits for its job 3 (check)"), "{text}");
     }
 
     #[test]

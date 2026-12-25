@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -410,6 +411,10 @@ fn pane_runs(rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
     }
 }
 
+/// How long `kitchn plan waiting` waits for Rex about one plan: the palette
+/// gives the whole list 20 seconds.
+const PANE_BUDGET: Duration = Duration::from_secs(5);
+
 /// A plan the owner can ask about from the palette.
 #[derive(Debug, Serialize)]
 struct Waiting {
@@ -418,33 +423,61 @@ struct Waiting {
     repo: String,
 }
 
-/// `kitchn plan waiting`: the plans whose gardener runs and that have no
-/// outcome yet, as JSON, for the palette to offer.
-pub fn run_waiting() -> Result<()> {
-    let home = Home::from_env()?;
-    let rex = RexCli::from_env();
-    // Any task that cannot be read may be a waiting plan: an error, never
-    // an empty list.
+/// What `kitchn plan waiting` prints.
+#[derive(Debug, Default, Serialize)]
+struct Offered {
+    /// The plans that can take an approval.
+    plans: Vec<Waiting>,
+    /// Why each of the others that may wait could not be told.
+    unknown: Vec<String>,
+}
+
+/// The open plans that can take an approval, `runs` telling whether a
+/// gardener's pane does. It is asked only about a plan nothing else rules
+/// out. A plan or a record that cannot be read is named with the rest.
+///
+/// # Errors
+/// When the tasks cannot be listed, or no plan is known to wait and some are
+/// unknown: never an empty list then.
+fn offered(home: &Home, runs: impl Fn(&TaskMeta) -> Result<bool>) -> Result<Offered> {
     let (tasks, unreadable) = home.open_tasks()?;
-    if let Some(e) = unreadable.first() {
-        bail!(
-            "{} task record(s) cannot be read, so the waiting plans are unknown: {e}",
-            unreadable.len()
-        );
-    }
-    let mut waiting = Vec::new();
+    let mut offered = Offered {
+        // Any of them may be a waiting plan.
+        unknown: unreadable.iter().map(ToString::to_string).collect(),
+        ..Offered::default()
+    };
     for meta in tasks.iter().filter(|m| m.role == Role::Gardener) {
-        let plan = Plan::load(&home, meta.id.as_str())
-            .with_context(|| format!("reading the plan {}", meta.id))?;
-        if plan.not_askable(pane_runs(&rex, &plan.meta)?).is_none() {
-            waiting.push(Waiting {
+        let look = || -> Result<Option<Waiting>> {
+            let plan = Plan::load(home, meta.id.as_str())
+                .with_context(|| format!("reading the plan {}", meta.id))?;
+            let waits = plan.not_askable(true).is_none() && runs(&plan.meta)?;
+            Ok(waits.then(|| Waiting {
                 id: plan.meta.id.to_string(),
                 goal: plan.meta.extra_str("goal").unwrap_or_default(),
                 repo: plan.meta.repo.clone(),
-            });
+            }))
+        };
+        match look() {
+            Ok(waiting) => offered.plans.extend(waiting),
+            Err(e) => offered.unknown.push(format!("{e:#}")),
         }
     }
-    println!("{}", serde_json::to_string(&waiting)?);
+    if offered.plans.is_empty() && !offered.unknown.is_empty() {
+        bail!(
+            "the waiting plans are unknown: {}",
+            offered.unknown.join("; ")
+        );
+    }
+    Ok(offered)
+}
+
+/// `kitchn plan waiting`: the plans whose gardener runs and that have no
+/// outcome yet, and those it cannot tell of, as JSON, for the palette.
+pub fn run_waiting() -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let offered = offered(&home, |meta| pane_runs(&rex.within(PANE_BUDGET), meta))?;
+    println!("{}", serde_json::to_string(&offered)?);
     Ok(())
 }
 
@@ -1064,6 +1097,80 @@ mod tests {
             tdir: "/h/tasks/app-plan-export".into(),
             pdir: "/w/.kr-plan".into(),
         }
+    }
+
+    /// Records the open plan `id` with a worktree, settled when `outcome`.
+    fn recorded(home: &Home, id: &str, outcome: bool) {
+        let wt = home.root().join("wt").join(id);
+        let pdir = wt.join(PLAN_DIR);
+        fs::create_dir_all(&pdir).unwrap_or_else(|e| unreachable!("{e}"));
+        if outcome {
+            fs::write(pdir.join("outcome.md"), "Outcome: declined\n")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": id, "role": "gardener", "repo": "acme/app", "root": "/r/app",
+            "agent": "claude", "worktree": wt, "goal": "Export"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// The panes: `app-plan-far`'s server does not answer, `app-plan-shut`'s
+    /// is closed, a settled plan's is never asked about, the others run.
+    fn panes(meta: &TaskMeta) -> Result<bool> {
+        match meta.id.as_str() {
+            "app-plan-far" => bail!("cannot tell whether app-plan-far's pane runs"),
+            "app-plan-settled" => unreachable!("asked about a settled plan's pane"),
+            id => Ok(id != "app-plan-shut"),
+        }
+    }
+
+    #[test]
+    fn a_plan_on_a_silent_server_is_named_beside_those_offered() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        recorded(&home, "app-plan-far", false);
+        recorded(&home, "app-plan-near", false);
+        recorded(&home, "app-plan-settled", true);
+        recorded(&home, "app-plan-shut", false);
+        let bad = home.root().join("tasks/app-plan-torn");
+        fs::create_dir_all(&bad).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(bad.join("meta.json"), "{ torn").unwrap_or_else(|e| unreachable!("{e}"));
+        let got = offered(&home, panes).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let ids: Vec<&str> = got.plans.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["app-plan-near"]);
+        assert_eq!(got.unknown.len(), 2, "{:?}", got.unknown);
+        for id in ["app-plan-torn", "app-plan-far"] {
+            assert!(
+                got.unknown.iter().any(|w| w.contains(id)),
+                "{:?}",
+                got.unknown
+            );
+        }
+    }
+
+    #[test]
+    fn no_plan_is_said_only_when_every_plan_is_known() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let none = |home: &Home| {
+            let got = offered(home, panes).unwrap_or_else(|e| unreachable!("{e:#}"));
+            got.plans.is_empty() && got.unknown.is_empty()
+        };
+        assert!(none(&home), "no task at all");
+        // A settled plan needs no look at its pane.
+        recorded(&home, "app-plan-settled", true);
+        recorded(&home, "app-plan-shut", false);
+        assert!(none(&home));
+        recorded(&home, "app-plan-far", false);
+        let Err(e) = offered(&home, panes) else {
+            unreachable!("an unknown plan read as none")
+        };
+        assert!(
+            e.to_string().contains("cannot tell whether app-plan-far"),
+            "{e:#}"
+        );
     }
 
     #[test]

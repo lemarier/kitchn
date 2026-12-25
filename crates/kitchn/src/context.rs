@@ -508,8 +508,7 @@ fn showing(
                 c.accepted_at,
                 run.behind
                     .filter(|b| *b > 0)
-                    .map(|b| format!("; {b} commits old"))
-                    .unwrap_or_default()
+                    .map_or_default(|b| format!("; {b} commits old"))
             ));
             out.push(String::new());
             out.push(c.draft.text.clone());
@@ -525,7 +524,7 @@ fn showing(
             d.commit,
             d.text.len()
         ));
-        let old = accepted.map(|c| c.draft.text.as_str()).unwrap_or_default();
+        let old = accepted.map_or_default(|c| c.draft.text.as_str());
         out.extend(line_diff(old, &d.text).iter().map(ToString::to_string));
         out.push(format!(
             "accept: kitchn context accept {key} · reject: kitchn context reject {key} --why \"<reason>\"",
@@ -742,8 +741,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         let err = decider(&Caller::Worker(Box::new(meta)))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("shop-7 cannot start or decide"), "{err}");
         assert_eq!(decider(&Caller::Owner).ok(), Some("owner"));
         assert_eq!(

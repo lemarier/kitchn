@@ -333,7 +333,10 @@ fn a_close_rex_refuses_takes_the_pause_back() {
     // As it was: the watcher's next minute tries the same pause again.
     let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(after.extra, meta.extra);
-    assert!(kitchn_core::recent_activity(&home, &meta.id, 10).is_empty());
+    assert_eq!(
+        kitchn_core::recent_activity(&home, &meta.id, 10),
+        [] as [kitchn_core::Activity; 0]
+    );
 }
 
 #[test]

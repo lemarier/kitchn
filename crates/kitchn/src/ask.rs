@@ -1667,7 +1667,7 @@ mod tests {
         assert!(relay(None).is_ok());
         let none = relay(None).map_err(|e| e.to_string());
         assert_eq!(none, Err("eu-sous has no open question".to_owned()));
-        assert!(typed(tmp.path()).is_empty());
+        assert_eq!(typed(tmp.path()), [] as [String; 0]);
     }
 
     /// A house with the `eu` sous-chef and a gardener of `eu` whose
@@ -1712,8 +1712,7 @@ mod tests {
         let send = |only, by, caller| answer_in(&home, &rex, id, only, "do all of it", by, caller);
         let refused = |r: Result<()>| {
             r.err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default()
+                .map_or_default(|e| format!("{e:#}"))
                 .contains("only the owner answers Q2")
         };
         // Named: the sous-chef within its authority, the worker itself as
@@ -1721,8 +1720,7 @@ mod tests {
         assert!(refused(send(Some(2), AnswerBy::SousChef, Some("eu-sous"))));
         let itself = send(Some(2), AnswerBy::Owner, Some(id))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(itself.contains("is a worker: only the owner"), "{itself}");
         // On any question of its own, not only the gated one.
         let ordinary = send(Some(1), AnswerBy::Owner, Some(id));
@@ -1731,8 +1729,7 @@ mod tests {
         // the approval is looked at.
         let stranger = send(Some(2), AnswerBy::OwnerInChat, Some("fr-sous"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(stranger.contains("is no task kitchn knows"), "{stranger}");
         assert!(typed(tmp.path()).is_empty(), "nothing typed");
         let open = |n: u32| {
@@ -1747,8 +1744,7 @@ mod tests {
         // the owner's.
         let unnamed = send(None, AnswerBy::Owner, Some("eu-board"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(unnamed.contains("naming it (--q 2)"), "{unnamed}");
         assert!(open(2));
         // The owner, from the board, naming it.
@@ -1783,8 +1779,7 @@ mod tests {
                 caller,
             )
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
             assert!(e.contains("cannot tell whether"), "{e}");
         }
         assert!(typed(tmp.path()).is_empty(), "nothing typed");
@@ -1856,7 +1851,7 @@ mod tests {
             .map(|q| q.n)
             .collect();
         assert_eq!(open, [2], "the approval is left to a numbered answer");
-        let again = relay().err().map(|e| e.to_string()).unwrap_or_default();
+        let again = relay().err().map_or_default(|e| e.to_string());
         assert!(again.contains("naming it (--q 2)"), "{again}");
     }
 
@@ -1925,7 +1920,7 @@ mod tests {
         // A numbered relay settles one; then the other is the one left.
         assert!(answer_in(&home, &rex, "eu-sous", Some(1), "yes", by, Some("eu-sous")).is_ok());
         assert!(relay().is_ok());
-        assert!(open().is_empty());
+        assert_eq!(open(), [] as [u32; 0]);
         let answers: Vec<Option<String>> = kitchn_core::questions(&home, &id)
             .into_iter()
             .map(|q| q.answer)
@@ -2017,7 +2012,7 @@ mod tests {
         text.push_str("{\"n\": 3, \"text\": \n");
         std::fs::write(&file, &text).unwrap_or_else(|e| unreachable!("{e}"));
         let refused = answer_in(&home, &rex, "eu-sous", None, "yes", by, Some("eu-sous"));
-        let refused = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        let refused = refused.err().map_or_default(|e| e.to_string());
         assert!(
             refused.starts_with(&format!("task record {} is not valid", file.display())),
             "{refused}"
@@ -2027,7 +2022,7 @@ mod tests {
             Some(text),
             "the record is left as it was"
         );
-        assert!(typed(tmp.path()).is_empty());
+        assert_eq!(typed(tmp.path()), [] as [String; 0]);
     }
 
     #[test]
@@ -2175,7 +2170,7 @@ mod tests {
                 .iter()
                 .all(kitchn_core::Question::is_open)
         );
-        assert!(typed(tmp.path()).is_empty());
+        assert_eq!(typed(tmp.path()), [] as [String; 0]);
     }
 
     #[test]
@@ -2277,8 +2272,7 @@ mod tests {
             home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
             let why = tell_in(&home, &rex, "r-h1", "look at the tests")
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+                .map_or_default(|e| e.to_string());
             assert!(
                 why.starts_with(&format!("r-h1 is a headless {role} run"))
                     && why.contains("nothing was sent")

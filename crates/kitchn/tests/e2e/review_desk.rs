@@ -189,7 +189,7 @@ fn a_review_is_posted_once_and_only_on_the_owner_s_yes() {
     );
     let sent = posts(&k);
     assert_eq!(sent.len(), 1, "{sent:#?}");
-    let review = sent.first().map(|p| p["input"].clone()).unwrap_or_default();
+    let review = sent.first().map_or_default(|p| p["input"].clone());
     assert_eq!(review["commit_id"], head.as_str());
     assert_eq!(review["event"], "REQUEST_CHANGES");
     assert_eq!(
@@ -467,7 +467,7 @@ fn a_relayed_no_closes_a_post_question_and_the_owner_s_no_reaches_the_sous_chef(
     k.sous_ready("shop");
     reviewed_604(&k);
     let sous_pane = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let input = || k.pane(&sous_pane).map(|p| p.input()).unwrap_or_default();
+    let input = || k.pane(&sous_pane).map_or_default(|p| p.input());
 
     k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
     k.kitchn_under(
@@ -496,7 +496,7 @@ fn a_relayed_no_closes_a_post_question_and_the_owner_s_no_reaches_the_sous_chef(
             .contains("(Q2): don't post | not posted: the review of #604 stays here")
             .then_some(())
     });
-    assert!(posts(&k).is_empty());
+    assert_eq!(posts(&k), [] as [Value; 0]);
     let last = k.answers_given("shop-sous").pop().unwrap_or_default();
     assert_eq!(last["channel"], "command");
     assert!(last["from"].is_null(), "{last}");
@@ -523,10 +523,7 @@ fn a_post_whose_answer_is_lost_is_found_on_the_pull_request_not_sent_again() {
     );
     let sent = posts(&k);
     assert_eq!(sent.len(), 1, "{sent:#?}");
-    let body = sent
-        .first()
-        .map(|p| p["input"]["body"].clone())
-        .unwrap_or_default();
+    let body = sent.first().map_or_default(|p| p["input"]["body"].clone());
     assert!(
         body.as_str()
             .is_some_and(|b| b.ends_with(&format!("<!-- kitchn-review {id} -->"))),
@@ -561,7 +558,7 @@ fn a_post_not_found_is_marked_uncertain_and_asked_again_with_what_kitchn_saw() {
         "{}",
         run.stderr
     );
-    assert!(posts(&k).is_empty());
+    assert_eq!(posts(&k), [] as [Value; 0]);
     let task = k.task(&id);
     assert!(
         task["post_uncertain"]

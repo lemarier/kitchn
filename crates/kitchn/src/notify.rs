@@ -162,7 +162,7 @@ pub fn post(rex: &RexCli, block: Option<&BlockId>, notice: &Notice) -> Posted {
         Ok(()) => Posted::Osascript(why),
         Err(e) => Posted::Nowhere(format!(
             "{}osascript: {e:#}",
-            why.map(|w| format!("{w}; ")).unwrap_or_default()
+            why.map_or_default(|w| format!("{w}; "))
         )),
     }
 }
@@ -427,6 +427,6 @@ mod tests {
         let Err(e) = through_rex(&rex, &b, &Notice::new("t", "b")) else {
             unreachable!("a refused pane took the notice");
         };
-        assert!(!format!("{e:#}").is_empty());
+        assert_ne!(format!("{e:#}"), "");
     }
 }

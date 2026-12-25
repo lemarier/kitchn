@@ -310,7 +310,7 @@ mod tests {
             }
         });
         // Some may have replaced others; what is there is whole.
-        assert!(!runs(&home, &inputs().tree).is_empty());
+        assert_ne!(runs(&home, &inputs().tree), [] as [CheckRun; 0]);
         let left = fs::read_dir(tmp.path().join("checks"))
             .unwrap_or_else(|e| unreachable!("{e}"))
             .count();

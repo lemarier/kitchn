@@ -15,7 +15,7 @@ const CARD: &str = include_str!("../fixtures/screens/claude-announcement.txt");
 
 /// What was typed into the pane `block`.
 fn typed(k: &Kitchen, block: &str) -> String {
-    k.pane(block).map(|p| p.input()).unwrap_or_default()
+    k.pane(block).map_or_default(|p| p.input())
 }
 
 /// Waits until `block`'s screen shows `text`.

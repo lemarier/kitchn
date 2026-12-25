@@ -339,7 +339,7 @@ pub(crate) fn render_brief(
         "cook.md",
         &CookBrief {
             subagent_cap: crate::launch::subagent_cap(home, wt, kitchn_core::RunRole::Cook),
-            owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
+            owner: Config::load(home).map_or_default(|c| c.owner),
             process_alert_minutes: Config::load(home).map_or(30, |c| c.process_alert_minutes),
             local_check_minutes: Config::load(home)
                 .map_or(15, |c| c.for_project(&repo.project).local_check_minutes),
@@ -369,9 +369,7 @@ pub(crate) fn render_brief(
             issue_url: issue.url.clone(),
             issue_body: issue.body.clone(),
             host: repo.host.kind().to_owned(),
-            skills: Config::load(home)
-                .map(|c| c.for_project(&repo.project).skills)
-                .unwrap_or_default(),
+            skills: Config::load(home).map_or_default(|c| c.for_project(&repo.project).skills),
             adopted,
         },
         &memory,
@@ -447,12 +445,10 @@ fn reserve(home: &Home, rex: &impl Rex, plan: &Plan<'_>) -> Result<TaskMeta> {
     let base_key = plan.order.key();
     let worktrees = home.root().join("worktrees").join(&repo.name);
     let _lock = home.lock()?;
-    let folders: Vec<String> = fs::read_dir(&worktrees)
-        .map(|d| {
-            d.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let folders: Vec<String> = fs::read_dir(&worktrees).map_or_default(|d| {
+        d.filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect()
+    });
     // Local branches and origin's, as last fetched.
     let refs = repo.git(&[
         "for-each-ref",
@@ -811,17 +807,14 @@ mod tests {
         assert_eq!(dir.as_deref(), Some(std::ffi::OsStr::new("api")));
         assert_eq!(order, Order::Issue(3));
         // A part of a name is refused, not matched to the one it fits.
-        let err = pick("tools")
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let err = pick("tools").err().map_or_default(|e| e.to_string());
         assert!(
             err.starts_with("no repository tools in this workspace"),
             "{err}"
         );
         // Once api is gone, --repo api does not fall through to api-tools.
         fs::remove_dir_all(tmp.path().join("api")).unwrap_or_else(|e| unreachable!("{e}"));
-        let err = pick("api").err().map(|e| e.to_string()).unwrap_or_default();
+        let err = pick("api").err().map_or_default(|e| e.to_string());
         assert_eq!(
             err,
             "no repository api in this workspace; --repo takes one of api-tools"
@@ -960,7 +953,7 @@ mod tests {
             "fix-login-0",
         ];
         assert_eq!(attempts_in("fix-login", names), [1, 4]);
-        assert!(attempts_in("fix-login", []).is_empty());
+        assert_eq!(attempts_in("fix-login", []), [] as [u32; 0]);
     }
 
     #[test]

@@ -143,9 +143,7 @@ struct LastUsage {
 /// Every `rollout-*.jsonl` under `sessions/YYYY/MM/DD/`.
 fn rollouts(sessions: &Path) -> Vec<PathBuf> {
     let children = |dir: &Path| -> Vec<PathBuf> {
-        fs::read_dir(dir)
-            .map(|it| it.filter_map(Result::ok).map(|e| e.path()).collect())
-            .unwrap_or_default()
+        fs::read_dir(dir).map_or_default(|it| it.filter_map(Result::ok).map(|e| e.path()).collect())
     };
     children(sessions)
         .iter()
@@ -203,14 +201,13 @@ fn first_message(lines: &str) -> Option<String> {
             is_message.then(|| {
                 item.get("content")
                     .and_then(serde_json::Value::as_array)
-                    .map(|parts| {
+                    .map_or_default(|parts| {
                         parts
                             .iter()
                             .filter_map(|p| p.get("text")?.as_str())
                             .collect::<Vec<_>>()
                             .join("\n")
                     })
-                    .unwrap_or_default()
             })
         })
 }

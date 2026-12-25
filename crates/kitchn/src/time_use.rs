@@ -175,8 +175,7 @@ fn tail(path: &Path) -> String {
         return text;
     }
     text.split_once('\n')
-        .map(|(_, rest)| rest.to_owned())
-        .unwrap_or_default()
+        .map_or_default(|(_, rest)| rest.to_owned())
 }
 
 /// A time as kitchn writes it, in milliseconds since 1970.
@@ -1149,7 +1148,7 @@ mod tests {
         });
         assert_eq!(time.totals.idle, 600);
         assert_eq!(time.totals.wall(), 600);
-        assert!(time.programs.is_empty());
+        assert_eq!(time.programs, [] as [ProgramTime; 0]);
         assert_eq!(line(&Totals::default()), None);
         let reversed = classify_time(&Inputs {
             from: ms(10),

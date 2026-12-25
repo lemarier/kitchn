@@ -700,7 +700,7 @@ mod tests {
     }
 
     fn refusal(a: Result<Advisory>) -> String {
-        a.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        a.err().map_or_default(|e| format!("{e:#}"))
     }
 
     #[test]

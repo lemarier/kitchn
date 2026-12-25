@@ -672,14 +672,11 @@ fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<(
 /// The plan keys the latest approval request names.
 fn requested_keys(home: &Home, plan: &Plan) -> Result<BTreeSet<String>> {
     let asked = crate::approval::requested(home, &plan.meta.id)?;
-    let keys: BTreeSet<String> = asked["issues"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|i| i["key"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let keys: BTreeSet<String> = asked["issues"].as_array().map_or_default(|a| {
+        a.iter()
+            .filter_map(|i| i["key"].as_str().map(str::to_owned))
+            .collect()
+    });
     if keys.is_empty() {
         bail!(
             "the approval request of {} names no issue: ask again",
@@ -1316,8 +1313,7 @@ mod tests {
         for bad in [r#"["bug,help wanted"]"#, r#"["a;b"]"#, r#"[" "]"#] {
             let e = parse_issues(&list(bad))
                 .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default();
+                .map_or_default(|e| format!("{e:#}"));
             assert!(e.contains("the labels of issue 1"), "{bad}: {e}");
         }
     }
@@ -1359,8 +1355,7 @@ mod tests {
         ] {
             let err = parse_issues(text)
                 .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default();
+                .map_or_default(|e| format!("{e:#}"));
             assert!(err.contains(why), "{text}: {err}");
         }
     }
@@ -1456,20 +1451,14 @@ mod tests {
             serde_json::from_str::<Record>(&empty).ok(),
             Some(Record::default())
         );
-        let err = reserve(&path, &id)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let err = reserve(&path, &id).err().map_or_default(|e| e.to_string());
         assert!(err.contains("none recorded yet"), "{err}");
         let one = Record {
             issues: vec![made("1", 41, &[])],
             ..Record::default()
         };
         save_record(&path, &one).unwrap_or_else(|e| unreachable!("{e}"));
-        let err = reserve(&path, &id)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let err = reserve(&path, &id).err().map_or_default(|e| e.to_string());
         assert!(err.contains("(#41)"), "{err}");
         assert!(reserve(&tmp.path().join("no/such/dir/x.json"), &id).is_err());
     }
@@ -1539,8 +1528,7 @@ mod tests {
         };
         let err = create_tracking(&host, "Plan: export", "- [ ] #1")
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert_eq!(
             err,
             "could not confirm whether the tracking issue was created; check the host before retrying"
@@ -1559,8 +1547,7 @@ mod tests {
         record.unlinked = vec!["#42 blocked by #41".into()];
         let err = links_complete(&record, 43)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.starts_with("partly done: created #41 #42 and tracking issue #43, but 1 link(s) were refused: #42 blocked by #41"),
             "{err}"

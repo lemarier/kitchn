@@ -58,7 +58,7 @@ fn restart_watcher(k: &Kitchen) {
 /// What was typed into the sous-chef's pane.
 fn sous_input(k: &Kitchen) -> String {
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    k.pane(&block).map(|p| p.input()).unwrap_or_default()
+    k.pane(&block).map_or_default(|p| p.input())
 }
 
 #[test]

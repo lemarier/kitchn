@@ -146,8 +146,7 @@ impl House {
         );
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         (name, path)
     }
 
@@ -691,7 +690,7 @@ fn trim_runs_cargo_clean_and_removes_node_modules_only() {
     let (rows, token) =
         trim_in(&h.home, &h.cargo, None, &[]).unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(ledger(&rows), format!("would trim {name}\n"));
-    let a = rows.first().map(|r| r.assessed.clone()).unwrap_or_default();
+    let a = rows.first().map_or_default(|r| r.assessed.clone());
     assert_eq!(a.cargo, vec![".".to_owned()]);
     assert_eq!(a.node, vec!["web/node_modules".to_owned()]);
     assert!(a.rebuildable.unwrap_or(0) >= 64 * 1024);

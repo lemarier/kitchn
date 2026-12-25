@@ -281,14 +281,12 @@ impl Detail {
             .then(|| crate::push::branch_work(&meta))
             .flatten();
         let diff = work.as_ref().map(crate::push::BranchWork::size);
-        let entries = kitchn_core::read_runs(home)
-            .map(|ledger| ledger.entries)
-            .unwrap_or_default();
+        let entries = kitchn_core::read_runs(home).map_or_default(|ledger| ledger.entries);
         let time = crate::time_use::of_task(home, &meta, &entries, crate::time_use::now_millis())
             .and_then(|t| crate::time_use::line(&t.totals));
         Self {
             time,
-            commits: work.map(|w| w.commits).unwrap_or_default(),
+            commits: work.map_or_default(|w| w.commits),
             diff,
             pr: crate::ci::saved(home, &meta),
             runs: crate::hook::task_runs(home, &meta.id),

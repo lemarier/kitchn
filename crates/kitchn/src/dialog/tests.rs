@@ -123,11 +123,7 @@ fn a_dialogs_text_is_redacted_and_bounded() {
     );
     let d = parsed(&screen);
     assert_eq!(d.question, "Use token=[redacted] for the acme push?");
-    let long = d
-        .choices
-        .first()
-        .map(|c| c.label.clone())
-        .unwrap_or_default();
+    let long = d.choices.first().map_or_default(|c| c.label.clone());
     assert_eq!(long.chars().count(), MAX_OPTION);
     assert!(long.ends_with('…'));
 }

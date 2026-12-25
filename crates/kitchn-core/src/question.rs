@@ -759,7 +759,10 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(done, vec![1]);
-        assert!(open_questions(&home, std::slice::from_ref(&m)).is_empty());
+        assert_eq!(
+            open_questions(&home, std::slice::from_ref(&m)),
+            [] as [Question; 0]
+        );
         assert!(
             home.load(&m.id)
                 .ok()
@@ -789,7 +792,7 @@ mod tests {
             answer_now(&home, &mut m, Pick::One(4), "x", "owner", "t"),
             Err(Error::NoQuestion { n: 4, .. })
         ));
-        assert!(questions(&home, &m.id).is_empty());
+        assert_eq!(questions(&home, &m.id), [] as [Question; 0]);
     }
 
     #[test]

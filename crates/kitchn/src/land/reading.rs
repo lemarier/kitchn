@@ -512,7 +512,7 @@ mod tests {
         );
         // What fits stays on one page, and an empty range has none.
         assert_eq!(super::pages(&texts, 10_000), [want]);
-        assert!(super::pages(&[], 10).is_empty());
+        assert_eq!(super::pages(&[], 10), [] as [String; 0]);
     }
 
     #[test]
@@ -538,7 +538,10 @@ mod tests {
             findings("Verdict: send back\n**Reasons:** two things in one"),
             ["two things in one"]
         );
-        assert!(findings("Verdict: send back\nReasons:\n").is_empty());
+        assert_eq!(
+            findings("Verdict: send back\nReasons:\n"),
+            [] as [String; 0]
+        );
         let back = findings("Reasons:\n- a\n  b\n- c");
         assert_eq!(findings(&send_back(&back)), back, "written and read alike");
         assert_eq!(unnumbered("**[2]** abc: x"), "** abc: x");
@@ -658,7 +661,7 @@ mod tests {
             said.reasons,
             "Verdict: send back\nReasons:\n- aaaaaaaa: one\n- two"
         );
-        assert!(said.dropped.is_empty());
+        assert_eq!(said.dropped, [] as [String; 0]);
         let said = first.settle(&[Verdict::Pass, Verdict::Pass]);
         assert_eq!(
             (said.judgement, said.reasons.as_str()),
@@ -711,7 +714,7 @@ mod tests {
         assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
         let second = second.unwrap_or_else(|| unreachable!("the pass ran"));
         assert!(second.commits.iter().all(|c| c.read_before), "{second:?}");
-        assert!(second.log.is_empty());
+        assert_eq!(second.log, "");
         let earlier = second
             .earlier
             .unwrap_or_else(|| unreachable!("a later run"));

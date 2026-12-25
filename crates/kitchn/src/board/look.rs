@@ -774,7 +774,7 @@ mod tests {
             wrapped("a-repository-name-longer-than-the-row #12", 10),
             ["a-reposit…", "#12"]
         );
-        assert!(wrapped("", 10).is_empty());
+        assert_eq!(wrapped("", 10), [] as [String; 0]);
         let line = spread(
             vec![Span::raw("left side that is long")],
             vec![Span::raw("4m")],

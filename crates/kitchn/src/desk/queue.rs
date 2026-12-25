@@ -400,8 +400,7 @@ pub fn lines(queue: &Queue, now: u64) -> Vec<String> {
             };
             let due = e
                 .due
-                .map(|d| format!(" · {}", super::due::countdown(d, now)))
-                .unwrap_or_default();
+                .map_or_default(|d| format!(" · {}", super::due::countdown(d, now)));
             format!("{} #{} {state}{due}", e.repo, e.number)
         })
         .collect();
@@ -541,7 +540,7 @@ mod tests {
                 assert!(h.join().is_ok_and(|r| r.is_ok()));
             }
         });
-        let mut got = started.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut got = started.lock().map_or_default(|s| s.clone());
         got.sort_unstable();
         assert_eq!(got, [1, 2], "never more than two at once");
         let q = load(&home).unwrap_or_else(|e| unreachable!("{e}"));

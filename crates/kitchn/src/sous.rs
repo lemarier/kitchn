@@ -535,8 +535,7 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
                 one_kind(&members)
             },
             skills: kitchn_core::Config::load(home)
-                .map(|c| c.for_project(&sous.name).skills)
-                .unwrap_or_default(),
+                .map_or_default(|c| c.for_project(&sous.name).skills),
             members: members
                 .iter()
                 .map(|(name, host)| format!("{name} · {}", host.describe()))
@@ -1980,7 +1979,7 @@ mod tests {
         use crate::outbox::Source;
         assert!(notice_caller(Source::Watcher, None, Some("watcher")).is_ok());
         assert!(notice_caller(Source::Watcher, Some(""), Some("watcher")).is_ok());
-        let refused = |r: Result<()>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        let refused = |r: Result<()>| r.err().map_or_default(|e| e.to_string());
         // A task, even with the marker.
         assert!(
             refused(notice_caller(
@@ -2106,7 +2105,7 @@ mod tests {
         );
         assert_eq!(meta.agent, Some(Agent::Codex));
         let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
-        let wanted = tag.map(|(t, _)| t).unwrap_or_default();
+        let wanted = tag.map_or_default(|(t, _)| t);
         let resumed = opening(&mut meta, Agent::Codex, r(), "x", 200, never, |c| {
             (c.tag == wanted).then(|| id.to_owned())
         });
@@ -2215,13 +2214,11 @@ mod tests {
         };
         sous.keep_other(&one)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let kept: Vec<String> = fs::read_dir(sous.dir())
-            .map(|d| {
-                d.filter_map(std::result::Result::ok)
-                    .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let kept: Vec<String> = fs::read_dir(sous.dir()).map_or_default(|d| {
+            d.filter_map(std::result::Result::ok)
+                .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
+                .collect()
+        });
         assert_eq!(kept.len(), 1);
         assert!(
             kept.iter()
@@ -2662,7 +2659,10 @@ mod tests {
         let _watcher =
             crate::watch::test_kitchn::live_watcher(&home, &crate::test_rex::installed(&home));
         assert!(ensure_watcher(&home, &open_sous(), &exe).is_ok());
-        assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
+        assert_eq!(
+            crate::watch::test_kitchn::starts(tmp.path(), 0),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -2674,7 +2674,10 @@ mod tests {
             ..open_sous()
         };
         assert!(ensure_watcher(&home, &meta, &exe).is_ok());
-        assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
+        assert_eq!(
+            crate::watch::test_kitchn::starts(tmp.path(), 0),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -2855,8 +2858,7 @@ mod tests {
         let sweep = Trigger::Auto(Cause::Sweep);
         let err = keep_open(&rex, &home, &sous, &mut meta, sweep)
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("did not say it runs"), "{err}");
         assert_eq!(
             meta.board_block,

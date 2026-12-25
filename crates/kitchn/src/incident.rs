@@ -503,8 +503,7 @@ pub fn question(meta: &TaskMeta, incident: &Incident) -> Question {
     let retried = incident
         .retried
         .as_ref()
-        .map(|r| format!(" (retried once {}, which failed too)", r.how))
-        .unwrap_or_default();
+        .map_or_default(|r| format!(" (retried once {}, which failed too)", r.how));
     let recover = match (&incident.on, meta.role) {
         (Stuck::Failed, Role::Cook) => "recover restarts the cook, ",
         (Stuck::Failed, Role::Inspector) => "recover runs the inspection again, ",

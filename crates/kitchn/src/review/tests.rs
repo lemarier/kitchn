@@ -171,7 +171,10 @@ fn a_long_thread_keeps_what_opened_it_and_its_latest_word() {
 fn draft_comments_are_not_read_and_odd_answers_are_refused() {
     let mut draft = comment("C1", "owner", "Not sent yet.");
     draft["state"] = "PENDING".into();
-    assert!(live(&[thread("T1", &[draft])], &[], &[]).items.is_empty());
+    assert_eq!(
+        live(&[thread("T1", &[draft])], &[], &[]).items,
+        [] as [crate::review::github::Item; 0]
+    );
     for (text, why) in [
         ("<html>", "reading GitHub's answer"),
         (r#"{"data":{"repository":null}}"#, "no such pull request"),

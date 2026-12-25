@@ -1002,8 +1002,7 @@ fn render(rows: &[Listed]) -> String {
         let answers = m
             .reply_to
             .as_ref()
-            .map(|r| format!(" (reply to {r})"))
-            .unwrap_or_default();
+            .map_or_default(|r| format!(" (reply to {r})"));
         let _ = writeln!(
             out,
             "{} {peer}{answers}: {} at {when}\n  {}",
@@ -1236,13 +1235,11 @@ mod tests {
     }
 
     fn records(home: &Home) -> usize {
-        fs::read_dir(home.root().join(LEDGER))
-            .map(|d| {
-                d.filter_map(std::result::Result::ok)
-                    .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
-                    .count()
-            })
-            .unwrap_or_default()
+        fs::read_dir(home.root().join(LEDGER)).map_or_default(|d| {
+            d.filter_map(std::result::Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+                .count()
+        })
     }
 
     fn err_text<T: fmt::Debug>(r: Result<T>) -> String {
@@ -1794,12 +1791,7 @@ mod tests {
         assert!(send(&home, &refusing, Party::Owner, &sous("shop"), "hi", None).is_err());
         let shop = Sous::new(&home, "shop");
         let marks = shop.dir().join("delivering");
-        assert_eq!(
-            fs::read_dir(&marks)
-                .map(Iterator::count)
-                .unwrap_or_default(),
-            0
-        );
+        assert_eq!(fs::read_dir(&marks).map_or_default(Iterator::count), 0);
         let (_, taking) = house(dir.path(), "");
         assert_eq!(ok(crate::outbox::drain(&home, &taking, &shop)), 1);
         let ledger = ok(Ledger::open(&home));

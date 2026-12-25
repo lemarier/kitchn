@@ -1086,8 +1086,7 @@ mod tests {
         ok(fs::write(dir.join("todos.json"), "{not json").map_err(Into::into));
         let err = handoff(&home, &sous, "shop")
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("the to-dos cannot be read"), "{err}");
     }
 
@@ -1137,8 +1136,7 @@ mod tests {
         ok(fs::write(sous.dir().join("handoff.md"), [0xff, 0xfe, b'x']).map_err(Into::into));
         let err = handoff(&home, &sous, "shop")
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("handoff.md cannot be read"), "{err}");
         ok(fs::remove_file(sous.dir().join("handoff.md")).map_err(Into::into));
         ok(fs::write(sous.journal(), [0xff, 0xfe]).map_err(Into::into));
@@ -1154,10 +1152,7 @@ mod tests {
         let home = house(tmp.path());
         let sous = Sous::new(&home, "shop");
         let first = ok(claim_refresh(&sous));
-        let err = claim_refresh(&sous)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let err = claim_refresh(&sous).err().map_or_default(|e| e.to_string());
         assert!(err.contains("being refreshed by another command"), "{err}");
         // Applying while it is held changes nothing.
         let rex = kitchn_core::RexCli::from_env();
@@ -1175,8 +1170,7 @@ mod tests {
         ok(fs::write(bad.join("meta.json"), "{not json").map_err(Into::into));
         let err = handoff(&home, &Sous::new(&home, "shop"), "shop")
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("1 task record(s) cannot be read"), "{err}");
         ok(fs::remove_dir_all(&bad).map_err(Into::into));
         // An unreadable questions file too.
@@ -1249,8 +1243,7 @@ mod tests {
         // Another checkout with the same folder name is not the one asked.
         let err = due(&home, "shop", Path::new("/elsewhere/shop"), n)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("of /r/shop, not of /elsewhere/shop"), "{err}");
         ok(settle(&home, "shop", n));
         assert!(due(&home, "shop", root, n).is_err(), "applied once");
@@ -1273,8 +1266,7 @@ mod tests {
         assert!(may_ask(&home, "shop", Some("shop-sous")).is_ok());
         let err = may_ask(&home, "shop", Some("shop-c1"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.contains("only the shop sous-chef or the owner"),
             "{err}"

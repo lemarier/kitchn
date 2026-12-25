@@ -267,8 +267,7 @@ fn squash_merged(k: &Kitchen, work: &Path, pull: &Value, others: &[Value]) {
 fn told(k: &Kitchen, text: &str) -> Vec<String> {
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     k.pane(&block)
-        .map(|p| p.input())
-        .unwrap_or_default()
+        .map_or_default(|p| p.input())
         .lines()
         .filter(|l| l.contains(text))
         .map(str::to_owned)

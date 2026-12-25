@@ -193,7 +193,7 @@ fn changed(config: &Config, key: &Key, text: &str) -> Result<Config> {
             Err(e) => refused = refused.or(Some(e)),
         }
     }
-    let why = refused.map(|e| e.to_string()).unwrap_or_default();
+    let why = refused.map_or_default(|e| e.to_string());
     bail!("{key} cannot be {text:?}: {why}")
 }
 
@@ -378,7 +378,7 @@ mod tests {
     }
 
     fn refusal<T>(r: Result<T>) -> String {
-        r.err().map(|e| format!("{e:#}")).unwrap_or_default()
+        r.err().map_or_default(|e| format!("{e:#}"))
     }
 
     fn file(home: &Home) -> String {

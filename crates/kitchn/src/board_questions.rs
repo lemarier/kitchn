@@ -2038,7 +2038,7 @@ mod tests {
                 text: "a · yes, push and open the PR".into()
             }
         );
-        assert!(lettered("Only (a) one option").is_empty());
+        assert_eq!(lettered("Only (a) one option"), [] as [String; 0]);
     }
 
     #[test]
@@ -2052,7 +2052,7 @@ mod tests {
                 "C · keep it in the web catalogue, as the notices do"
             ]
         );
-        assert!(labelled("Plan A: only one.").is_empty());
+        assert_eq!(labelled("Plan A: only one."), [] as [String; 0]);
         assert_eq!(
             picks(
                 "Where? Options: (a) recommended: a small table. More words; (b) the full version now; (c) wait."
@@ -2063,14 +2063,17 @@ mod tests {
                 "c · wait"
             ]
         );
-        assert!(labelled("").is_empty());
+        assert_eq!(labelled(""), [] as [String; 0]);
     }
 
     #[test]
     fn open_questions_and_single_items_offer_no_picks() {
-        assert!(picks("What should the guide call the reviewer?").is_empty());
-        assert!(picks("Rename it (it is long)?").is_empty());
-        assert!(picks("").is_empty());
+        assert_eq!(
+            picks("What should the guide call the reviewer?"),
+            [] as [String; 0]
+        );
+        assert_eq!(picks("Rename it (it is long)?"), [] as [String; 0]);
+        assert_eq!(picks(""), [] as [String; 0]);
     }
 
     #[test]
@@ -2494,7 +2497,7 @@ mod tests {
             .map(|s| s.content.to_string())
             .collect();
         assert_eq!(text, "a `b c and **d # 4");
-        assert!(inline("", Style::new()).is_empty());
+        assert_eq!(inline("", Style::new()), [] as [Span<'_>; 0]);
     }
 
     #[test]
@@ -2582,7 +2585,7 @@ mod tests {
         let (rows, buf) = card_rows(&inbox, &qs, 140, 30);
         let card = inbox.card.get();
         assert_eq!(
-            rows.get(2..14).map(<[String]>::to_vec).unwrap_or_default(),
+            rows.get(2..14).map_or_default(<[String]>::to_vec),
             [
                 "Which identity fix goes in first?",
                 "",
@@ -2622,7 +2625,7 @@ mod tests {
         let (rows, buf) = card_rows(&inbox, &qs, 44, 40);
         let card = inbox.card.get();
         assert_eq!(
-            rows.get(2..15).map(<[String]>::to_vec).unwrap_or_default(),
+            rows.get(2..15).map_or_default(<[String]>::to_vec),
             [
                 "Which identity fix goes in first?",
                 "",
@@ -2646,7 +2649,7 @@ mod tests {
         assert_eq!(press(&mut inbox, &qs, KeyCode::Char('m')), Action::None);
         let (rows, _) = card_rows(&inbox, &qs, 44, 40);
         assert_eq!(
-            rows.get(4..10).map(<[String]>::to_vec).unwrap_or_default(),
+            rows.get(4..10).map_or_default(<[String]>::to_vec),
             [
                 "Commits on the acme repository show the",
                 "wrong author: the global git identity is a",

@@ -197,7 +197,7 @@ fn the_nearest_settled_target_seeds_and_a_working_one_never_does() {
     }
     assert_eq!(built_at(&wt), near.display().to_string());
     assert_ne!(built_at(&wt), far.display().to_string());
-    assert!(leftovers(&wt).is_empty());
+    assert_eq!(leftovers(&wt), [] as [String; 0]);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn without_a_warm_target_nothing_is_made() {
     let wt = fx.worktree("new", 6);
     assert!(matches!(fx.seed(&wt), Seeded::Skipped(Skip::NoSource)));
     assert!(!wt.join("target").exists());
-    assert!(leftovers(&wt).is_empty());
+    assert_eq!(leftovers(&wt), [] as [String; 0]);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn a_clone_the_file_system_refuses_leaves_nothing_and_copies_nothing() {
         "{seeded:?}"
     );
     assert!(!wt.join("target").exists());
-    assert!(leftovers(&wt).is_empty());
+    assert_eq!(leftovers(&wt), [] as [String; 0]);
     assert_eq!(mtime(&wt.join("src/stable.rs")), before, "no mtime set");
 }
 
@@ -288,7 +288,7 @@ fn the_real_clone_is_a_clone_or_nothing() {
         // A file system that cannot clone: nothing, not a copy.
         Seeded::Skipped(Skip::CannotClone(_)) => {
             assert!(!wt.join("target").exists());
-            assert!(leftovers(&wt).is_empty());
+            assert_eq!(leftovers(&wt), [] as [String; 0]);
         }
         other @ Seeded::Skipped(_) => unreachable!("{other:?}"),
     }
@@ -405,7 +405,7 @@ fn concurrent_seeds_of_one_worktree_make_one_target() {
         !wt.join("target/target").exists(),
         "no clone inside the other"
     );
-    assert!(leftovers(&wt).is_empty());
+    assert_eq!(leftovers(&wt), [] as [String; 0]);
 }
 
 #[test]

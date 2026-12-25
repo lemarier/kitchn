@@ -479,8 +479,11 @@ mod tests {
                 "codex does not trust /src/shop yet: run kitchn new there yourself and kitchn accepts its trust prompt."
             ]
         );
-        assert!(untrusted_lines(&f, &[Agent::Claude], root, true).is_empty());
-        assert!(untrusted_lines(&f, &[], root, true).is_empty());
+        assert_eq!(
+            untrusted_lines(&f, &[Agent::Claude], root, true),
+            [] as [String; 0]
+        );
+        assert_eq!(untrusted_lines(&f, &[], root, true), [] as [String; 0]);
     }
 
     #[test]
@@ -600,7 +603,7 @@ mod tests {
         ok(fs::write(s.home.root().join(TOLD), "{"));
         assert!(Told::read(&s.home).is_err());
         assert!(tell(&s.home, &[&s.shop]).is_err());
-        assert!(s.keys().is_empty());
+        assert_eq!(s.keys(), [] as [String; 0]);
     }
 
     #[test]
@@ -609,7 +612,7 @@ mod tests {
         ok(tell(&other.home, &[&other.shop]));
         let said = other.accept(Agent::Claude, START_WAIT).unwrap_or_default();
         assert!(said.contains("a folder other than"), "{said}");
-        assert!(other.keys().is_empty());
+        assert_eq!(other.keys(), [] as [String; 0]);
         for screen in [PERMISSION, crate::test_rex::PROMPT] {
             let s = scene(screen, "/tmp/acme", None, "");
             ok(tell(&s.home, &[&s.shop]));

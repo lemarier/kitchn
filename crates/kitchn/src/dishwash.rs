@@ -2524,7 +2524,7 @@ mod tests {
         };
         assert_eq!(r.worktree, wt);
         assert_eq!(r.head, head(wt));
-        assert!(!r.proof.is_empty());
+        assert_ne!(r.proof, [] as [(String, String); 0]);
     }
 
     fn none() -> Inventory {
@@ -2668,7 +2668,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         let pid = fs::read_to_string(&pid_file).unwrap_or_default();
         let pid = pid.trim();
-        assert!(!pid.is_empty());
+        assert_ne!(pid, "");
         let alive = || {
             Command::new("kill")
                 .args(["-0", pid])
@@ -2905,7 +2905,7 @@ mod tests {
         );
         sh(&tmp.path().join("origin.git"), &["branch", "-qD", "cook"]);
         sh(&root, &["fetch", "-q", "--prune", "origin"]);
-        assert!(!sh(&root, &["branch", "-r", "--list", "origin/cook"]).is_empty());
+        assert_ne!(sh(&root, &["branch", "-r", "--list", "origin/cook"]), "");
         let cook = meta("r-c1", Role::Cook, &root, Some(&wt));
         assert_eq!(
             judge(&cook, &TaskState::Done, &none()),
@@ -3644,7 +3644,7 @@ mod tests {
         assert_eq!(out, "released r-c1\n");
         assert!(calls(&k.dir).contains("block close -s block:1 block:1"));
         assert!(!k.wt.exists());
-        assert!(!sh(&k.root, &["branch", "--list", "cook"]).is_empty());
+        assert_ne!(sh(&k.root, &["branch", "--list", "cook"]), "");
         assert!(k.load("r-c1").released_at.is_some());
         assert!(
             k.home
@@ -3789,7 +3789,10 @@ mod tests {
         assert!(!calls(&k.dir).contains("block close"));
         assert!(k.wt.is_dir());
         assert!(k.load("r-c1").released_at.is_none());
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
     }
 
     /// Releases the kitchen's cook; returns its trash path.
@@ -3805,8 +3808,7 @@ mod tests {
     fn name_of(trash: &Path) -> String {
         trash
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|n| n.to_string_lossy().into_owned())
     }
 
     #[test]
@@ -3860,7 +3862,7 @@ mod tests {
             sh(&k.wt, &["symbolic-ref", "HEAD"]).trim(),
             "refs/heads/cook"
         );
-        assert!(sh(&k.wt, &["status", "--porcelain"]).trim().is_empty());
+        assert_eq!(sh(&k.wt, &["status", "--porcelain"]).trim(), "");
         assert!(k.wt.join(".kr-report.md").is_file());
         assert!(sh(&k.root, &["worktree", "list"]).contains(k.wt.to_str().unwrap_or("?")));
     }
@@ -3903,7 +3905,10 @@ mod tests {
         );
         assert!(m.extra_str("trash_path").is_none() && m.extra_str("trashed_at").is_none());
         assert_eq!(pinned(&k), Some(head.clone()), "the pin stays");
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
         // reopen starts from it: the old pane is gone, the task is open.
         let rex = crate::test_rex::script(&k.dir, "  'block inspect'*) exit 3 ;;");
         assert!(matches!(
@@ -4439,8 +4444,7 @@ mod tests {
             k.home.save(&other).unwrap_or_else(|e| unreachable!("{e}"));
             let refused = restore_in(&k.home, &task_id("r-c1"))
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+                .map_or_default(|e| e.to_string());
             assert!(
                 refused.ends_with(&format!("stays in the trash: {id} uses the worktree")),
                 "{label}: {refused}"
@@ -4464,7 +4468,10 @@ mod tests {
         let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(out, "released r-c1\n");
         assert!(k.wt.is_dir(), "the inspection's worktree stays");
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
     }
 
     #[test]
@@ -4587,7 +4594,10 @@ mod tests {
         assert_eq!((back, opened), (k.wt.clone(), vec![task_id("r-c1")]));
         assert!(k.load("r-c1").is_open());
         assert_eq!(pinned(&k), Some(head(&k.wt)), "the pin stays");
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
     }
 
     #[test]
@@ -4677,7 +4687,10 @@ mod tests {
         assert!(out.ends_with("released r-c2\n"), "{out}");
         assert!(k.wt.is_dir());
         assert_eq!(pinned(&k), Some(head(&k.wt)), "the pin stays");
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
         assert!(k.load("r-c1").released_at.is_none());
     }
 
@@ -4805,7 +4818,10 @@ mod tests {
             restore_in(&k.home, &task_id("r-c1")).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(opened, vec![task_id("r-c1"), task_id("r-c1-inspect-1")]);
         assert!(k.load("r-c1").is_open() && k.load("r-c1-inspect-1").is_open());
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
     }
 
     #[test]
@@ -4824,7 +4840,10 @@ mod tests {
         let (back, opened) =
             restore_in(&k.home, &task_id("r-c1")).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!((back, opened), (k.wt.clone(), vec![task_id("r-c1")]));
-        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert_eq!(
+            entries(&k.home).unwrap_or_default(),
+            [] as [(String, Result<TrashEntry, String>); 0]
+        );
         assert!(k.load("r-c1").is_open());
     }
 

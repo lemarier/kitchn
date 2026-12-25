@@ -181,7 +181,7 @@ mod tests {
         fs::create_dir_all(&sous).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(sous.join("brief.md"), "s").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(saved(&home, "eu"), [sous.join("brief.md")]);
-        assert!(saved(&home, "nothing").is_empty());
+        assert_eq!(saved(&home, "nothing"), [] as [PathBuf; 0]);
     }
 
     #[test]

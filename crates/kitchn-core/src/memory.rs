@@ -1165,7 +1165,7 @@ mod tests {
             .propose("t", "cook", MemoryFile::All, &fact("no"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(m.reject(&p.id).ok(), Some(p.clone()));
-        assert!(m.proposals().unwrap_or_default().is_empty());
+        assert_eq!(m.proposals().unwrap_or_default(), [] as [Proposal; 0]);
         assert!(matches!(m.reject(&p.id), Err(Error::Invalid(_))));
         assert_eq!(m.read(MemoryFile::All).unwrap_or_default(), "");
     }
@@ -1219,7 +1219,7 @@ mod tests {
                 format!("{edited}\n"),
                 "appended={appended}: once, never the original"
             );
-            assert!(m.proposals().unwrap_or_default().is_empty());
+            assert_eq!(m.proposals().unwrap_or_default(), [] as [Proposal; 0]);
             assert!(
                 !m.dir()
                     .join(format!("proposals/{}.accepting", p.id))
@@ -1285,11 +1285,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         m.propose("t", "cook", MemoryFile::All, &fact("x"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let mode = |p: &Path| {
-            fs::metadata(p)
-                .map(|md| md.permissions().mode() & 0o777)
-                .unwrap_or_default()
-        };
+        let mode = |p: &Path| fs::metadata(p).map_or_default(|md| md.permissions().mode() & 0o777);
         for d in [
             tmp.path().join("projects"),
             tmp.path().join("projects/kitchen"),
@@ -1298,13 +1294,11 @@ mod tests {
         ] {
             assert_eq!(mode(&d), 0o700, "{}", d.display());
         }
-        let files: Vec<PathBuf> = fs::read_dir(m.dir().join("proposals"))
-            .map(|d| {
-                d.filter_map(std::result::Result::ok)
-                    .map(|e| e.path())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let files: Vec<PathBuf> = fs::read_dir(m.dir().join("proposals")).map_or_default(|d| {
+            d.filter_map(std::result::Result::ok)
+                .map(|e| e.path())
+                .collect()
+        });
         for f in files
             .iter()
             .chain([&m.path(MemoryFile::All), &m.dir().join(".lock")])
@@ -1413,13 +1407,11 @@ mod tests {
         let (_tmp, m) = mem(4096);
         m.propose("t", "cook", MemoryFile::All, &fact("x"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let names: Vec<String> = fs::read_dir(m.dir().join("proposals"))
-            .map(|d| {
-                d.filter_map(std::result::Result::ok)
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names: Vec<String> = fs::read_dir(m.dir().join("proposals")).map_or_default(|d| {
+            d.filter_map(std::result::Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
         assert_eq!(names.len(), 1, "no temporary file left: {names:?}");
         assert!(names.iter().all(|n| {
             n.starts_with("20261218-101500-")
@@ -1427,7 +1419,7 @@ mod tests {
                     .extension()
                     .is_some_and(|x| x == "json")
         }));
-        assert!(m.damaged_proposals().is_empty());
+        assert_eq!(m.damaged_proposals(), [] as [PathBuf; 0]);
         let bad = m.dir().join("proposals/20261218-000000.json");
         fs::write(&bad, "{half").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(m.damaged_proposals(), vec![bad]);
@@ -1440,10 +1432,10 @@ mod tests {
         assert!(ProposalId::new("").is_err());
         assert!(ProposalId::new("20261218-101500-2").is_ok());
         let (_tmp, m) = mem(4096);
-        assert!(m.proposals().unwrap_or_default().is_empty());
+        assert_eq!(m.proposals().unwrap_or_default(), [] as [Proposal; 0]);
         fs::create_dir_all(m.dir().join("proposals")).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(m.dir().join("proposals/1.json"), "{bad").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(m.proposals().unwrap_or_default().is_empty());
+        assert_eq!(m.proposals().unwrap_or_default(), [] as [Proposal; 0]);
         assert!(matches!(
             m.proposal(&ProposalId::new("1").unwrap_or_else(|e| unreachable!("{e}"))),
             Err(Error::Record { .. })

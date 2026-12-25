@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn no_feed_is_empty_and_bad_lines_are_skipped() {
         let (_tmp, home, id) = setup();
-        assert!(recent(&home, &id, 5).is_empty());
+        assert_eq!(recent(&home, &id, 5), [] as [Activity; 0]);
         fs::write(
             path(&home, &id),
             "not json\n{\"at\":\"t\",\"kind\":\"ping\",\"text\":\"ok\"}\n",
@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(texts(&feed), ["two", "when?"]);
         assert_eq!(feed.unreadable, 3);
         assert_eq!(recent(&home, &id, 1).len(), 1);
-        assert!(recent(&home, &id, 0).is_empty());
+        assert_eq!(recent(&home, &id, 0), [] as [Activity; 0]);
     }
 
     #[test]
@@ -329,7 +329,7 @@ mod tests {
         let (_tmp, home, id) = setup();
         fs::create_dir(path(&home, &id)).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(read(&home, &id), Err(Error::Read { .. })));
-        assert!(recent(&home, &id, 5).is_empty());
+        assert_eq!(recent(&home, &id, 5), [] as [Activity; 0]);
     }
 
     #[test]

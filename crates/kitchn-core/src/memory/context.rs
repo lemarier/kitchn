@@ -966,6 +966,6 @@ mod tests {
         assert_eq!(d, ["  a", "- b", "+ x", "  c", "+ d"]);
         assert_eq!(line_diff("", "n"), [DiffLine::Added("n".into())]);
         assert_eq!(line_diff("o", ""), [DiffLine::Removed("o".into())]);
-        assert!(line_diff("", "").is_empty());
+        assert_eq!(line_diff("", ""), [] as [DiffLine; 0]);
     }
 }

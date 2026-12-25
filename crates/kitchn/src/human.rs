@@ -832,12 +832,7 @@ mod tests {
         let line = t.lines(&look, 0).remove(0);
         // 20 cells: the glyph, two spaces, and 17 for the title.
         assert_eq!(line, "\x1b[31m✗\x1b[0m  a long title to…");
-        assert!(
-            Look::plain(NOW, "/h")
-                .glyph_cell(Glyph::Failed)
-                .text
-                .is_empty()
-        );
+        assert_eq!(Look::plain(NOW, "/h").glyph_cell(Glyph::Failed).text, "");
     }
 
     #[test]

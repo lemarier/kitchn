@@ -1056,8 +1056,7 @@ fn git_user_name() -> String {
         .args(["config", "--global", "user.name"])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default()
+        .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
 }
 
 #[cfg(test)]
@@ -1099,8 +1098,7 @@ mod tests {
             )));
             let err = Config::read_with(&home, String::new)
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+                .map_or_default(|e| e.to_string());
             assert!(err.contains("subagentCap"), "{bad}: {err}");
         }
         let (_t, home) = house(Some(r#"{"stations":{"commis":{"subagentCap":16}}}"#));
@@ -1232,7 +1230,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(c.for_project("specs").skills, ["drafting"]);
         assert_eq!(c.for_project("eu").skills, ["writing"]);
-        assert!(Config::default().for_project("x").skills.is_empty());
+        assert_eq!(Config::default().for_project("x").skills, [] as [String; 0]);
     }
 
     #[test]
@@ -1526,7 +1524,7 @@ mod tests {
 
     #[test]
     fn deny_names_are_empty_by_default_and_read_from_settings() {
-        assert!(Config::default().deny_names.is_empty());
+        assert_eq!(Config::default().deny_names, [] as [String; 0]);
         let c: Config = serde_json::from_str(r#"{"denyNames":["Acme Corp"]}"#)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(c.deny_names, ["Acme Corp"]);
@@ -1637,8 +1635,8 @@ mod tests {
         assert_eq!(Post::Cook.default_model(Agent::Codex), CODEX_DEFAULT_MODEL);
         assert_eq!(Post::Cook.default_model(Agent::Claude), "opus");
         assert_eq!(Post::Quick.extra_args(Agent::Claude), ["--effort", "low"]);
-        assert!(Post::Quick.extra_args(Agent::Codex).is_empty());
-        assert!(Post::Cook.extra_args(Agent::Claude).is_empty());
+        assert_eq!(Post::Quick.extra_args(Agent::Codex), [] as [String; 0]);
+        assert_eq!(Post::Cook.extra_args(Agent::Claude), [] as [String; 0]);
         let c = Config::default();
         // With no station agent, the agent given runs it.
         assert_eq!(

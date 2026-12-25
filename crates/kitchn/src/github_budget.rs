@@ -723,7 +723,7 @@ mod tests {
         let other = Ledger::new(&home, account("ana"));
         assert_eq!(ok(guarded_by(Some(&other), || Ok(7))), 7);
         assert_eq!(paused(&home, now_secs()), [e.to_string()]);
-        assert!(paused(&home, now_secs() + 3600).is_empty());
+        assert_eq!(paused(&home, now_secs() + 3600), [] as [String; 0]);
     }
 
     #[test]
@@ -753,7 +753,7 @@ mod tests {
     fn a_house_without_budgets_or_with_a_broken_one_still_calls() {
         let tmp = ok(tempfile::tempdir());
         let home = Home::new(tmp.path());
-        assert!(paused(&home, NOW).is_empty());
+        assert_eq!(paused(&home, NOW), [] as [String; 0]);
         let ledger = Ledger::new(&home, Account("dana".into()));
         ok(kitchn_core::private::create_dir_all(folder(&home)));
         ok(fs::write(&ledger.path, "{half"));

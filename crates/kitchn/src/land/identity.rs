@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn only_the_projects_identity_makes_commits() {
         let k = Kit::new();
-        assert!(found(&k, &k.cook).is_empty());
+        assert_eq!(found(&k, &k.cook), [] as [String; 0]);
         let sha = commit_as(&k, "a.txt", "dana");
         let why = found(&k, &k.cook);
         assert_eq!(
@@ -186,7 +186,7 @@ mod tests {
         );
         // Once pushed it cannot change, so it is no reason.
         sh(&k.wt, &["push", "-q", "origin", "cook"]);
-        assert!(found(&k, &k.cook).is_empty());
+        assert_eq!(found(&k, &k.cook), [] as [String; 0]);
     }
 
     #[test]
@@ -216,7 +216,7 @@ mod tests {
             "{why:?}"
         );
         // Before the fold it need not be signed, only made as the project.
-        assert!(found_as(&k, &k.cook, Signatures::AtFold).is_empty());
+        assert_eq!(found_as(&k, &k.cook, Signatures::AtFold), [] as [String; 0]);
         let theirs = commit_as(&k, "a.txt", "dana");
         let why = found_as(&k, &k.cook, Signatures::AtFold);
         assert!(

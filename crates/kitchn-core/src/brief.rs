@@ -2107,8 +2107,7 @@ mod tests {
         let sous = briefs
             .iter()
             .find(|(n, _)| *n == "sous.md")
-            .map(|(_, t)| t.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
+            .map_or_default(|(_, t)| t.split_whitespace().collect::<Vec<_>>().join(" "));
         for line in [
             "A line \"kitchn <version> is installed: …\" carries kitchn's update notes",
             "\"context is N commits old: run kitchn context\"",

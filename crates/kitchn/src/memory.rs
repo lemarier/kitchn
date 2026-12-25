@@ -405,7 +405,7 @@ pub fn run_reject(id: &str, why: Option<&str>, dir: &Path) -> Result<()> {
         &format!(
             "memory {} rejected by {by}{}",
             p.id,
-            why.map(|w| format!(": {w}")).unwrap_or_default()
+            why.map_or_default(|w| format!(": {w}"))
         ),
     );
     println!("rejected {}: {}", p.id, p.text.as_str());
@@ -923,7 +923,10 @@ mod tests {
         );
         mark_told_ids(&home, "kitchen", std::slice::from_ref(&p.id))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(untold_events(&home, "kitchen").is_empty());
+        assert_eq!(
+            untold_events(&home, "kitchen"),
+            [] as [(ProposalId, String); 0]
+        );
     }
 
     #[test]
@@ -1052,7 +1055,7 @@ mod tests {
             memory.read(MemoryFile::Cook).unwrap_or_default(),
             "- 2026-12-18 (sous-chef): ci mirrors just check\n"
         );
-        assert!(memory.proposals().unwrap_or_default().is_empty());
+        assert_eq!(memory.proposals().unwrap_or_default(), [] as [Proposal; 0]);
     }
 
     #[test]
@@ -1137,11 +1140,8 @@ mod tests {
             .proposals()
             .unwrap_or_default()
             .first()
-            .map(|p| p.id.to_string())
-            .unwrap_or_default();
-        let fact = find_kept(&memory, None, "a")
-            .map(|k| k.id())
-            .unwrap_or_default();
+            .map_or_default(|p| p.id.to_string());
+        let fact = find_kept(&memory, None, "a").map_or_default(|k| k.id());
         assert_eq!(
             all,
             format!(
@@ -1224,8 +1224,7 @@ mod tests {
         let err = |only, typed| {
             find_kept(&memory, only, typed)
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
+                .map_or_default(|e| e.to_string())
         };
         let both = err(None, "just");
         assert!(both.contains("names 2 facts"), "{both}");
@@ -1325,8 +1324,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(memory.dir().starts_with(home.root().join("projects")));
         let left: Vec<_> = std::fs::read_dir(&repo)
-            .map(|d| d.filter_map(std::result::Result::ok).collect())
-            .unwrap_or_default();
+            .map_or_default(|d| d.filter_map(std::result::Result::ok).collect());
         assert!(left.is_empty(), "the repository is untouched: {left:?}");
     }
 
@@ -1371,8 +1369,7 @@ mod tests {
             .proposals()
             .unwrap_or_default()
             .first()
-            .map(|p| p.id.to_string())
-            .unwrap_or_default();
+            .map_or_default(|p| p.id.to_string());
         let short = full.rsplit('-').next().unwrap_or_default();
         assert_eq!(
             resolve(&memory, short).ok().map(|i| i.to_string()),

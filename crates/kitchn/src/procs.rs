@@ -1206,7 +1206,10 @@ mod tests {
             .map(|p| p.pid)
             .collect();
         assert_eq!(mine, [100, 200, 300, 301]);
-        assert!(owned(&procs, &cwds(), Path::new("/w/none")).is_empty());
+        assert_eq!(
+            owned(&procs, &cwds(), Path::new("/w/none")),
+            [] as [Proc; 0]
+        );
     }
 
     /// A cook and its inspections in one worktree, under Rex (pid 90): the
@@ -1234,7 +1237,7 @@ mod tests {
         // By worktree alone, the cook's check is the inspection's too.
         assert_eq!(owned(&procs, &cwds, Path::new("/w/i7")).len(), 6);
         // By pane: the inspection's program ended, so nothing of it runs.
-        assert!(task_work(&procs, &cwds, None, None).is_empty());
+        assert_eq!(task_work(&procs, &cwds, None, None), [] as [Proc; 0]);
         // The cook's: its check, and the server its agent left behind; not
         // the shell the owner opened in the worktree.
         assert_eq!(
@@ -1243,9 +1246,9 @@ mod tests {
         );
         assert_eq!(pids(task_work(&procs, &cwds, None, wt)), [600]);
         // A runner still in front: its agent and itself are no work.
-        assert!(task_work(&procs, &cwds, Some(500), None).is_empty());
+        assert_eq!(task_work(&procs, &cwds, Some(500), None), [] as [Proc; 0]);
         // A pid that no longer runs has no tree.
-        assert!(task_work(&procs, &cwds, Some(999), None).is_empty());
+        assert_eq!(task_work(&procs, &cwds, Some(999), None), [] as [Proc; 0]);
     }
 
     #[test]
@@ -1284,7 +1287,10 @@ mod tests {
         let pids: Vec<u32> = builds(&mine).iter().map(|p| p.pid).collect();
         assert_eq!(pids, [310, 320, 330]);
         // Another worktree's processes are never its builds.
-        assert!(builds(&owned(&procs, &cwds, Path::new("/w/other"))).is_empty());
+        assert_eq!(
+            builds(&owned(&procs, &cwds, Path::new("/w/other"))),
+            [] as [Proc; 0]
+        );
     }
 
     #[test]
@@ -1541,7 +1547,7 @@ mod tests {
             cwds: m.cwds.clone(),
             complete: true,
         };
-        assert!(sweep_once(&home, "t1", &later, true).is_empty());
+        assert_eq!(sweep_once(&home, "t1", &later, true), [] as [String; 0]);
     }
 
     #[test]
@@ -1610,10 +1616,13 @@ mod tests {
             start(3_600, "sed -n 1p f"),
             start(3_500, "cat > f <<'EOF'\nx\nEOF"),
         ]);
-        assert!(sweep_once(&home, "t1", &machine(&[]), true).is_empty());
+        assert_eq!(
+            sweep_once(&home, "t1", &machine(&[]), true),
+            [] as [String; 0]
+        );
         // The agent, its pane shell and its tool server run long, but are not
         // commands.
-        assert!(long_running(&machine(&[]).procs, LIMIT).is_empty());
+        assert_eq!(long_running(&machine(&[]).procs, LIMIT), [] as [&Proc; 0]);
     }
 
     #[test]
@@ -1687,7 +1696,10 @@ mod tests {
     fn a_preview_leaves_the_task_files_byte_identical() {
         let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
         let before = files(home.root());
-        assert!(sweep_once(&home, "t1", &machine(&hung_test()), false).is_empty());
+        assert_eq!(
+            sweep_once(&home, "t1", &machine(&hung_test()), false),
+            [] as [String; 0]
+        );
         assert_eq!(files(home.root()), before);
         // The preview recorded nothing: the confirmed sweep still alerts.
         assert_eq!(
@@ -1714,7 +1726,7 @@ mod tests {
             complete: false,
             ..machine(&hung_test())
         };
-        assert!(sweep_once(&home, "t1", &partial, true).is_empty());
+        assert_eq!(sweep_once(&home, "t1", &partial, true), [] as [String; 0]);
         assert_eq!(files(home.root()), before);
     }
 
@@ -1747,7 +1759,7 @@ mod tests {
             text.contains("launched by the agent's command `exec cargo test`"),
             "{text}"
         );
-        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+        assert_eq!(sweep_once(&home, "t1", &m, true), [] as [String; 0]);
     }
 
     /// The harness's git watcher and the shell that runs it, as `ps` shows
@@ -1781,9 +1793,9 @@ mod tests {
                 (261, ProcKind::Helper),
             ]
         );
-        assert!(work(&mine).is_empty());
+        assert_eq!(work(&mine), [] as [&Proc; 0]);
         let m = Machine { cwds, ..m };
-        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+        assert_eq!(sweep_once(&home, "t1", &m, true), [] as [String; 0]);
     }
 
     #[test]
@@ -1908,7 +1920,7 @@ mod tests {
             proc(261, 260, 7_000, "node /n/server-github/dist/index.js"),
             proc(270, 200, 7_000, "caffeinate -i -w 200"),
         ]);
-        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+        assert_eq!(sweep_once(&home, "t1", &m, true), [] as [String; 0]);
     }
 
     #[test]
@@ -1934,7 +1946,7 @@ mod tests {
         assert_eq!(tries, 1);
         assert_eq!(records(&home), before, "nothing recorded");
         assert_eq!(sweep_once(&home, "t1", &m, true).len(), 1);
-        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+        assert_eq!(sweep_once(&home, "t1", &m, true), [] as [String; 0]);
     }
 
     #[test]
@@ -1976,7 +1988,10 @@ mod tests {
         let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
         let held = SweepLock::take(&home).ok().flatten();
         assert!(held.is_some());
-        assert!(sweep_once(&home, "t1", &machine(&hung_test()), true).is_empty());
+        assert_eq!(
+            sweep_once(&home, "t1", &machine(&hung_test()), true),
+            [] as [String; 0]
+        );
         drop(held);
         assert_eq!(
             sweep_once(&home, "t1", &machine(&hung_test()), true).len(),
@@ -2057,7 +2072,7 @@ mod tests {
 
     #[test]
     fn odd_lines_and_times_are_skipped() {
-        assert!(parse_ps("garbage\n  1 x 00:01 0 0 a").is_empty());
+        assert_eq!(parse_ps("garbage\n  1 x 00:01 0 0 a"), [] as [Proc; 0]);
         assert_eq!(etime_secs("01-02:04:53"), Some(26 * 3600 + 4 * 60 + 53));
         assert_eq!(etime_secs("bad"), None);
         assert!(parse_cwds("").is_empty());

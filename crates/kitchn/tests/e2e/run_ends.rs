@@ -11,7 +11,7 @@ fn typed_into_sous(k: &Kitchen) -> String {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    k.pane(&block).map(|p| p.input()).unwrap_or_default()
+    k.pane(&block).map_or_default(|p| p.input())
 }
 
 /// `kitchn research` from shop's checkout: the task's id and result path.

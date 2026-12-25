@@ -84,7 +84,7 @@ fn behind_and_clean_offers_a_fast_forward_that_runs_on_yes() {
         run.stdout
     );
     assert_eq!(head(&k, &k.repo), tip);
-    assert!(offers(&k).is_empty());
+    assert_eq!(offers(&k), [] as [Value; 0]);
 }
 
 #[test]
@@ -93,10 +93,7 @@ fn a_tree_changed_after_the_offer_is_refused_and_left_alone() {
     let before = head(&k, &k.repo);
     origin_moves_on(&k, 1);
     k.start();
-    let n = offers(&k)
-        .first()
-        .map(|q| q["n"].to_string())
-        .unwrap_or_default();
+    let n = offers(&k).first().map_or_default(|q| q["n"].to_string());
     std::fs::write(k.repo.join("README.md"), "# edited\n").unwrap_or_else(|e| unreachable!("{e}"));
     let run = k.kitchn(&[
         "answer",
@@ -125,7 +122,7 @@ fn a_tree_changed_after_the_offer_is_refused_and_left_alone() {
     assert_eq!(offers(&k).len(), 1);
     k.kitchn(&["answer", "--by", "owner", "--q", &n, "shop-sous", "not now"])
         .ok("not now");
-    assert!(offers(&k).is_empty());
+    assert_eq!(offers(&k), [] as [Value; 0]);
     assert_eq!(head(&k, &k.repo), before);
 }
 
@@ -143,7 +140,7 @@ fn a_dirty_tree_or_a_diverged_main_is_not_offered() {
         "{}",
         run.stdout
     );
-    assert!(offers(&k).is_empty());
+    assert_eq!(offers(&k), [] as [Value; 0]);
 
     // Diverged: a local commit origin lacks.
     let k = Kitchen::new();
@@ -160,7 +157,7 @@ fn a_dirty_tree_or_a_diverged_main_is_not_offered() {
         "{}",
         run.stdout
     );
-    assert!(offers(&k).is_empty());
+    assert_eq!(offers(&k), [] as [Value; 0]);
     assert_eq!(head(&k, &k.repo), mine);
 
     // On another branch: main is left as it is.
@@ -174,7 +171,7 @@ fn a_dirty_tree_or_a_diverged_main_is_not_offered() {
         "{}",
         run.stdout
     );
-    assert!(offers(&k).is_empty());
+    assert_eq!(offers(&k), [] as [Value; 0]);
 }
 
 #[test]
@@ -182,10 +179,7 @@ fn a_yes_after_the_checkout_caught_up_closes_the_question_as_done() {
     let k = Kitchen::new();
     let tip = origin_moves_on(&k, 1);
     k.start();
-    let n = offers(&k)
-        .first()
-        .map(|q| q["n"].to_string())
-        .unwrap_or_default();
+    let n = offers(&k).first().map_or_default(|q| q["n"].to_string());
     // As if a fast-forward merged and then stopped before recording it.
     k.git(&k.repo, &["merge", "-q", "--ff-only", "origin/main"]);
     let run = k
@@ -205,7 +199,7 @@ fn a_yes_after_the_checkout_caught_up_closes_the_question_as_done() {
         "{}",
         run.stdout
     );
-    assert!(offers(&k).is_empty());
+    assert_eq!(offers(&k), [] as [Value; 0]);
     assert_eq!(head(&k, &k.repo), tip);
     let q = k
         .questions("shop-sous")

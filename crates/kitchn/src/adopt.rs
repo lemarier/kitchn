@@ -271,7 +271,7 @@ fn parse_pull(json: &str, now: &str) -> Result<Pull> {
         None
     };
     Ok(Pull {
-        author: o.author.map(|a| a.login).unwrap_or_default(),
+        author: o.author.map_or_default(|a| a.login),
         change,
         ci,
         fork,
@@ -661,13 +661,11 @@ fn reserve(home: &Home, plan: &Plan<'_>, _pull: &PullLock) -> Result<Reserved> {
     let key = format!("pr{n}");
     let stem = format!("{}-{key}", repo.name);
     let worktrees = home.root().join("worktrees").join(&repo.name);
-    let mut taken: Vec<u32> = fs::read_dir(&worktrees)
-        .map(|d| {
-            d.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter_map(|f| attempt_of(&key, &f))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut taken: Vec<u32> = fs::read_dir(&worktrees).map_or_default(|d| {
+        d.filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|f| attempt_of(&key, &f))
+            .collect()
+    });
     for id in home.task_ids()? {
         if let Some(a) = attempt_of(&stem, id.as_str())
             && home.load(&id).is_ok_and(|m| m.role == Role::Cook)
@@ -1434,8 +1432,7 @@ mod tests {
             "now",
         )
         .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string());
         assert!(err.contains("from a fork GitHub does not name"), "{err}");
     }
 
@@ -1628,8 +1625,7 @@ mod tests {
         );
         let err = parent_in(&[l(76, "lower", false), l(75, "lower", false)], "lower", 77)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.contains("several open pull requests come from (#76, #75)"),
             "{err}"
@@ -1665,7 +1661,7 @@ mod tests {
             items.first().map(|a| (a.title.as_str(), a.draft)),
             Some(("Cart fix", true))
         );
-        assert!(adoptable_in(&[], &[], None).is_empty());
+        assert_eq!(adoptable_in(&[], &[], None), [] as [Adoptable; 0]);
     }
 
     fn adopted_meta(push: PushTarget, ownership: Ownership) -> TaskMeta {
@@ -1697,8 +1693,7 @@ mod tests {
         assert!(push_gate(&m, AskAction::Decision).is_ok());
         let err = push_gate(&m, AskAction::Pr)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.contains("there is no pull request to open; ask to push to acme/shop's bob/cart"),
             "{err}"
@@ -1714,8 +1709,7 @@ mod tests {
         assert!(push_gate(&adopted_meta(fork(true), foreign.clone()), AskAction::Push).is_ok());
         let err = push_gate(&adopted_meta(fork(false), foreign), AskAction::Push)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             err.starts_with("kitchn cannot push shop-pr77 to the fork eve/shop's cart"),
             "{err}"

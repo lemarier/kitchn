@@ -342,8 +342,7 @@ mod tests {
         let refused = |p: &str, t: Option<u64>| {
             Watch::new(None, None, Some(p), t)
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
+                .map_or_default(|e| e.to_string())
         };
         assert!(refused(r"(\d+) done", None).contains("give --total"));
         assert!(refused(r"(\d+) done", Some(0)).contains("above 0"));

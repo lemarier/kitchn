@@ -690,13 +690,11 @@ fn read(dir: &Path) -> Result<(std::path::PathBuf, Vec<Item>)> {
         .map_err(|_| anyhow!("the GitHub reader panicked"))?
         .with_context(|| format!("could not read issues for {}", repo.slug))?;
     let data: RepoData = serde_json::from_str(&text).context("reading GitHub's answer")?;
-    let tops: BTreeSet<String> = fs::read_dir(&repo.root)
-        .map(|rd| {
-            rd.filter_map(std::result::Result::ok)
-                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let tops: BTreeSet<String> = fs::read_dir(&repo.root).map_or_default(|rd| {
+        rd.filter_map(std::result::Result::ok)
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect()
+    });
     let named: BTreeMap<u64, BTreeSet<String>> = data
         .issues
         .nodes
@@ -783,7 +781,7 @@ mod tests {
         let alias = not_listed(&local, &origin, Some("git@gh-work:acme/shop.git"), None);
         assert_eq!(alias, Some(NotListed::UnknownHost("gh-work".into())));
         assert_eq!(
-            alias.map(|a| a.to_string()).unwrap_or_default(),
+            alias.map_or_default(|a| a.to_string()),
             "origin's host gh-work is not GitHub, GitLab or Azure DevOps to kitchn"
         );
         // Detection's reason, with its fix, comes first when there is one.
@@ -796,7 +794,7 @@ mod tests {
         );
         assert_eq!(alias, Some(NotListed::NoCodeHost(why.into())));
         assert_eq!(
-            alias.map(|a| a.to_string()).unwrap_or_default(),
+            alias.map_or_default(|a| a.to_string()),
             format!("no code host, so no issues: {why}")
         );
         assert_eq!(
@@ -822,9 +820,8 @@ mod tests {
             "https://git.example.org/acme/shop#s3cret-pw",
             "https://git.example.org/shop?t=s3cret-pw",
         ] {
-            let shown = not_listed(&local, &origin, Some(url), None)
-                .map(|w| w.to_string())
-                .unwrap_or_default();
+            let shown =
+                not_listed(&local, &origin, Some(url), None).map_or_default(|w| w.to_string());
             assert!(
                 !shown.is_empty() && !shown.contains("s3cret") && !shown.contains("8443"),
                 "{url}: {shown}"
@@ -846,8 +843,7 @@ mod tests {
                 Some("https://me:s3cret-pw@git.example.org/shop"),
                 None
             )
-            .map(|w| w.to_string())
-            .unwrap_or_default(),
+            .map_or_default(|w| w.to_string()),
             "origin's URL https://git.example.org/shop is not one kitchn can read"
         );
     }

@@ -1400,8 +1400,7 @@ mod tests {
         let why = |h: &House| {
             h.land_with("true", false, pass)
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
+                .map_or_default(|e| e.to_string())
         };
         h.cooks[1].extra.insert("base".into(), "origin/next".into());
         assert!(
@@ -1515,6 +1514,6 @@ mod tests {
             i
         });
         assert_eq!(out, [Some(0), None, Some(2)]);
-        assert!(each(0, 3, |i| i).is_empty());
+        assert_eq!(each(0, 3, |i| i), [] as [Option<usize>; 0]);
     }
 }

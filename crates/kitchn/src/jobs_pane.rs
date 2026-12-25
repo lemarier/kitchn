@@ -301,7 +301,10 @@ mod tests {
         let meta = cook(&home, &serde_json::json!({}));
         open(&home, &rex, &meta);
         assert_eq!(line_of(tmp.path(), "split"), None);
-        assert!(kitchn_core::recent_activity(&home, &meta.id, 1).is_empty());
+        assert_eq!(
+            kitchn_core::recent_activity(&home, &meta.id, 1),
+            [] as [kitchn_core::Activity; 0]
+        );
     }
 
     #[test]

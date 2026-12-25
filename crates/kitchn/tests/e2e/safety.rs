@@ -209,8 +209,7 @@ fn two_cooks_of_one_brief_at_once_make_one_cook() {
     let refused = outs
         .iter()
         .find(|o| !o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|o| String::from_utf8_lossy(&o.stderr).into_owned());
     assert!(
         refused.contains("shop-count-the-shop-s-visitors is already open"),
         "{refused}"

@@ -406,7 +406,7 @@ fn a_job_s_end_is_typed_into_its_idle_cook_without_the_watcher() {
             .contains("\x1b]7501;state=idle")
             .then_some(())
     });
-    let typed_before = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let typed_before = k.pane(&block).map_or_default(|p| p.input());
     assert!(!typed_before.contains("kitchn job:"), "{typed_before}");
 
     // No watcher runs here, so no minute sweep: only the job's own end
@@ -437,7 +437,7 @@ fn a_job_s_end_is_typed_into_its_idle_cook_without_the_watcher() {
         .kitchn(&["job", "sweep", "--confirm"])
         .ok("kitchn job sweep");
     assert_eq!(sweep.stdout, "");
-    let told = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let told = k.pane(&block).map_or_default(|p| p.input());
     assert_eq!(told.matches("kitchn job: your job 1").count(), 1, "{told}");
     drop(reaper);
 }

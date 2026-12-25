@@ -101,8 +101,11 @@ mod tests {
 
     #[test]
     fn nothing_is_stale_without_other_reviews() {
-        assert!(stale_heads(&[], "app", 12, "abcdef0").is_empty());
-        assert!(stale_heads(&ids(&["app-pr12-abcdef0"]), "app", 12, "abcdef0").is_empty());
+        assert_eq!(stale_heads(&[], "app", 12, "abcdef0"), [] as [String; 0]);
+        assert_eq!(
+            stale_heads(&ids(&["app-pr12-abcdef0"]), "app", 12, "abcdef0"),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -115,6 +118,6 @@ mod tests {
             "app-i12",
             "app-pr12-xyz1234",
         ]);
-        assert!(stale_heads(&all, "app", 12, "abcdef0").is_empty());
+        assert_eq!(stale_heads(&all, "app", 12, "abcdef0"), [] as [String; 0]);
     }
 }

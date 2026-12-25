@@ -1320,8 +1320,11 @@ mod tests {
                 ("10:03", "sed -n 1p f", false)
             ]
         );
-        assert!(run_starts("").is_empty());
-        assert!(run_starts("garbage\n{\"event\":\"end\",\"id\":\"t1\",\"at\":\"x\"}\n").is_empty());
+        assert_eq!(run_starts(""), [] as [RunStart; 0]);
+        assert_eq!(
+            run_starts("garbage\n{\"event\":\"end\",\"id\":\"t1\",\"at\":\"x\"}\n"),
+            [] as [RunStart; 0]
+        );
     }
 
     #[test]
@@ -1398,7 +1401,7 @@ mod tests {
             event(Phase::Stop, &input("Bash", "t1", "ls", false), "t"),
             None
         );
-        assert!(open_runs("garbage\n").is_empty());
+        assert_eq!(open_runs("garbage\n"), [] as [OpenRun; 0]);
     }
 
     /// What the live probe saw: Claude Code's and Codex's hook input inside
@@ -1489,12 +1492,12 @@ mod tests {
             matches!(&stop, Some(RunEvent::SubagentStop { transcript: Some(t), .. }) if t.ends_with("rollout-x.jsonl"))
         );
         let ended = format!("{text}\n{}", log(&stop.into_iter().collect::<Vec<_>>()));
-        assert!(live_helpers(&ended).is_empty());
+        assert_eq!(live_helpers(&ended), [] as [Helper; 0]);
         // Subagent lines are no commands, and a command's lines no helpers.
         assert_eq!(open_runs(&text).len(), 1);
         assert_eq!(run_starts(&text).len(), 1);
-        assert!(live_helpers("").is_empty());
-        assert!(live_helpers("garbage\n").is_empty());
+        assert_eq!(live_helpers(""), [] as [Helper; 0]);
+        assert_eq!(live_helpers("garbage\n"), [] as [Helper; 0]);
     }
 
     #[test]

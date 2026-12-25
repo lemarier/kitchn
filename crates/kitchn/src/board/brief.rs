@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn an_empty_brief_and_a_zero_width_still_draw() {
-        assert!(lines("", 10).is_empty());
+        assert_eq!(lines("", 10), [] as [Line<'_>; 0]);
         assert_eq!(text(&lines("\n", 10)), [""]);
         // No room at all: one column, every character on a row.
         assert_eq!(text(&lines("ab", 0)), ["a", "b"]);

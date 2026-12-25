@@ -74,8 +74,8 @@ fn a_cook_in_a_folder_kitchn_was_never_told_to_use_waits_for_the_owner() {
             .filter(|s| s.contains("enter to confirm"))
     });
     assert!(screen.contains(" ❯ No, exit"), "{screen}");
-    assert!(trusted(&k).is_empty());
-    let keys = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    assert_eq!(trusted(&k), [] as [Value; 0]);
+    let keys = k.pane(&block).map_or_default(|p| p.input());
     assert_eq!(keys, "", "no key in it");
 }
 
@@ -89,7 +89,7 @@ fn a_trust_prompt_for_another_folder_is_left_to_the_owner() {
         "{}",
         run.stderr
     );
-    assert!(trusted(&k).is_empty());
+    assert_eq!(trusted(&k), [] as [Value; 0]);
 }
 
 #[test]

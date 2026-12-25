@@ -506,7 +506,7 @@ mod tests {
     }
 
     fn err(r: Result<u32>) -> String {
-        r.err().map(|e| e.to_string()).unwrap_or_default()
+        r.err().map_or_default(|e| e.to_string())
     }
 
     #[test]
@@ -633,8 +633,7 @@ mod tests {
         let text = question_text("again", None, &changes);
         let again = register(&home, &mut meta, &text, &dest(), payload)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(
             again.contains(&format!("already waiting on Q{n}")),
             "{again}"

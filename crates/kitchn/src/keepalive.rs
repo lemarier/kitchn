@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(pass(Instant::now()).len(), 4);
         assert_eq!(last_tried(&home, "c"), 0);
 
-        assert!(pass(Instant::now() + PROJECTS_LIMIT).is_empty());
+        assert_eq!(pass(Instant::now() + PROJECTS_LIMIT), [] as [String; 0]);
         let ran = fs::read_to_string(tmp.path().join("ran")).unwrap_or_default();
         assert_eq!(ran.lines().collect::<Vec<_>>(), ["c", "d", "a", "b"]);
     }
@@ -858,7 +858,10 @@ mod tests {
         let exe = crate::watch::test_kitchn::stand_in(tmp.path());
         assert!(matches!(house_watcher(&home, &rex, &exe), Ok(true)));
         assert_eq!(crate::test_rex::calls(tmp.path()), "");
-        assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
+        assert_eq!(
+            crate::watch::test_kitchn::starts(tmp.path(), 0),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -1207,7 +1210,10 @@ mod tests {
             crate::board_keep::agent(&rex, &home, "eu", Some(&block)),
             crate::board_keep::Running::Ours
         );
-        assert!(opening_calls(&crate::test_rex::calls(tmp.path())).is_empty());
+        assert_eq!(
+            opening_calls(&crate::test_rex::calls(tmp.path())),
+            [] as [&str; 0]
+        );
     }
 
     #[test]
@@ -1240,7 +1246,10 @@ mod tests {
             matches!(found.as_slice(), [(_, Ok((_, Keep::Open)))]),
             "{found:?}"
         );
-        assert!(opening_calls(&crate::test_rex::calls(tmp.path())).is_empty());
+        assert_eq!(
+            opening_calls(&crate::test_rex::calls(tmp.path())),
+            [] as [&str; 0]
+        );
     }
 
     #[test]

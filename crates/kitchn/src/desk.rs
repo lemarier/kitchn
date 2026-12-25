@@ -429,7 +429,7 @@ mod tests {
         let posted = meta(serde_json::json!({"due": 7_200, "posted_review": {
             "id": 9, "url": "", "at": "t", "head": "h", "q": 1}}));
         assert_eq!(note(&posted, 0), ["posted 9"]);
-        assert!(note(&meta(serde_json::json!({})), 0).is_empty());
+        assert_eq!(note(&meta(serde_json::json!({})), 0), [] as [String; 0]);
     }
 
     #[test]

@@ -1302,8 +1302,8 @@ mod tests {
             ]
         );
         // Not one key fits: no rows (the bar then cuts the first).
-        assert!(super::rows(&k, 3, 3).is_empty());
-        assert!(super::rows(&[], 40, 3).is_empty());
+        assert_eq!(super::rows(&k, 3, 3), [] as [Vec<Key>; 0]);
+        assert_eq!(super::rows(&[], 40, 3), [] as [Vec<Key>; 0]);
     }
 
     #[test]
@@ -1415,8 +1415,7 @@ mod tests {
             keys(mode)
                 .into_iter()
                 .find(|k| k.does == does)
-                .map(|k| k.targets())
-                .unwrap_or_default()
+                .map_or_default(|k| k.targets())
         };
         assert_eq!(
             find(tasks(true, 2, false), "views"),
@@ -1443,8 +1442,14 @@ mod tests {
             find(tasks(true, 2, false), "open"),
             [(0, 6, plain(KeyCode::Enter))]
         );
-        assert!(find(Mode::ConfirmAnswer, "send").is_empty());
-        assert!(find(questions(false, 2, true, true), "your own").is_empty());
+        assert_eq!(
+            find(Mode::ConfirmAnswer, "send"),
+            [] as [(usize, usize, KeyEvent); 0]
+        );
+        assert_eq!(
+            find(questions(false, 2, true, true), "your own"),
+            [] as [(usize, usize, KeyEvent); 0]
+        );
     }
 
     #[test]

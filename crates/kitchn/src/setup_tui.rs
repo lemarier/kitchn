@@ -167,15 +167,13 @@ impl Opened {
                 current
                     .projects
                     .get(p)
-                    .map(|c| c.stations.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|c| c.stations.clone())
             },
         );
         let review_guide = project
             .and_then(|p| current.projects.get(p))
             .and_then(|p| p.review_guide.as_ref())
-            .map(ToString::to_string)
-            .unwrap_or_default();
+            .map_or_default(ToString::to_string);
         Self {
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
@@ -639,11 +637,7 @@ impl Form {
         }
         if let Some(p) = &self.project {
             // What the project stores: saved as it is (save_choice).
-            let fresh = base
-                .projects
-                .get(p)
-                .map(|x| x.stations.clone())
-                .unwrap_or_default();
+            let fresh = base.projects.get(p).map_or_default(|x| x.stations.clone());
             let own = apply_changes(&fresh, &was.own, &self.own);
             c.stations = self.base.overridden_by(&own);
             let stored = c.projects.entry(p.clone()).or_default();

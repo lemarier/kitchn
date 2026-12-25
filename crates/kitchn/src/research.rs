@@ -544,7 +544,7 @@ mod tests {
         let sha = detached_checkout(&repo, &wt, None).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(sha, git(&root, &["rev-parse", "HEAD"]).trim());
         assert_eq!(git(&wt, &["rev-parse", "HEAD"]).trim(), sha);
-        assert!(git(&wt, &["branch", "--show-current"]).trim().is_empty());
+        assert_eq!(git(&wt, &["branch", "--show-current"]).trim(), "");
         let again = detached_checkout(&repo, &wt, Some("trunk"));
         assert_eq!(again.ok(), Some(sha));
     }
@@ -579,8 +579,7 @@ mod tests {
         );
         let err = detached_checkout(&repo, &wt, None)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("at another commit"), "{err}");
     }
 
@@ -608,8 +607,7 @@ mod tests {
         detached_checkout(&first, &wt, Some("HEAD")).unwrap_or_else(|e| unreachable!("{e}"));
         let err = detached_checkout(&second, &wt, Some("HEAD"))
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("belongs to another repository"), "{err}");
         assert!(detached_checkout(&first, &wt, Some("HEAD")).is_ok());
     }
@@ -632,8 +630,7 @@ mod tests {
     fn refusal(repo: &Repo, wt: &Path) -> String {
         detached_checkout(repo, wt, None)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default()
+            .map_or_default(|e| e.to_string())
     }
 
     #[test]

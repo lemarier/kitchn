@@ -438,7 +438,7 @@ pub mod tests {
             if can_apply() {
                 return Some(made.unwrap_or_else(|e| unreachable!("{e:#}")));
             }
-            let why = made.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let why = made.err().map_or_default(|e| format!("{e:#}"));
             assert!(why.contains("the sandbox could not be applied"), "{why}");
             None
         }
@@ -598,10 +598,10 @@ pub mod tests {
         s.program = SEATBELT.into();
         s.profile = "(version 1)(no-such-rule)".into();
         let why = s.applied(Duration::from_secs(60)).err();
-        let why = why.map(|e| format!("{e:#}")).unwrap_or_default();
+        let why = why.map_or_default(|e| format!("{e:#}"));
         assert!(why.contains("the sandbox could not be applied"), "{why}");
         let gone = k.sandbox(Path::new("/no/such/program")).err();
-        let gone = gone.map(|e| format!("{e:#}")).unwrap_or_default();
+        let gone = gone.map_or_default(|e| format!("{e:#}"));
         assert!(gone.contains("running /no/such/program"), "{gone}");
         // Without a home there is nothing to keep out of reach.
         let places = Places {
@@ -629,7 +629,7 @@ pub mod tests {
                 k.root.join("kr/checks"),
             ] {
                 let refused = k.sandbox_with(&stand_in, &[(name, dir.clone())]).err();
-                let why = refused.map(|e| e.to_string()).unwrap_or_default();
+                let why = refused.map_or_default(|e| e.to_string());
                 assert!(
                     why.starts_with(&format!("{name} is ")),
                     "{}: {why}",

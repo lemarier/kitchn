@@ -243,7 +243,7 @@ fn a_line_is_typed_only_into_an_empty_prompt() {
             }
             Some(busy) => {
                 assert_eq!(typed, Typed::Busy(busy));
-                assert!(sent(tmp.path()).is_empty());
+                assert_eq!(sent(tmp.path()), [] as [String; 0]);
             }
         }
     }
@@ -258,7 +258,7 @@ fn a_closed_pane_takes_nothing_and_a_refusal_is_an_error() {
         ok(type_line(&home, &closed, &block(), "go")),
         Typed::Busy(Busy::Closed)
     );
-    assert!(sent(tmp.path()).is_empty());
+    assert_eq!(sent(tmp.path()), [] as [String; 0]);
     let down = crate::test_rex::script(tmp.path(), "  capture*) exit 1 ;;\n  *) exit 0 ;;");
     assert!(type_line(&home, &down, &block(), "go").is_err());
 }
@@ -280,7 +280,7 @@ fn text_in_the_prompt_is_never_cleared_not_even_kitchns_own() {
             ok(type_line(&home, &rex, &block(), line)),
             Typed::Busy(Busy::Draft)
         );
-        assert!(sent(tmp.path()).is_empty());
+        assert_eq!(sent(tmp.path()), [] as [String; 0]);
     }
 }
 
@@ -472,7 +472,7 @@ fn a_pane_another_kitchn_types_into_is_busy_and_another_pane_is_not() {
         ok(type_line(&home, &rex, &block(), "go")),
         Typed::Busy(Busy::Writer)
     );
-    assert!(sent(tmp.path()).is_empty());
+    assert_eq!(sent(tmp.path()), [] as [String; 0]);
     let next = ok(BlockId::new("block:2"));
     assert!(ok(PaneLock::take(&home, &next)).is_some());
     drop(other);
@@ -547,7 +547,7 @@ fn settling_presses_nothing_in_any_other_dialog() {
             ok(settle(&held(tmp.path()), &rex, &block(), Duration::ZERO)),
             Look::Busy(Busy::Dialog)
         );
-        assert!(sent(tmp.path()).is_empty());
+        assert_eq!(sent(tmp.path()), [] as [String; 0]);
     }
 }
 

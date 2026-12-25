@@ -97,8 +97,7 @@ fn told_once_then_redrafted(k: &Kitchen, repo: &Path, cook_wt: &Path) -> String 
     let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let told = || {
         k.pane(&sous)
-            .map(|p| p.input())
-            .unwrap_or_default()
+            .map_or_default(|p| p.input())
             .matches("shop's context is 1 commits old: run kitchn context")
             .count()
     };
@@ -242,7 +241,7 @@ fn a_checkout_without_origin_is_refused_before_anything_starts() {
         "{}",
         run.stderr
     );
-    assert!(context_runs(&k).is_empty());
+    assert_eq!(context_runs(&k), [] as [Value; 0]);
     let made = fs::read_dir(k.kr_home().join("worktrees/shop")).is_ok_and(|d| {
         d.filter_map(std::result::Result::ok)
             .any(|e| e.file_name().to_string_lossy().starts_with("context-"))

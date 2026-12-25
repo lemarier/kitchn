@@ -346,7 +346,7 @@ mod tests {
         let now = "2026-12-21T15:00:00Z";
         let odd = vec!["just words".to_owned()];
         assert_eq!(text(&event_lines(&odd, now, 40)), ["just words"]);
-        assert!(event_lines(&[], now, 40).is_empty());
+        assert_eq!(event_lines(&[], now, 40), [] as [Line<'_>; 0]);
         let one = vec!["2026-12-21T14:58:00Z info done and dusted".to_owned()];
         assert_eq!(text(&event_lines(&one, now, 12)), ["done and", "dusted"]);
     }

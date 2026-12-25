@@ -951,14 +951,13 @@ impl RexCli {
         })?;
         Ok(v.get("clients")
             .and_then(|c| c.as_array())
-            .map(|all| {
+            .map_or_default(|all| {
                 all.iter()
                     .filter(|c| c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app"))
                     .filter(|c| c.get("connection_state").and_then(|s| s.as_str()) != Some("lost"))
                     .filter_map(|c| c.get("client_id")?.as_str().map(str::to_owned))
                     .collect()
-            })
-            .unwrap_or_default())
+            }))
     }
 
     /// Whether app client `client` of `block`'s server offers `action` (`client.tab.unread`):
@@ -1552,7 +1551,7 @@ mod tests {
             .pane_process(&block())
             .unwrap_or_else(|e| unreachable!("{e}"))
             .unwrap_or_else(|| unreachable!("the pane is there"));
-        assert!(p.ancestors.is_empty());
+        assert_eq!(p.ancestors, [] as [PaneProcessInfo; 0]);
         assert_eq!(p.foreground.and_then(|f| f.user_id), None);
     }
 
@@ -1676,10 +1675,10 @@ mod tests {
             0,
             r#"{"clients":[{"client_id":"client:cli"},{"client_id":"client:x","info":{"kind":"app"},"connection_state":"lost"}]}"#,
         );
-        assert!(
+        assert_eq!(
             none.app_clients(&block())
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .is_empty()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            [] as [String; 0]
         );
         let junk = fake_rex(tmp.path(), 0, "not json");
         assert!(matches!(junk.app_clients(&block()), Err(Error::Rex { .. })));

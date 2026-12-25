@@ -65,7 +65,7 @@ impl Review {
     /// Who reviewed, and what they said.
     #[must_use]
     pub fn said(self) -> (String, String) {
-        (self.author.map(|a| a.login).unwrap_or_default(), self.state)
+        (self.author.map_or_default(|a| a.login), self.state)
     }
 }
 
@@ -957,9 +957,9 @@ mod tests {
             &mut told,
         );
         let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(told.queued.is_empty());
+        assert_eq!(told.queued, [] as [(String, String); 0]);
         assert_eq!(told.delivered, 0);
-        assert!(feed(&home, &stale.id).is_empty());
+        assert_eq!(feed(&home, &stale.id), [] as [String; 0]);
         assert_eq!(back.pr, Some(9));
         assert_eq!(back.extra_str("ci_state"), None);
         assert_eq!(back.extra_str("ci_told"), None);
@@ -989,8 +989,8 @@ mod tests {
             &mut told,
         );
         let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(told.queued.is_empty());
-        assert!(feed(&home, &stale.id).is_empty());
+        assert_eq!(told.queued, [] as [(String, String); 0]);
+        assert_eq!(feed(&home, &stale.id), [] as [String; 0]);
         assert_eq!(back.extra_str("ci_head").as_deref(), Some("newer"));
         assert_eq!(back.extra_str("ci_state").as_deref(), Some("green"));
     }
@@ -1014,8 +1014,8 @@ mod tests {
             },
             &mut told,
         );
-        assert!(told.queued.is_empty());
-        assert!(feed(&home, &stale.id).is_empty());
+        assert_eq!(told.queued, [] as [(String, String); 0]);
+        assert_eq!(feed(&home, &stale.id), [] as [String; 0]);
     }
 
     #[test]

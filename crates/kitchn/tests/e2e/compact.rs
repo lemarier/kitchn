@@ -13,7 +13,7 @@ use crate::harness::{Kitchen, PROJECT, wait_for};
 /// What was typed into the sous-chef's pane.
 pub fn typed(k: &Kitchen) -> String {
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    k.pane(&block).map(|p| p.input()).unwrap_or_default()
+    k.pane(&block).map_or_default(|p| p.input())
 }
 
 /// `kitchn souschef compact`'s word on the sous-chef.

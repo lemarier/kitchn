@@ -704,8 +704,7 @@ impl PullNode {
     fn pull(self, read_at: &str) -> Pull {
         let checks = self
             .status_check_rollup
-            .map(|r| r.checks(&format!("{}/checks", self.url)))
-            .unwrap_or_default();
+            .map_or_default(|r| r.checks(&format!("{}/checks", self.url)));
         let reviews = self.reviews.unwrap_or_default();
         let comments = self.comments.unwrap_or_default();
         Pull {
@@ -831,8 +830,7 @@ fn parse(text: &str, branches: &[&str], now: u64) -> Result<Status> {
                 checks: b
                     .target
                     .status_check_rollup
-                    .map(|r| r.checks(""))
-                    .unwrap_or_default(),
+                    .map_or_default(|r| r.checks("")),
             });
         } else if key == "pullRequests" {
             let open: Nodes<PullNode> =

@@ -1134,7 +1134,10 @@ mod tests {
             got.last()
         );
         assert!(got.len() < 70, "{}", got.len());
-        assert!(tail_lines(&tmp.path().join("missing"), 5).is_empty());
+        assert_eq!(
+            tail_lines(&tmp.path().join("missing"), 5),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -1347,8 +1350,7 @@ exec '{exe}' \"$@\"\n"
         // A watcher that does not come up is then no success.
         let err = start_within(&home, &exe, START_PATIENCE)
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("kitchn watch --background"), "{err}");
 
         record(&home, std::process::id(), &installed(&home))
@@ -1441,8 +1443,7 @@ exec '{exe}' \"$@\"\n"
         let (home, exe) = dead_watcher(tmp.path());
         let err = start_with_server(&home, &exe, Duration::ZERO, Duration::ZERO, || false)
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("Rex's server does not answer"), "{err}");
         assert!(!tmp.path().join("starts").exists(), "nothing started");
         let log = recent_events(&home, 1).join("\n");
@@ -1456,8 +1457,7 @@ exec '{exe}' \"$@\"\n"
         // The stand-in logs its run and exits.
         let err = start_with_server(&home, &exe, Duration::ZERO, Duration::ZERO, || true)
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("it does not keep running"), "{err}");
     }
 
@@ -1487,8 +1487,7 @@ exec '{exe}' \"$@\"\n"
             bail!("ps did not answer")
         })
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
         assert!(err.contains("ps did not answer"), "{err}");
         assert!(err.contains("kitchn watch --background"), "{err}");
         assert!(matches!(child.try_wait(), Ok(Some(_))), "stopped");
@@ -1578,8 +1577,7 @@ exec '{exe}' \"$@\"\n"
         fs::remove_file(build_file(home)).unwrap_or_else(|e| unreachable!("{e}"));
         let err = start_within(home, exe, patience)
             .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
+            .map_or_default(|e| format!("{e:#}"));
         assert!(old.wait().is_ok_and(|s| !s.success()), "stopped");
         assert!(err.contains("kitchn watch --background"), "{err}");
         assert!(watcher_pid(home).is_none(), "none is left half started");

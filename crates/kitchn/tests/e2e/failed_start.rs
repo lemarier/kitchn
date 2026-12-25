@@ -144,7 +144,7 @@ fn a_model_the_inspector_cannot_use_is_retried_once_without_it() {
         first_row.map(|r| r["superseded_by"].clone()),
         Some(json!(second))
     );
-    assert!(k.questions("shop-sous").is_empty());
+    assert_eq!(k.questions("shop-sous"), [] as [Value; 0]);
     let told = told_sous(&k);
     assert!(
         told.contains(&format!("{first} failed on start (model not found:"))
@@ -231,7 +231,7 @@ fn a_cook_not_logged_in_is_retried_once_with_the_other_agent() {
         .filter_map(|r| r["agent"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(agents, ["claude", "codex"]);
-    assert!(k.questions("shop-sous").is_empty());
+    assert_eq!(k.questions("shop-sous"), [] as [Value; 0]);
     assert!(told_sous(&k).contains("retrying it once with codex instead"));
 }
 
@@ -309,7 +309,7 @@ fn a_retry_whose_pane_rex_cannot_confirm_keeps_its_claim() {
             .is_some_and(|l| l.ends_with("(unconfirmed)")),
         "{starting}"
     );
-    assert!(k.questions("shop-sous").is_empty());
+    assert_eq!(k.questions("shop-sous"), [] as [Value; 0]);
     assert!(k.pane(&block).is_none(), "its ended pane was closed");
     assert_eq!(opens(&k) - before, 1, "one open, for the retry");
     // The owner cannot start a second one over it either.

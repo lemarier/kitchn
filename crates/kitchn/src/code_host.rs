@@ -481,8 +481,7 @@ impl CodeHost {
                     "--jq",
                     ".[] | select(.state == \"open\") | .number",
                 ])
-                .map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect())
-                .unwrap_or_default(),
+                .map_or_default(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect()),
             Self::GitLab { .. } => self
                 .gitlab(&format!("issues/{number}/links"))
                 .ok()
@@ -974,13 +973,12 @@ fn gitlab_change(
     let approved_by: Vec<(String, String)> = approvals
         .and_then(|a| a.get("approved_by"))
         .and_then(serde_json::Value::as_array)
-        .map(|list| {
+        .map_or_default(|list| {
             list.iter()
                 .filter_map(|u| u.pointer("/user/username")?.as_str())
                 .map(|u| (u.to_owned(), "APPROVED".to_owned()))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     // GitLab calls a merge request "approved" when none is required: only
     // someone's approval, with none left to give, counts.
     let left = approvals
@@ -1032,50 +1030,48 @@ fn gitlab_threads(all: &serde_json::Value, which: Threads) -> String {
     let open = |n: &serde_json::Value| {
         resolvable(n) && n.get("resolved").and_then(serde_json::Value::as_bool) != Some(true)
     };
-    all.as_array()
-        .map(|threads| {
-            threads
-                .iter()
-                .filter_map(|d| d.get("notes")?.as_array())
-                .filter(|notes| match which {
-                    Threads::Unresolved => notes.iter().any(open),
-                    Threads::All => notes.iter().any(resolvable),
-                })
-                .map(|notes| {
-                    let place = notes.first().and_then(|n| n.get("position")).map_or_else(
-                        || "general".to_owned(),
-                        |p| {
-                            let line = p
-                                .get("new_line")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or_default();
-                            format!("{}:{line}", text(p, "new_path"))
-                        },
-                    );
-                    let said = notes
-                        .iter()
-                        .map(|n| {
-                            format!(
-                                "- {}: {}",
-                                n.pointer("/author/username")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("?"),
-                                text(n, "body")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let state = if notes.iter().any(open) {
-                        ""
-                    } else {
-                        " (resolved)"
-                    };
-                    format!("### {place}{state}\n{said}")
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        })
-        .unwrap_or_default()
+    all.as_array().map_or_default(|threads| {
+        threads
+            .iter()
+            .filter_map(|d| d.get("notes")?.as_array())
+            .filter(|notes| match which {
+                Threads::Unresolved => notes.iter().any(open),
+                Threads::All => notes.iter().any(resolvable),
+            })
+            .map(|notes| {
+                let place = notes.first().and_then(|n| n.get("position")).map_or_else(
+                    || "general".to_owned(),
+                    |p| {
+                        let line = p
+                            .get("new_line")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or_default();
+                        format!("{}:{line}", text(p, "new_path"))
+                    },
+                );
+                let said = notes
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "- {}: {}",
+                            n.pointer("/author/username")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("?"),
+                            text(n, "body")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let state = if notes.iter().any(open) {
+                    ""
+                } else {
+                    " (resolved)"
+                };
+                format!("### {place}{state}\n{said}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    })
 }
 
 #[cfg(test)]
@@ -1371,8 +1367,7 @@ mod tests {
         let err = local
             .create_issue("t", "b", &[])
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("no code host"), "{err}");
     }
 
@@ -1474,8 +1469,7 @@ mod tests {
         let err = local
             .create_issue("t", "b", &[])
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(err.contains("no code host"), "{err}");
     }
 

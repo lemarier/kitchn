@@ -1985,8 +1985,7 @@ pub mod tests {
         assert!(refuse_stacked(std::slice::from_ref(&stacked), Some("main")).is_ok());
         let why = refuse_stacked(&[plain, stacked], None)
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(why.starts_with("acme-1 is stacked on #7: "), "{why}");
 
         // Stacked by a rebase after it was chosen: seen under the lock.

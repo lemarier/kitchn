@@ -915,10 +915,7 @@ fn ask_release(home: &Home, outside: &impl Outside, cfg: &Config, now: u64) -> R
         let text = format!(
             "{} {listed}. Each keeps a pin and can be restored; to choose, answer \"pick\" with them, as \"pick {}\".",
             release_start(&project),
-            cooks
-                .first()
-                .map(|(m, _)| cook_label(m))
-                .unwrap_or_default()
+            cooks.first().map_or_default(|(m, _)| cook_label(m))
         );
         let options = [RELEASE_ALL.to_owned(), KEEP.to_owned(), PICK.to_owned()];
         let held = home.lock()?;

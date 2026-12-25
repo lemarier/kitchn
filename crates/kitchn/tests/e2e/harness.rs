@@ -321,12 +321,11 @@ impl Pane {
     pub fn command(&self) -> Vec<String> {
         read_json(&self.dir.join("command.json"))["command"]
             .as_array()
-            .map(|a| {
+            .map_or_default(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_default()
     }
 }
 
@@ -1013,14 +1012,11 @@ impl Kitchen {
         read_lines(&self.fakes().join("calls.jsonl"))
             .iter()
             .map(|c| {
-                c["argv"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                c["argv"].as_array().map_or_default(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
             })
             .collect()
     }
@@ -1098,14 +1094,11 @@ impl Kitchen {
         read_lines(&self.fakes().join("gh-calls.jsonl"))
             .iter()
             .map(|c| {
-                c["argv"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                c["argv"].as_array().map_or_default(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
             })
             .collect()
     }

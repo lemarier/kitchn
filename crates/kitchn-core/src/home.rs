@@ -287,6 +287,13 @@ impl Home {
         })
     }
 
+    /// Whether this thread holds the house lock: what waits on a pane, or
+    /// for another kitchn that does, asserts that it does not.
+    #[must_use]
+    pub fn held_here(&self) -> bool {
+        HELD.with_borrow(|held| held.contains(&self.root))
+    }
+
     /// [`Home::lock`], waiting at most `patience` for another holder:
     /// `None` when it still holds it then. For a step that can wait for its
     /// next turn, such as the watcher's look, rather than for a dishwash.

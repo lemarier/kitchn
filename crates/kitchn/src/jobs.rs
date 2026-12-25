@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job_log::{self, Count, LogEnd, Watch};
 use crate::orders::{Given, Line, Weight};
+use crate::pane_lock::LineLock;
 use crate::procs::{START_SLACK_SECS, etime_secs};
 use crate::util::{now_secs, utc_from_unix};
 
@@ -1261,8 +1262,8 @@ struct EndedWaits {
     /// typed, at most Rex's timeout and the house lock. Past it, the
     /// watcher's next minute tells what is still due.
     tell: Duration,
-    /// For the house lock before its line is typed: past it, the line
-    /// stays due and the job's lock is let go for the watcher's sweep.
+    /// For the task's line lock, then the house lock, before its line is
+    /// typed: past it, the line stays due and the job's lock is let go for the watcher's sweep.
     house: Duration,
 }
 
@@ -1536,20 +1537,22 @@ fn note_told(home: &Home, told: &Job) -> Result<()> {
     save(home, &fresh)
 }
 
-/// How long a line waits for the house lock before it is typed.
+/// How long a line waits for its task's line lock and the house lock, both
+/// together, before it is typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HouseWait {
-    /// As long as the holder keeps it (the watcher's sweep).
+    /// As long as their holders keep them (the watcher's sweep).
     Block,
     /// At most this long; past it, the line stays due (a job's own sweep,
     /// which holds the job's lock meanwhile).
     Within(Duration),
 }
 
-/// Types `text` into `task`'s pane, under the house lock as `kitchn tell`
+/// Types `text` into `task`'s pane, under its line lock as `kitchn tell`
 /// does, so tidy never closes the pane between this look and the line; the
 /// task is stamped as ordered, so its state reads working while it lands.
-/// A house lock not had within `wait` leaves the line due ([`Reach::Later`]).
+/// The house lock is held only to look at the record. Locks not had within
+/// `wait` leave the line due ([`Reach::Later`]).
 fn type_into_task(
     home: &Home,
     rex: &RexCli,
@@ -1558,18 +1561,29 @@ fn type_into_task(
     wait: HouseWait,
 ) -> Result<Reach> {
     let busy = "the house is busy (another kitchn holds its lock)";
-    let lock = match wait {
-        HouseWait::Block => home.lock().context(busy)?,
-        HouseWait::Within(patience) => match home.try_lock(patience).context(busy)? {
-            Some(lock) => lock,
-            None => return Ok(Reach::Later),
-        },
+    let (lines, lock) = match wait {
+        HouseWait::Block => {
+            let lines = LineLock::take(home, task)?;
+            (lines, home.lock().context(busy)?)
+        }
+        HouseWait::Within(patience) => {
+            let began = Instant::now();
+            let Some(lines) = LineLock::take_within(home, task, patience)? else {
+                return Ok(Reach::Later);
+            };
+            let left = patience.saturating_sub(began.elapsed());
+            let Some(lock) = home.try_lock(left).context(busy)? else {
+                return Ok(Reach::Later);
+            };
+            (lines, lock)
+        }
     };
     let meta = match home.load(task) {
         Ok(m) => m,
         Err(kitchn_core::Error::NoTask(_)) => return Ok(Reach::Nobody),
         Err(e) => return Err(e).with_context(|| format!("reading task {task}")),
     };
+    drop(lock);
     if !meta.is_open() {
         return Ok(Reach::Nobody);
     }
@@ -1581,7 +1595,7 @@ fn type_into_task(
     }
     // Typed, or kept until its prompt is empty: told either way.
     let line = Line::new(Weight::Nudge, text);
-    match crate::orders::give(home, rex, &lock, &meta, line)
+    match crate::orders::give(home, rex, &lines, &meta, line)
         .with_context(|| format!("the line for task {task} was refused"))?
     {
         Given::Typed { .. } | Given::Queued(_) => {}
@@ -2951,6 +2965,18 @@ mod tests {
         holder
             .join()
             .unwrap_or_else(|_| unreachable!("the holder panicked"));
+        // So does another line on its way to the task, with the house free.
+        let lines = LineLock::take(&home, &id("t1")).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let typed = type_into_task(
+            &home,
+            &rex,
+            &id("t1"),
+            line,
+            HouseWait::Within(Duration::from_millis(100)),
+        );
+        assert_eq!(typed.ok(), Some(Reach::Later));
+        assert!(!crate::test_rex::calls(&rex_dir).contains("send "));
+        drop(lines);
         let typed = type_into_task(
             &home,
             &rex,

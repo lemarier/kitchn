@@ -62,6 +62,39 @@ pub fn board_said(
         .unwrap_or_else(|e| unreachable!("{e}"));
 }
 
+/// `case` arms whose first Enter waits, `dir/typing` saying so, until
+/// [`let_go`]: a line caught while it is typed.
+pub fn slow_enter(dir: &Path) -> String {
+    slow(dir, "*' enter'", ":")
+}
+
+/// [`slow_enter`] for the look at the prompt before a line is typed.
+pub fn slow_look(dir: &Path) -> String {
+    slow(dir, "capture*", &format!("printf '%s\\n' '{PROMPT}'"))
+}
+
+/// An arm for `calls` that waits for [`let_go`], then runs `then`.
+fn slow(dir: &Path, calls: &str, then: &str) -> String {
+    let d = dir.display();
+    format!(
+        "  {calls}) : > '{d}/typing'; n=0; while [ ! -e '{d}/go' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; {then}; exit 0 ;;"
+    )
+}
+
+/// Waits, at most 20 s, until a call is held ([`slow_enter`], [`slow_look`]).
+pub fn typing(dir: &Path) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !dir.join("typing").exists() {
+        assert!(std::time::Instant::now() < until, "nothing was typed");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Lets the held calls go.
+pub fn let_go(dir: &Path) {
+    fs::write(dir.join("go"), "").unwrap_or_else(|e| unreachable!("{e}"));
+}
+
 /// The fake `rex` already written in `dir` (edited by a test).
 pub fn script_at(dir: &Path) -> RexCli {
     RexCli::with_bin(dir.join("rex"))

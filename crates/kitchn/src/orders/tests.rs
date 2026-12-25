@@ -44,7 +44,7 @@ fn typed(dir: &Path) -> Vec<String> {
 }
 
 fn tell(home: &Home, rex: &RexCli, meta: &TaskMeta, weight: Weight, text: &str) -> Result<Given> {
-    let held = ok(home.lock());
+    let held = ok(LineLock::take(home, &meta.id));
     give(home, rex, &held, meta, Line::new(weight, text))
 }
 
@@ -64,6 +64,30 @@ fn an_order_at_an_empty_prompt_is_typed_and_not_kept() {
     assert_eq!(typed(tmp.path()), ["rebase"]);
     assert!(!path(&home, &meta.id).exists());
     assert!(ok(home.load(&meta.id)).done.is_none());
+}
+
+#[test]
+fn a_typed_order_keeps_the_full_time_before_its_enter() {
+    let tmp = ok(tempfile::tempdir());
+    let (home, rex, meta) = house(tmp.path(), PROMPT, "");
+    let full = kitchn_core::now_utc_precise().len();
+    let stamped = || ok(home.load(&meta.id)).extra_str(kitchn_core::ORDER_AT);
+    let Given::Typed { since } = ok(tell(&home, &rex, &meta, Weight::Order, "rebase")) else {
+        unreachable!("not typed")
+    };
+    // To the nanosecond, as a report's own time is: one written in the same
+    // millisecond, before the Enter, answers the old work.
+    assert_eq!(since.len(), full, "{since}");
+    assert_eq!(stamped(), Some(since));
+    // So does one that waited first.
+    show(tmp.path(), CARD);
+    let given = ok(tell(&home, &rex, &meta, Weight::Order, "test"));
+    assert!(matches!(given, Given::Queued(_)), "{given:?}");
+    show(tmp.path(), PROMPT);
+    let lines = ok(LineLock::take(&home, &meta.id));
+    let since = ok(drain(&home, &rex, &lines, &meta)).since;
+    assert_eq!(since.as_ref().map(String::len), Some(full));
+    assert_eq!(stamped(), since);
 }
 
 #[test]
@@ -121,7 +145,7 @@ fn a_refused_order_is_an_error_and_not_kept_a_waiting_one_stays() {
     show(tmp.path(), CARD);
     let _ = ok(tell(&home, &rex, &meta, Weight::Order, "rebase"));
     show(tmp.path(), PROMPT);
-    let held = ok(home.lock());
+    let held = ok(LineLock::take(&home, &meta.id));
     assert!(drain(&home, &rex, &held, &meta).is_err());
     let left = ok(waiting(&home, &meta.id));
     assert_eq!(left.iter().map(|w| w.typing).collect::<Vec<_>>(), [false]);
@@ -141,7 +165,7 @@ fn a_line_kitchn_stopped_on_while_typing_is_never_typed_again() {
         &meta.id,
         &[line("cut off", true), line("next", false)],
     ));
-    let held = ok(home.lock());
+    let held = ok(LineLock::take(&home, &meta.id));
     let done = ok(drain(&home, &rex, &held, &meta));
     assert_eq!((done.typed, done.busy), (1, None));
     assert_eq!(typed(tmp.path()), ["next"]);
@@ -267,7 +291,7 @@ fn a_waiting_line_left_unsent_is_never_typed_again() {
     let (home, rex, meta) = house(tmp.path(), CARD, &cases);
     let _ = ok(tell(&home, &rex, &meta, Weight::Order, "rebase"));
     show(tmp.path(), PROMPT);
-    let held = ok(home.lock());
+    let held = ok(LineLock::take(&home, &meta.id));
     let Err(e) = drain(&home, &rex, &held, &meta) else {
         unreachable!("a line left in the prompt is not delivered");
     };
@@ -281,4 +305,46 @@ fn a_waiting_line_left_unsent_is_never_typed_again() {
     let done = ok(drain(&home, &rex, &held, &meta));
     assert_eq!(done.typed, 0);
     assert_eq!(typed(tmp.path()), ["rebase"], "typed once");
+}
+
+#[test]
+fn orders_told_while_one_is_typed_follow_it_in_order() {
+    let tmp = ok(tempfile::tempdir());
+    let (home, rex, meta) = house(tmp.path(), PROMPT, &crate::test_rex::slow_enter(tmp.path()));
+    std::thread::scope(|s| {
+        let first = s.spawn(|| tell(&home, &rex, &meta, Weight::Order, "first"));
+        crate::test_rex::typing(tmp.path());
+        // Waits for the line lock: nothing of it reaches the pane yet.
+        let second = s.spawn(|| tell(&home, &rex, &meta, Weight::Order, "second"));
+        assert!(ok(LineLock::try_take(&home, &meta.id)).is_none());
+        assert_eq!(typed(tmp.path()), ["first"]);
+        crate::test_rex::let_go(tmp.path());
+        for told in [first, second] {
+            assert!(matches!(told.join(), Ok(Ok(Given::Typed { .. }))));
+        }
+    });
+    assert_eq!(typed(tmp.path()), ["first", "second"]);
+    assert!(texts(&home, &meta).is_empty());
+}
+
+#[test]
+fn a_task_done_while_its_order_is_stamped_stays_done() {
+    let tmp = ok(tempfile::tempdir());
+    let (home, _, meta) = house(tmp.path(), PROMPT, "");
+    let at = "2026-12-22T10:00:00.500Z";
+    let done_at = |done: &str| {
+        ok(home.update(&meta.id, |m| {
+            m.done = Some(kitchn_core::MarkedDone {
+                at: done.into(),
+                why: "finished".into(),
+            });
+        }));
+        ok(stamp(&home, &meta.id, Weight::Order, at));
+        let now = ok(home.load(&meta.id));
+        assert_eq!(now.extra_str(kitchn_core::ORDER_AT).as_deref(), Some(at));
+        now.done.is_some()
+    };
+    assert!(done_at("2026-12-22T10:00:00.700Z"), "after the line");
+    assert!(!done_at("2026-12-22T10:00:00.400Z"), "before it");
+    assert!(!done_at(at), "as it was typed");
 }

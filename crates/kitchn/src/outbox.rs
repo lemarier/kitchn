@@ -20,7 +20,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use kitchn_core::{BlockId, Home, ProposalId, RexCli, TaskId};
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::changes::{Receipt, Version};
 use crate::keepalive::SousLock;
 use crate::message::{MessageId, Waits};
+use crate::pane_lock::LineLock;
 use crate::screen::{Busy, Look, Typed};
 use crate::sous::Sous;
 use crate::todo::TodoId;
@@ -101,7 +102,7 @@ pub enum Key {
     /// while the to-do is open.
     Todo(TodoId),
     /// A headless run of `task` failed: said once, and only while the task
-    /// is not marked done (`kitchn done`), read again under the house lock
+    /// is not marked done (`kitchn done`), read again under the line lock
     /// the mark is saved under. Its file is named by `run` alone, as a task's
     /// id may be nearly as long as a file name; the id is kept inside.
     RunFailed {
@@ -472,8 +473,9 @@ pub enum Told {
     Delivered,
     /// Its key was delivered before: nothing typed.
     Already,
-    /// It waits in the outbox: the sous-chef is busy, off, closed, or its
-    /// opening message is not yet seen received.
+    /// It waits in the outbox: the sous-chef is busy, off, closed, its
+    /// opening message is not yet seen received, or the locks its last
+    /// check needs are busy.
     Queued,
 }
 
@@ -894,6 +896,46 @@ fn ready(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<BlockId>> 
     }
 }
 
+/// What [`last_look`] found.
+enum LastLook {
+    /// Still worth saying. What would make it untrue waits for this lock.
+    Say(Option<LineLock>),
+    /// No longer worth saying.
+    Obsolete,
+    /// The locks were not free in time: it stays queued.
+    Busy,
+}
+
+/// Reads a CI alert's pull request and head, or a failed run's done mark,
+/// again right before the line is typed: under its task's line lock, which
+/// `kitchn attach` and `kitchn done` take too, and the house lock for the
+/// read alone. Both are waited for at most `patience` together.
+fn last_look(home: &Home, sous: &Sous<'_>, key: &Key, patience: Duration) -> Result<LastLook> {
+    let task = match key {
+        Key::CiFailed { task, .. } | Key::RunFailed { task, .. } => task,
+        Key::News(_)
+        | Key::Proposal(_)
+        | Key::ContextStale(_)
+        | Key::ContextDraft(_)
+        | Key::Line(_)
+        | Key::Message(_)
+        | Key::Todo(_)
+        | Key::Question { .. } => return Ok(LastLook::Say(None)),
+    };
+    let began = Instant::now();
+    let Some(lines) = LineLock::take_within(home, task, patience)? else {
+        return Ok(LastLook::Busy);
+    };
+    let Some(_house) = home.try_lock(patience.saturating_sub(began.elapsed()))? else {
+        return Ok(LastLook::Busy);
+    };
+    Ok(if obsolete(home, sous, key)? {
+        LastLook::Obsolete
+    } else {
+        LastLook::Say(Some(lines))
+    })
+}
+
 /// Under the lock, with the pane ready: types the queued line and presses
 /// Enter when the prompt is empty, then marks the key delivered. A refused
 /// call or a covered prompt leaves it queued.
@@ -907,28 +949,6 @@ fn deliver(
     _held: &Held<'_>,
 ) -> Result<Told> {
     let path = dir.join(OUTBOX).join(format!("{key}.json"));
-    // A CI alert is typed under the house lock, which `kitchn attach` takes
-    // too, after its pull request and head are read again under it.
-    let _house = match key {
-        // A run's failure likewise, under the lock `kitchn done` saves its
-        // mark under.
-        Key::CiFailed { .. } | Key::RunFailed { .. } => {
-            let house = house_lock(home)?;
-            if obsolete(home, sous, key)? {
-                remove_if_there(&path)?;
-                return Ok(Told::Already);
-            }
-            house
-        }
-        Key::News(_)
-        | Key::Proposal(_)
-        | Key::ContextStale(_)
-        | Key::ContextDraft(_)
-        | Key::Line(_)
-        | Key::Message(_)
-        | Key::Todo(_)
-        | Key::Question { .. } => None,
-    };
     let Some(line) = read_queued(&path)? else {
         // Unreadable: dropped rather than typed half-known.
         remove_if_there(&path)?;
@@ -950,6 +970,15 @@ fn deliver(
         Look::Free => {}
         Look::Busy(busy) => return left_waiting(&path, line, busy),
     }
+    // Held until the line is marked delivered.
+    let _lines = match last_look(home, sous, key, LOCK_PATIENCE)? {
+        LastLook::Say(lines) => lines,
+        LastLook::Obsolete => {
+            remove_if_there(&path)?;
+            return Ok(Told::Already);
+        }
+        LastLook::Busy => return Ok(Told::Queued),
+    };
     // A message is marked as being typed first: a run that stops before
     // the delivered mark leaves it uncertain, never typed twice.
     let delivering = match key {
@@ -1046,15 +1075,6 @@ fn unsent(
         remove_if_there(mark)?;
     }
     Ok(())
-}
-
-/// The house lock, or `None` when this thread holds it already.
-fn house_lock(home: &Home) -> Result<Option<kitchn_core::HouseLock>> {
-    match home.lock() {
-        Ok(lock) => Ok(Some(lock)),
-        Err(kitchn_core::Error::LockHeld { .. }) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Brings the kind's own record up to date with a delivered key.
@@ -1627,6 +1647,65 @@ mod tests {
     }
 
     #[test]
+    fn a_task_marked_done_while_its_run_failure_is_typed_waits_for_it() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), &crate::test_rex::slow_enter(tmp.path()));
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, key) = inspection(&home);
+        let done = || {
+            let meta = ok(home.load(&task.id).map_err(anyhow::Error::from));
+            meta.done.is_some()
+        };
+        std::thread::scope(|scope| {
+            let told = scope.spawn(|| tell_sous(&home, &rex, &shop, &key, "inspection failed"));
+            // Past its last check, at its Enter.
+            crate::test_rex::typing(tmp.path());
+            let marked = scope.spawn(|| {
+                ok(crate::done::mark(&home, &task.id, "stopped by hand").map(drop));
+                was_delivered(&shop, &key)
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!done(), "marked done under its failure");
+            // The house itself is free meanwhile.
+            assert!(matches!(home.try_lock(Duration::ZERO), Ok(Some(_))));
+            crate::test_rex::let_go(tmp.path());
+            assert!(matches!(told.join(), Ok(Ok(Told::Delivered))));
+            assert!(marked.join().unwrap_or(false), "marked first");
+        });
+        assert!(done());
+    }
+
+    #[test]
+    fn a_run_failure_or_ci_alert_stays_queued_while_the_locks_are_busy() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, key) = inspection(&home);
+        let cook = ci_cook(&home);
+        let ci = ok(Key::ci_failed(&cook.id, 42, "aaaa"));
+        let short = Duration::from_millis(100);
+        let busy = |key: &Key| matches!(last_look(&home, &shop, key, short), Ok(LastLook::Busy));
+        // Another kitchn keeps the house for longer than the line waits.
+        let house = ok(home.lock().map_err(anyhow::Error::from));
+        std::thread::scope(|scope| {
+            let told = scope.spawn(|| tell_sous(&home, &rex, &shop, &key, "inspection failed"));
+            let looks = scope.spawn(|| busy(&key) && busy(&ci));
+            assert!(looks.join().unwrap_or(false));
+            assert!(matches!(told.join(), Ok(Ok(Told::Queued))));
+        });
+        drop(house);
+        assert!(waiting(&shop, &key));
+        // So does a line on its way to the task.
+        let lines = ok(LineLock::take(&home, &task.id));
+        assert!(busy(&key));
+        drop(lines);
+        assert!(!calls(tmp.path()).contains("inspection failed"));
+        // Free again: the next sweep types it.
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("inspection failed"));
+    }
+
+    #[test]
     fn a_run_failure_whose_task_cannot_be_read_stays_queued() {
         let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
         let (home, rex) = house(tmp.path(), "");
@@ -1641,6 +1720,31 @@ mod tests {
         ok(home.save(&task).map_err(anyhow::Error::from));
         assert_eq!(ok(drain(&home, &rex, &shop)), 1);
         assert!(calls(tmp.path()).contains("kitchn: inspection failed"));
+    }
+
+    #[test]
+    fn a_pr_attached_while_a_ci_alert_is_typed_waits_for_it() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), &crate::test_rex::slow_enter(tmp.path()));
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let task = ci_cook(&home);
+        let key = ok(Key::ci_failed(&task.id, 42, "aaaa"));
+        let pr = || ok(home.load(&task.id).map_err(anyhow::Error::from)).pr;
+        std::thread::scope(|scope| {
+            let told = scope.spawn(|| tell_sous(&home, &rex, &shop, &key, "CI failed on PR #42"));
+            // Past its last check, at its Enter.
+            crate::test_rex::typing(tmp.path());
+            let attached = scope.spawn(|| {
+                ok(crate::ci::attach_in(&home, &task.id, 43));
+                was_delivered(&shop, &key)
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(pr(), Some(42), "attached under the alert");
+            crate::test_rex::let_go(tmp.path());
+            assert!(matches!(told.join(), Ok(Ok(Told::Delivered))));
+            assert!(attached.join().unwrap_or(false), "attached first");
+        });
+        assert_eq!(pr(), Some(43));
     }
 
     #[test]

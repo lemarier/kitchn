@@ -138,7 +138,7 @@ fn a_worker_s_answer_is_typed_too() {
         ..crate::orders::Line::new(crate::orders::Weight::News, "Answer from Dana (Q2): no")
     };
     {
-        let held = ok(home.lock());
+        let held = ok(crate::pane_lock::LineLock::take(&home, &meta.id));
         let given = ok(crate::orders::give(&home, &rex, &held, &meta, line));
         assert_eq!(given, crate::orders::Given::Queued(Busy::Dialog));
     }

@@ -42,6 +42,8 @@ pub enum Step {
     Start,
     /// Waiting for the house lock.
     HouseLock,
+    /// Waiting for the asker's line lock: another line on its way to it.
+    LineLock,
     /// Waiting for a pane's typing lock.
     PaneLock,
     /// Waiting for a sous-chef's outbox lock.
@@ -71,6 +73,7 @@ impl fmt::Display for Step {
             Self::BoardSent => "board-sent",
             Self::Start => "start",
             Self::HouseLock => "house-lock",
+            Self::LineLock => "line-lock",
             Self::PaneLock => "pane-lock",
             Self::SousLock => "sous-lock",
             Self::Prompt => "prompt",

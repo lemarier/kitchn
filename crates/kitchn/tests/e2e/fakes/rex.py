@@ -638,6 +638,8 @@ def main():
         return serve()
     if argv[:1] == ["-S"]:
         SERVER, argv = argv[1], argv[2:]
+    if argv[:1] == ["--autostart=false"]:
+        argv = argv[1:]
     code, out, err = 0, "", ""
     if argv[:1] == ["do"]:
         # `rex do <script> --all`: the watcher runs until it is stopped, or

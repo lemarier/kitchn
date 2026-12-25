@@ -2,7 +2,8 @@
 -- (skill/current/rex/kitchn.lua) and loads it from ~/.config/rex/init.lua.
 -- Each action works on the repository of the focused pane and calls kitchn.
 -- Picking an item is the owner's go-ahead for that one launch or release;
--- nothing here pushes, posts or merges.
+-- nothing here pushes, posts or merges. Loading the file starts kitchn's
+-- watcher, so it runs again after a reboot or a restart of Rex's server.
 
 local HOME = os.getenv("HOME")
 -- The kitchn binary: KITCHN_BIN, else the one that wrote this file (kitchn
@@ -42,24 +43,25 @@ local function notify(title, body)
   rex.exec(argv, { env = env(), timeout = 10 })
 end
 
--- The watcher (rex/watch.lua) notifies the owner and runs kitchn's timers. Any
--- palette action starts it in the background when it is not running.
-local function ensure_watch(ctx)
-  local f = io.open(KR_HOME .. "/watch.pid", "r")
-  local pid = f and f:read("*l"); if f then f:close() end
-  if pid and pid ~= "" then
-    local r = rex.exec({ "kill", "-0", pid }, { timeout = 2 })
-    if r and r.ok then return end
-  end
-  rex.exec.start({ KITCHN, "watch", "--background" }, { env = env({ KR_SESSION = ctx.session_id }), detach = true,
-    stdout = false, stderr = false })
+-- The watcher (rex/watch.lua) notifies the owner and runs kitchn's timers.
+-- kitchn starts it in the background when it is not running, and tells it
+-- from another program that has its old pid.
+local function start_watch(extra)
+  local argv = { KITCHN, "watch", "--background" }
+  for _, a in ipairs(extra or {}) do argv[#argv + 1] = a end
+  local h, err = rex.exec.start(argv, { env = env(), detach = true, stdout = false, stderr = false })
+  if not h then rex.log("warn", "kitchn watch did not start: " .. tostring(err)) end
 end
+
+-- As Rex's server starts, and on each reload. The server does not listen
+-- yet while it loads this file: kitchn waits for it.
+start_watch({ "--server-started" })
 
 local function kitchn_action(spec)
   local run_fn = spec.run
   spec.run = function(ctx)
     here = ctx.block_id
-    pcall(ensure_watch, ctx)
+    pcall(start_watch)
     return run_fn(ctx)
   end
   return rex.action(spec)

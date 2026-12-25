@@ -1,7 +1,8 @@
 //! After Rex restarts: a board pane Rex restored as a bare shell, where
 //! kitchn's board last said it ran, is closed and a new board opened; a
 //! running board is left alone; a board that exits at once is retried with
-//! a back-off; and starting a dead watcher opens no tab. A cook or an
+//! a back-off; and starting a dead watcher opens no tab. After a reboot the
+//! watcher starts with Rex's server, whatever program has its old pid. A cook or an
 //! inspection whose pane is only a shell reads stopped, holds no seat and
 //! can be started again. Nothing is ever typed into a restored pane.
 
@@ -554,4 +555,58 @@ fn recover_and_reopen_replace_a_restored_shell_with_the_conversation() {
         assert_ne!(row(&k, &id)["state"], "failed");
         pane = new;
     }
+}
+
+#[test]
+fn after_a_reboot_the_watcher_starts_with_the_server_and_the_board_comes_back() {
+    let k = Kitchen::new();
+    k.start();
+    steady(&k);
+    wait_for("the first watcher", || k.watcher_pid());
+    k.stop_watcher();
+    let old = board(&k);
+    k.restore_as_shell(&old);
+    // The old watcher's pid is another program's now.
+    let mut other = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .unwrap_or_else(|e| unreachable!("sleep: {e}"));
+    let reused = i32::try_from(other.id()).unwrap_or_default();
+    fs::write(k.kr_home().join("watch.pid"), reused.to_string())
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+    // What kitchn.lua runs as Rex's server loads it, before it listens.
+    k.stop_server("unix:///default/rex.sock");
+    let asks = |k: &Kitchen| {
+        k.rex_calls()
+            .iter()
+            .filter(|c| c.first().is_some_and(|w| w == "whoami"))
+            .count()
+    };
+    let before = asks(&k);
+    let watcher = std::thread::scope(|s| {
+        let started = s.spawn(|| k.kitchn(&["watch", "--background", "--server-started"]));
+        wait_for("kitchn to ask for the server", || {
+            (asks(&k) > before).then_some(())
+        });
+        assert_eq!(k.watcher_pid(), Some(reused), "nothing started without it");
+        k.start_servers();
+        started
+            .join()
+            .unwrap_or_else(|_| unreachable!("kitchn watch panicked"))
+            .ok("kitchn watch --background --server-started");
+        k.watcher_pid()
+    });
+    assert!(watcher.is_some_and(|w| w != reused), "a new watcher");
+    assert!(matches!(other.try_wait(), Ok(None)), "the other goes on");
+
+    // Its first pass, as watch.lua runs it, brings the board back.
+    k.watcher_kitchn(None, &["souschef", "ensure", "--all"])
+        .ok("the watcher's first pass");
+    assert_ne!(board(&k), old);
+    assert!(k.pane(&old).is_none(), "the restored shell was closed");
+    board_shows(&k, "running");
+    assert_eq!(k.watcher_pid(), watcher, "the same watcher");
+    let _ = other.kill();
+    let _ = other.wait();
 }

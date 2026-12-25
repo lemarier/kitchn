@@ -155,11 +155,15 @@ elsewhere, such as an iPhone, can connect to that Mac and show the board.
 
 ## The watcher
 
-`kitchn new` and a sous-chef start run `kitchn watch --relay` in the
-background, in its own process group. It runs `rex do watch.lua --all`: Rex's
+`kitchn new`, a sous-chef start, a palette action and Rex itself, when its
+server loads [the palette](#the-palette), start `kitchn watch --relay` in the
+background, in its own process group. So it runs again after a reboot or a
+restart of the server, and brings the boards back. The palette's start waits
+up to two minutes for the server to answer. It runs `rex do watch.lua --all`: Rex's
 own Lua runner, with kitchn's script. kitchn writes the script to
 `~/.kitchn-rex/rex/watch.lua`, and rewrites it when kitchn changes. One
-watcher serves every project and session. Its pid is in `watch.pid`. Its
+watcher serves every project and session. Its pid is in `watch.pid`; another
+program that has that pid later does not count as the watcher. Its
 events, redacted, go to `watch.log` and the board's System view. `watch.build`
 names the kitchn binary it runs: once an install replaces that file, the next
 keep-alive pass, `kitchn new` or `kitchn watch --background` restarts it.

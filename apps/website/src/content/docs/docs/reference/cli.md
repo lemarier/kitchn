@@ -160,7 +160,7 @@ closed pane belonged to.
 
 Run kitchn's Rex watcher: it follows events, hands finished inspections back
 to their cooks, tidies finished panes, and watches disk space. `kitchn new`
-starts it.
+starts it, and so does Rex's server when it loads kitchn's palette.
 
 ```sh
 kitchn watch [--tab]

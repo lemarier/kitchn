@@ -64,7 +64,8 @@ prompt runs its prompt hook, as the turn a real agent starts
 program status comes from the OSC 7501 records on its screen, as in Rex. A
 missing pane exits 3, like Rex. A pane belongs to the server it was opened on
 (`-S`, else `REX_SERVER`, else the default one), and is missing on any other
-(`Kitchen::kitchn_on`); `Kitchen::stop_server` stops one. `process` gives a pane's child while its
+(`Kitchen::kitchn_on`); `Kitchen::stop_server` stops one and
+`Kitchen::start_servers` brings it back. `process` gives a pane's child while its
 command runs, else its last exit code. Calls starting with a line of `refuse`
 exit 1 (`Kitchen::refuse`); calls starting with a line of `unanswered` exit 0,
 print nothing and do nothing (`Kitchen::unanswer`), so kitchn cannot tell

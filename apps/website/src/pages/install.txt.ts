@@ -56,10 +56,13 @@ Run these and report what is there and what is missing, in one short list:
 
 kitchn needs git, and Claude Code or Codex logged in. The code host's CLI
 (gh, glab or az) is needed for that host. glab and az must be logged in; for
-GitHub, once kitchn is installed, the person signs in themselves with
-`kitchn account add github` in their own terminal. A repository without a
-remote works with written tasks only. Offer the person the steps; install
-nothing without their yes.
+GitHub, once kitchn is installed, the person signs in themselves, in their own
+terminal:
+
+    kitchn account add github
+
+A repository without a remote works with written tasks only. Offer the person
+the steps; install nothing without their yes.
 
 2. Rex
 

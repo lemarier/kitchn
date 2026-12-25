@@ -3,6 +3,8 @@
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail};
 use kitchn_core::Home;
@@ -126,6 +128,33 @@ pub fn human_kb(kb: u64) -> String {
     }
 }
 
+/// `f` of each of `items`, at most `most` at once: they are taken in their
+/// order, and the answers are in it.
+pub fn side_by_side<T: Sync, R: Send + Sync>(
+    items: &[T],
+    most: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let done: Vec<OnceLock<R>> = items.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some((item, slot)) = items.get(i).zip(done.get(i)) else {
+                break;
+            };
+            slot.get_or_init(|| f(item));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..most.max(1).min(items.len()) {
+            s.spawn(work);
+        }
+    });
+    // None is empty: the scope passes on a panic of any of its threads.
+    done.into_iter().filter_map(OnceLock::into_inner).collect()
+}
+
 /// A GitHub token's shape for redaction tests, built at run time so no
 /// token-shaped literal sits in the source.
 #[cfg(test)]
@@ -144,6 +173,32 @@ mod tests {
         assert_eq!(now_utc(), utc_from_unix(1_797_606_000));
         freeze_clock(None);
         assert_ne!(now_secs(), 1_797_606_000);
+    }
+
+    #[test]
+    fn work_runs_side_by_side_within_its_bound_and_keeps_its_order() {
+        use std::time::{Duration, Instant};
+        let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..12).collect();
+        let doubled = side_by_side(&items, 3, |i| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            // Held until as many run as may, so the peak is no luck.
+            let until = Instant::now() + Duration::from_secs(60);
+            while peak.load(Ordering::SeqCst) < 3 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+            i * 2
+        });
+        assert_eq!(doubled, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert_eq!(peak.into_inner(), 3);
+    }
+
+    #[test]
+    fn no_work_is_no_answer_and_a_bound_of_none_still_works() {
+        assert_eq!(side_by_side(&[] as &[u8], 3, |n| *n), [] as [u8; 0]);
+        assert_eq!(side_by_side(&[1, 2], 0, |n| *n), [1, 2]);
     }
 
     #[test]

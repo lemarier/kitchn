@@ -97,6 +97,7 @@ fn lane_of(home: &Home, id: &TaskId, state: &TaskState) -> Lane {
         crate::lane::record_settles(&m),
         None,
         None,
+        None,
     )
 }
 

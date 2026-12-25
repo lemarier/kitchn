@@ -72,6 +72,8 @@ pub(super) struct Look {
     pub(super) facts: Option<CookFacts>,
     /// What a finished cook's branch is ready for ([`crate::ready`]).
     pub(super) ready: Option<crate::ready::ReadyFor>,
+    /// Where a planner whose turn ended stands.
+    pub(super) stand: Option<crate::planner::Stand>,
     /// Why its state could not be read, when it could not.
     pub(super) error: Option<String>,
     /// When the read began (UTC, as [`crate::util::now_utc`]).
@@ -106,10 +108,12 @@ impl Look {
         let ready = (m.role == Role::Cook)
             .then(|| crate::ready::shown(m, &state))
             .flatten();
+        let stand = crate::planner::stand(home, rex, m, &state);
         Some(Self {
             state,
             facts,
             ready,
+            stand,
             error,
             read_at,
         })

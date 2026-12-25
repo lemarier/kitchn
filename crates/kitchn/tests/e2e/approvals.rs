@@ -261,6 +261,26 @@ fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
         "{}",
         waiting.stdout
     );
+    // Another plan's Rex does not answer: this one is still offered, and that
+    // one named.
+    let far = k.kr_home().join("tasks/shop-plan-far");
+    let meta = json!({
+        "id": "shop-plan-far", "role": "gardener", "repo": "acme/shop", "root": k.repo,
+        "agent": "claude", "worktree": k.repo, "block": "block:far"
+    });
+    std::fs::create_dir_all(&far)
+        .and_then(|()| std::fs::write(far.join("meta.json"), meta.to_string()))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    k.refuse("block inspect -s block:far");
+    let beside = k.kitchn(&["plan", "waiting"]).ok("plans waiting");
+    let (offered, unknown) = beside
+        .stdout
+        .split_once("\"unknown\"")
+        .unwrap_or((&beside.stdout, ""));
+    assert!(offered.contains(&format!("\"id\":\"{id}\"")), "{offered}");
+    assert!(unknown.contains("shop-plan-far"), "{unknown}");
+    k.refuse("never-a-rex-command");
+    std::fs::remove_dir_all(&far).unwrap_or_else(|e| unreachable!("{e}"));
     // What the palette runs: no creation, a question to the owner.
     k.kitchn(&["plan", "issues", &id, "--ask", "--only", "1"])
         .ok("the palette's ask");
@@ -304,7 +324,7 @@ fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
     );
     // Settled: no longer offered, and no new ask.
     let waiting = k.kitchn(&["plan", "waiting"]).ok("plans waiting");
-    assert_eq!(waiting.stdout.trim(), "[]");
+    assert_eq!(waiting.stdout.trim(), r#"{"plans":[],"unknown":[]}"#);
     let late = k.kitchn(&["plan", "issues", &id, "--ask"]);
     assert!(
         late.stderr.contains("already has an outcome"),

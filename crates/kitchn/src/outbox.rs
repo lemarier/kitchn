@@ -549,7 +549,7 @@ pub fn tell_sous(
     if let Some(told) = settled(home, sous, &dir, key, &held)? {
         return Ok(told);
     }
-    deliver(home, rex, sous, &dir, &block, key, &held)
+    deliver(home, rex, sous, &dir, &block, key, &held).map_err(Undelivered::into_error)
 }
 
 /// Whether `key` waits in `sous`'s outbox.
@@ -569,7 +569,7 @@ pub fn waits_for(sous: &Sous<'_>, key: &Key) -> Result<Option<Waits>> {
 
 /// Update notes waiting in `dir`'s outbox for a build other than `current`.
 fn other_news(dir: &Path, current: Version) -> Result<Vec<Key>> {
-    let mut keys = queued_keys(dir)?;
+    let mut keys = queued_keys(dir)?.keys;
     keys.retain(|key| matches!(key, Key::News(v) if *v != current));
     Ok(keys)
 }
@@ -653,7 +653,10 @@ pub fn drain(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<usize> {
 pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -> Result<usize> {
     let dir = own_folder(home, sous)?;
     prune_delivered(&dir)?;
-    let keys = queued_keys(&dir)?;
+    let Waiting { keys, unread } = queued_keys(&dir)?;
+    for why in &unread {
+        stays(home, sous, why);
+    }
     if keys.is_empty() {
         return Ok(0);
     }
@@ -667,27 +670,39 @@ pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -
             Ok(None) => {}
             // It stays queued; the lines after it still go.
             Err(e) => {
-                eprintln!("kitchn: {key} stays in the outbox: {e:#}");
+                stays(home, sous, &format!("{key}: {e:#}"));
                 continue;
             }
         }
         let Some(pane) = &block else { continue };
-        match deliver(home, rex, sous, &dir, pane, key, held)? {
-            Told::Delivered => sent += 1,
-            Told::Already => {}
+        match deliver(home, rex, sous, &dir, pane, key, held) {
+            Ok(Told::Delivered) => sent += 1,
+            Ok(Told::Already) => {}
             // It cannot take this line, nor then the ones after it.
-            Told::Queued => block = None,
+            Ok(Told::Queued) => block = None,
+            Err(Undelivered::Line(e)) => stays(home, sous, &format!("{key}: {e:#}")),
+            Err(Undelivered::Pane(e)) => return Err(e),
         }
     }
     Ok(sent)
 }
 
-/// How many lines wait in `sous`'s outbox.
+/// Says in watch.log, as most drains run where nobody reads their output,
+/// which line stays in `sous`'s outbox and why, while the others go.
+fn stays(home: &Home, sous: &Sous<'_>, why: &str) {
+    let line = format!("a line for {} stays in its outbox: {why}", sous.name());
+    if let Err(e) = crate::watch::append_event(home, crate::watch::EventLevel::Warn, &line) {
+        eprintln!("kitchn: {line} (not in watch.log: {e:#})");
+    }
+}
+
+/// How many lines wait in `sous`'s outbox to be typed: not those that do not
+/// read, which no drain can type.
 ///
 /// # Errors
 /// When the outbox cannot be read.
 pub fn lines_waiting(sous: &Sous<'_>) -> Result<usize> {
-    Ok(queued_keys(&sous.dir())?.len())
+    Ok(queued_keys(&sous.dir())?.keys.len())
 }
 
 /// Types `line` (one of its agent's own slash commands, or a to-do) into
@@ -736,8 +751,12 @@ fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str, busy: Option<Busy>
     kitchn_core::private::create_dir_all(&folder)
         .with_context(|| format!("creating {}", folder.display()))?;
     let path = folder.join(format!("{key}.json"));
-    // Queued again (a retry): it keeps its place.
-    let at = read_queued(&path)?.map_or_else(kitchn_core::now_utc_millis, |q| q.at);
+    // Queued again (a retry): it keeps its place. One that does not read is
+    // the same key's line, so it is replaced.
+    let at = read_queued(&path)
+        .ok()
+        .flatten()
+        .map_or_else(kitchn_core::now_utc_millis, |q| q.at);
     let line = Queued {
         from: Some(from.clone()),
         task: key.kept_task().cloned(),
@@ -765,44 +784,66 @@ fn left_waiting(path: &Path, mut line: Queued, busy: Busy) -> Result<Told> {
     Ok(Told::Queued)
 }
 
+/// The line at `path`; `None` when there is none.
 fn read_queued(path: &Path) -> Result<Option<Queued>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(serde_json::from_str(&text).ok()),
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("reading {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
-/// The keys waiting, oldest first; a file that names no key is said and
-/// left alone.
-fn queued_keys(dir: &Path) -> Result<Vec<Key>> {
+/// What an outbox holds.
+#[derive(Debug, Default)]
+struct Waiting {
+    /// The keys waiting, oldest first.
+    keys: Vec<Key>,
+    /// The files that do not read or name no key, each with why. They are
+    /// left alone.
+    unread: Vec<String>,
+}
+
+/// What waits in `dir`'s outbox.
+fn queued_keys(dir: &Path) -> Result<Waiting> {
     let folder = dir.join(OUTBOX);
     let entries = match fs::read_dir(&folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Waiting::default()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", folder.display())),
     };
     let mut keyed = Vec::new();
+    let mut unread = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("reading {}", folder.display()))?;
         let name = entry.file_name();
         let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
-        let queued = read_queued(&entry.path())?;
+        let queued = match read_queued(&entry.path()) {
+            Ok(queued) => queued,
+            Err(e) => {
+                unread.push(format!("{e:#}"));
+                continue;
+            }
+        };
         match Key::of_queued(stem, queued.as_ref()) {
             Ok(key) => {
                 let at = queued.map(|q| q.at).unwrap_or_default();
                 keyed.push((at, stem.to_owned(), key));
             }
-            Err(e) => crate::util::say(&format!(
-                "kitchn: {} is not a sous-chef message: {e:#}",
+            Err(e) => unread.push(format!(
+                "{} is not a sous-chef message: {e:#}",
                 entry.path().display()
             )),
         }
     }
     keyed.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    Ok(keyed.into_iter().map(|(_, _, key)| key).collect())
+    Ok(Waiting {
+        keys: keyed.into_iter().map(|(_, _, key)| key).collect(),
+        unread,
+    })
 }
 
 /// Under the lock: `Some` when `key` needs no typing (delivered before, or
@@ -906,6 +947,28 @@ fn last_look(home: &Home, sous: &Sous<'_>, key: &Key, patience: Duration) -> Res
     })
 }
 
+/// Why [`deliver`] failed.
+enum Undelivered {
+    /// Its own files or records: another line may go.
+    Line(anyhow::Error),
+    /// The pane, or Rex: no other line would go either.
+    Pane(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Undelivered {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Line(e)
+    }
+}
+
+impl Undelivered {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Line(e) | Self::Pane(e) => e,
+        }
+    }
+}
+
 /// Under the lock, with the pane ready: types the queued line and presses
 /// Enter when the prompt is empty, then marks the key delivered. A refused
 /// call or a covered prompt leaves it queued.
@@ -917,11 +980,9 @@ fn deliver(
     block: &BlockId,
     key: &Key,
     _held: &Held<'_>,
-) -> Result<Told> {
+) -> Result<Told, Undelivered> {
     let path = dir.join(OUTBOX).join(format!("{key}.json"));
     let Some(line) = read_queued(&path)? else {
-        // Unreadable: dropped rather than typed half-known.
-        remove_if_there(&path)?;
         return Ok(Told::Already);
     };
     // A record whose sender cannot go with its key stays queued, untyped.
@@ -936,9 +997,9 @@ fn deliver(
     }
     // Its prompt is empty, or the line waits: typed into a dialog it would
     // answer it, or be lost.
-    match crate::screen::free(rex, block, REDRAW)? {
+    match crate::screen::free(rex, block, REDRAW).map_err(|e| Undelivered::Pane(e.into()))? {
         Look::Free => {}
-        Look::Busy(busy) => return left_waiting(&path, line, busy),
+        Look::Busy(busy) => return Ok(left_waiting(&path, line, busy)?),
     }
     // Held until the line is marked delivered.
     let _lines = match last_look(home, sous, key, LOCK_PATIENCE)? {
@@ -991,18 +1052,18 @@ fn deliver(
             if let Some(mark) = &delivering {
                 remove_if_there(mark)?;
             }
-            return left_waiting(&path, line, busy);
+            return Ok(left_waiting(&path, line, busy)?);
         }
         // Typed, not seen sent: kept from typing again, and not delivered.
         Err(e) if e.downcast_ref::<crate::screen::NotSent>().is_some() => {
             unsent(home, dir, key, &path, delivering.as_deref())?;
-            return Err(e);
+            return Err(Undelivered::Pane(e));
         }
         Err(e) => {
             if let Some(mark) = &delivering {
                 remove_if_there(mark)?;
             }
-            return Err(e);
+            return Err(Undelivered::Pane(e));
         }
     };
     let marks = dir.join(DELIVERED);
@@ -1491,7 +1552,7 @@ mod tests {
         ok(queue(&home, &shop, &marked_key, "first failed"));
         ok(queue(&home, &shop, &open_key, "second failed"));
         // Read back from the outbox, each key names its whole task.
-        let keys = ok(queued_keys(&shop.dir()));
+        let keys = ok(queued_keys(&shop.dir())).keys;
         assert_eq!(keys.len(), 2);
         assert!(keys.contains(&marked_key) && keys.contains(&open_key));
         ok(crate::done::mark(&home, &marked, "stopped by hand").map(drop));
@@ -1599,7 +1660,8 @@ mod tests {
             // `kitchn done` has the house lock: delivery waits for it.
             ok(is_locked.recv().map_err(anyhow::Error::from));
             assert_eq!(
-                ok(deliver(home, &rex, &shop, &dir, &block, &key, &held)),
+                ok(deliver(home, &rex, &shop, &dir, &block, &key, &held)
+                    .map_err(Undelivered::into_error)),
                 Told::Already
             );
         });
@@ -1862,7 +1924,7 @@ mod tests {
         // No context in memory: the draft and stale notices are obsolete.
         assert_eq!(ok(drain(&home, &rex, &shop)), 0);
         assert!(order(&calls(tmp.path())).is_empty());
-        assert!(ok(queued_keys(&shop.dir())).is_empty());
+        assert!(ok(queued_keys(&shop.dir())).keys.is_empty());
 
         // Two live lines are delivered in the order they were queued.
         ok(queue(&home, &shop, &Key::News(v("0.5.0")), "first"));
@@ -1903,7 +1965,7 @@ mod tests {
             calls(tmp.path())
         );
         assert_eq!(crate::changes::announced(&shop), Some(v("0.4.0")));
-        assert!(ok(queued_keys(&shop.dir())).is_empty());
+        assert!(ok(queued_keys(&shop.dir())).keys.is_empty());
     }
 
     fn message_key() -> Key {
@@ -2070,9 +2132,81 @@ mod tests {
             ok(serde_json::to_string(&forged).map_err(anyhow::Error::from)),
         )
         .map_err(anyhow::Error::from));
-        assert!(drain(&home, &rex, &shop).is_err());
+        // The line after it still goes.
+        ok(queue(&home, &shop, &news(), "later line"));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("later line"));
         assert!(!calls(tmp.path()).contains("forged"));
+        assert!(watch_log(&home).contains("message.ab12cd"));
         assert!(outbox.join("message.ab12cd.json").exists());
+    }
+
+    fn watch_log(home: &Home) -> String {
+        fs::read_to_string(home.root().join("watch.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_stays_named_and_the_other_lines_go() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let outbox = shop.dir().join("outbox");
+        // One the system refuses to read, one torn.
+        ok(fs::create_dir_all(outbox.join("line.odd-1.json")).map_err(anyhow::Error::from));
+        let torn = outbox.join("line.torn-1.json");
+        ok(fs::write(&torn, "{ torn").map_err(anyhow::Error::from));
+        ok(queue(&home, &shop, &news(), "later line"));
+        assert_eq!(ok(lines_waiting(&shop)), 1, "only what can be typed");
+
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("later line"));
+        assert!(outbox.join("line.odd-1.json").exists());
+        assert!(torn.exists());
+        let log = watch_log(&home);
+        for name in ["line.odd-1.json", "line.torn-1.json"] {
+            assert!(log.contains(name), "{name}: {log}");
+        }
+        // Nothing else waits: nothing more is typed.
+        let typed = calls(tmp.path()).matches("later line").count();
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert_eq!(calls(tmp.path()).matches("later line").count(), typed);
+
+        // Queued again under its key, the torn one is whole and goes.
+        let key = ok("line.torn-1".parse::<Key>());
+        ok(queue(&home, &shop, &key, "whole again"));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("whole again"));
+    }
+
+    #[test]
+    fn a_line_whose_mark_cannot_be_written_lets_the_next_one_go() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        ok(queue(&home, &shop, &message_key(), "first message"));
+        std::thread::sleep(Duration::from_millis(5));
+        ok(queue(&home, &shop, &news(), "later line"));
+        // Its being-typed mark has nowhere to go.
+        ok(fs::write(shop.dir().join(DELIVERING), "").map_err(anyhow::Error::from));
+
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("later line"));
+        assert!(!calls(tmp.path()).contains("first message"));
+        assert!(waiting(&shop, &message_key()));
+        assert!(watch_log(&home).contains("message.ab12cd"));
+    }
+
+    #[test]
+    fn a_rex_that_refuses_a_line_ends_the_drain() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "  'send -s'*) exit 1 ;;");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        ok(queue(&home, &shop, &Key::line(), "first line"));
+        std::thread::sleep(Duration::from_millis(5));
+        ok(queue(&home, &shop, &news(), "later line"));
+        assert!(drain(&home, &rex, &shop).is_err());
+        assert!(!calls(tmp.path()).contains("later line"));
+        assert_eq!(ok(lines_waiting(&shop)), 2, "both wait");
     }
 
     #[test]
@@ -2200,7 +2334,7 @@ mod tests {
             Told::Already
         );
         assert_eq!(calls(tmp.path()), "");
-        assert!(ok(queued_keys(&shop.dir())).is_empty());
+        assert!(ok(queued_keys(&shop.dir())).keys.is_empty());
     }
 
     #[test]

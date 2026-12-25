@@ -1,5 +1,9 @@
 //! `kitchn`: run kitchn's brigade of coding agents in Rex.
 
+// First: its print macros stand in for std's in every module after it.
+#[macro_use]
+mod pipe;
+
 mod account;
 mod activity;
 mod adopt;
@@ -75,7 +79,6 @@ mod palette;
 mod pane_lock;
 mod pause;
 mod peek;
-mod pipe;
 mod pipeline;
 mod plan;
 mod plan_issues;

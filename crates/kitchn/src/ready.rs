@@ -36,6 +36,7 @@ use crate::change_work::{Files, Standing};
 use crate::code_host::CodeHost;
 use crate::jobs::Pending;
 use crate::outbox::{Key, Sender, Source};
+use crate::stack::Below;
 use crate::watch::{EventLevel, append_event};
 
 /// The record's mark: the head found ready to land (full SHA).
@@ -328,6 +329,11 @@ pub enum Pull {
         /// The cook's own branch.
         branch: String,
     },
+    /// It has none yet, and what it is on top of was closed without merging.
+    OnClosed {
+        /// That pull request's number.
+        below: u64,
+    },
     /// It has this one, without this work.
     At {
         /// Its number.
@@ -365,9 +371,15 @@ impl fmt::Display for Pull {
                 ),
             };
         }
+        if let Self::OnClosed { below } = self {
+            return write!(
+                f,
+                "#{below}, which it is stacked on, was closed without merging, and its commits are still under the cook's: before its pull request is opened, ask the owner with kitchn ask whether that work is dropped or goes on"
+            );
+        }
         f.write_str("Open or update its pull request")?;
         match self {
-            Self::New | Self::Stacked { .. } => Ok(()),
+            Self::New | Self::Stacked { .. } | Self::OnClosed { .. } => Ok(()),
             Self::At { number, state } => {
                 write!(f, " (#{number} is {state}, without this work)")
             }
@@ -421,10 +433,13 @@ pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way 
         .unwrap_or(&ready.target);
     // On top of an unmerged branch: landing would push onto it.
     if let (CodeHost::GitHub { .. }, Some(stack)) = (host, crate::stack::of(meta)) {
-        return Way::Change(Pull::Stacked {
-            below: crate::stack::below(copy.as_ref(), &stack),
-            base: stack.branch,
-            branch: meta.branch.clone().unwrap_or_default(),
+        return Way::Change(match crate::stack::below(copy.as_ref(), &stack) {
+            Below::Closed(below) => Pull::OnClosed { below },
+            Below::Pulls(below) => Pull::Stacked {
+                below,
+                base: stack.branch,
+                branch: meta.branch.clone().unwrap_or_default(),
+            },
         });
     }
     match crate::change_work::only_by_change(host, base) {
@@ -479,15 +494,19 @@ pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
 }
 
 /// The key a ready head is told under: once per task, head and the `pulls`
-/// its advice names, so that a new overlap is told.
+/// its advice names, so that a new overlap is told, and once more when the
+/// pull request under it is `closed` without merging.
 ///
 /// # Errors
 /// Never in practice: the key is hex digits.
-pub fn key(task: &TaskId, head: &str, pulls: &BTreeSet<u64>) -> Result<Key> {
+pub fn key(task: &TaskId, head: &str, pulls: &BTreeSet<u64>, closed: Option<u64>) -> Result<Key> {
     let mut of = format!("ready\0{task}\0{head}");
     for n in pulls {
         // Writing to a String does not fail.
         let _ = write!(of, "\0{n}");
+    }
+    if let Some(n) = closed {
+        let _ = write!(of, "\0closed\0{n}");
     }
     Key::once(&of)
 }
@@ -725,8 +744,9 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     // The rebase may leave the head as it is: its line is not the last one.
     let key = match &way {
         Way::Rebase(_) => Key::once(&format!("ready-rebase\0{id}\0{}", ready.head))?,
+        Way::Change(Pull::OnClosed { below }) => key(id, &ready.head, &pulls, Some(*below))?,
         Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => {
-            key(id, &ready.head, &pulls)?
+            key(id, &ready.head, &pulls, None)?
         }
     };
     let notice = match line(&meta, &ready, &way) {
@@ -1445,7 +1465,7 @@ mod tests {
         );
         let id = meta.id.clone();
         let of = |head: &str, pulls: &[u64]| {
-            key(&id, head, &pulls.iter().copied().collect())
+            key(&id, head, &pulls.iter().copied().collect(), None)
                 .unwrap_or_else(|e| unreachable!("{e:#}"))
         };
         assert_eq!(of(&ready.head, &[]), of(&ready.head, &[]));

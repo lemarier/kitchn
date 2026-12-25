@@ -37,7 +37,7 @@
 //! always succeeds.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 
 use kitchn_core::{Home, Role, TaskId};
 use serde::{Deserialize, Serialize};
@@ -908,13 +908,7 @@ pub fn run_hook(phase: Phase) {
         return;
     };
     let path = home.task_dir(&id).join("runs.jsonl");
-    if let Ok(mut f) = kitchn_core::private::options()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "{line}");
-    }
+    let _ = kitchn_core::private::append_line(path, &line);
 }
 
 #[cfg(test)]

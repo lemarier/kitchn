@@ -418,6 +418,37 @@ fn an_overlap_is_advice_beside_the_ready_notice_and_holds_nothing_back() {
 }
 
 #[test]
+fn a_pull_request_whose_files_are_not_all_read_is_said_beside_the_notice() {
+    let k = signing(Kitchen::on_github());
+    let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
+    // The fake gh has no answer for the full list.
+    let first: Vec<String> = (0..100).map(|n| format!("trolley/{n}.txt")).collect();
+    k.gh_pulls(&json!([{
+        "number": 7, "title": "Trolley", "body": "", "state": "OPEN",
+        "url": "https://github.com/acme/shop/pull/7", "headRefOid": main,
+        "headRefName": "trolley", "baseRefName": "main",
+        "files": first, "changedFiles": 101
+    }]));
+    cooked_before(&k, 7);
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    reported(&k, &wt);
+    let found = results(&k, &id, 1);
+    assert!(found[0].ends_with("sous-chef told"), "{found:?}");
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let want = "Its comparison with the open pull requests is incomplete: only 100 of #7's 101 files are compared: ";
+    assert!(input.contains(want), "{input}");
+    assert!(input.contains("Nothing waits on that."), "{input}");
+    assert!(!input.contains("overlaps #7"), "{input}");
+}
+
+#[test]
 fn an_overlap_that_appears_after_the_notice_is_told_once() {
     let k = signing(Kitchen::on_github());
     let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
@@ -452,6 +483,54 @@ fn an_overlap_that_appears_after_the_notice_is_told_once() {
         k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
     }
     assert_eq!((lines(&ready), lines("overlaps #7")), (2, 1));
+}
+
+#[test]
+fn a_cook_whose_lower_pull_request_closes_is_told_again_once() {
+    let k = signing(Kitchen::on_github());
+    let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
+    let lower = |state: &str| {
+        k.gh_pulls(&json!([{
+            "number": 7, "title": "Trolley", "body": "", "state": state,
+            "url": "https://github.com/acme/shop/pull/7", "headRefOid": main,
+            "headRefName": "trolley", "baseRefName": "main",
+            "files": ["trolley.txt"], "changedFiles": 1
+        }]));
+        // The copy every command shares is read again.
+        let _gone = fs::remove_dir_all(k.kr_home().join("github/status"));
+    };
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"await": "stacked"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let mut task = k.task(&id);
+    task["stack_on"] = json!({"pr": 7, "branch": "trolley"});
+    let file = k.kr_home().join("tasks").join(&id).join("meta.json");
+    fs::write(&file, task.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+    lower("OPEN");
+    signal(&k, "stacked");
+    reported(&k, &wt);
+    results(&k, &id, 1);
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let lines = |text: &str| {
+        let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+        input.lines().filter(|l| l.contains(text)).count()
+    };
+    let ready = format!("{id} is ready ");
+    let closed = "#7, which it is stacked on, was closed without merging";
+    let on_top = "with --base trolley";
+    assert_eq!((lines(&ready), lines(on_top), lines(closed)), (1, 1, 0));
+
+    // The same head, twice: the new line once, nothing on top of #7.
+    lower("CLOSED");
+    for _ in 0..2 {
+        k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+        assert_eq!((lines(&ready), lines(on_top), lines(closed)), (2, 1, 1));
+    }
 }
 
 /// Kills the job's process group whatever the test did.

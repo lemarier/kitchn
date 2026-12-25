@@ -645,8 +645,11 @@ kitchn_action{
     -- answer must reach the gardener, which creates the issues.
     local out, err = run({ KITCHN, "plan", "waiting" })
     if not out then notify("kitchn: plans failed", err) return end
+    local answer = rex.json.decode(out) or {}
+    local unknown = answer.unknown or {}
+    if #unknown > 0 then notify("kitchn: some plans are not offered", table.concat(unknown, "; ")) end
     local plans = {}
-    for _, t in ipairs(rex.json.decode(out) or {}) do
+    for _, t in ipairs(answer.plans or {}) do
       local goal = (t.goal ~= "" and t.goal) or t.id
       plans[#plans + 1] = { id = t.id, title = goal:gsub("%s+", " "):sub(1, 90),
         subtitle = t.repo, icon = "document" }

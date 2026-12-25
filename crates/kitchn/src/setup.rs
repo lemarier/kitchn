@@ -112,12 +112,6 @@ impl Tool {
 
 /// The tools kitchn uses, checked now.
 pub fn tool_checks() -> Vec<Tool> {
-    let gh_auth = || {
-        Command::new("gh")
-            .args(["auth", "status"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
     let rex = kitchn_core::RexCli::from_env();
     let env = |v: &str| std::env::var_os(v).is_some();
     vec![
@@ -135,9 +129,9 @@ pub fn tool_checks() -> Vec<Tool> {
         },
         Tool {
             name: "gh",
-            found: on_path("gh") && gh_auth(),
+            found: on_path("gh"),
             needed: false,
-            what: "GitHub issues and PRs (logged in)",
+            what: "GitHub issues and PRs, as accounts from kitchn account add github",
         },
         Tool {
             name: "glab",
@@ -255,7 +249,7 @@ fn init_change(init: &str, updated: &str) -> Vec<String> {
 }
 
 /// Rex's config file: `REX_CONFIG`, else `~/.config/rex/init.lua`.
-fn rex_config() -> PathBuf {
+pub(crate) fn rex_config() -> PathBuf {
     std::env::var_os("REX_CONFIG")
         .filter(|v| !v.is_empty())
         .map_or_else(rex_init, PathBuf::from)
@@ -777,7 +771,7 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
             &tools,
             home.root(),
             ready,
-            &crate::account::accounts(),
+            &crate::account::accounts(&home)?,
             None,
         )
         .palette_change(places.init_change()?);
@@ -852,6 +846,7 @@ pub fn save_choice(
     let Some(project) = project else {
         let path = chosen.save(home)?;
         *global = chosen;
+        crate::sous::name_accounts(home)?;
         return Ok(format!("saved {}", path.display()));
     };
     let p = overrides(global, project, &chosen);
@@ -864,12 +859,14 @@ pub fn save_choice(
     let eff = global.for_project(project);
     let mut said = format!(
         "{project}: GitHub {} · branches {}… · cooks with {} (saved in {})",
-        eff.gh_user.as_deref().unwrap_or("(gh's active account)"),
+        eff.gh_user.as_deref().unwrap_or("(no account named)"),
         eff.branch_prefix,
         eff.cook_agent(),
         path.display()
     );
-    if let Some(line) = crate::identity::settle_project(home, project) {
+    let settled = crate::identity::settle_project(home, project);
+    crate::sous::name_account(home, project)?;
+    if let Some(line) = settled {
         said.push_str(" · ");
         said.push_str(&line);
     }
@@ -893,7 +890,7 @@ fn setup_project(home: &Home, mut global: Config, project: &str) -> Result<()> {
         &[],
         home.root(),
         true,
-        &crate::account::accounts(),
+        &crate::account::accounts(home)?,
         Some(project),
     )
     .under(&global.stations);
@@ -1003,8 +1000,10 @@ pub fn run_config(edit: bool) -> Result<()> {
             path.display()
         )
     })?;
+    // Named before anything is printed: nobody may read that.
+    let named = crate::sous::name_accounts(&home);
     println!("saved {}", path.display());
-    Ok(())
+    named
 }
 
 #[cfg(test)]

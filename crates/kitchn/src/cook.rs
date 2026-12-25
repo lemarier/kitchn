@@ -478,6 +478,7 @@ fn reserve(home: &Home, rex: &impl Rex, plan: &Plan<'_>) -> Result<TaskMeta> {
     }
     let mut extra = BTreeMap::new();
     extra.insert("base".into(), plan.base.clone().into());
+    extra.extend(crate::account::for_record(&repo.slug));
     // Kept from dishwash and clean until the owner decides on it.
     extra.insert("protected_at".into(), now_utc().into());
     if let Some(s) = &plan.stack {
@@ -589,6 +590,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
+    crate::launch::check_new(&home, &repo.project, &repo.slug)?;
     let issue = args.order.issue(&repo)?;
     let config = Config::load(&home)?.for_project(&repo.project);
     let (agent, model) = cook_worker(&config, args.agent, args.model.clone());

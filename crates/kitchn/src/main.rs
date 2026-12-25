@@ -599,10 +599,13 @@ enum Command {
     /// palette action did. Run by kitchn's Rex scripts.
     #[command(hide = true)]
     Notify(NotifyFlags),
-    /// What an agent's tab runs: puts `KR_PATH` first in `PATH`, reports how Rex
+    /// What an agent's tab runs: puts `--path` first in `PATH`, reports how Rex
     /// can resume the agent, and becomes it. Run by Rex, not by hand.
     #[command(hide = true)]
     TabExec {
+        /// The `PATH` kitchn was started with.
+        #[arg(long)]
+        path: Option<String>,
         /// The resume plan (JSON) its reporter reports.
         #[arg(long)]
         resume: Option<String>,
@@ -767,6 +770,12 @@ enum Command {
         #[command(subcommand)]
         action: JobAction,
     },
+    /// GitHub accounts, each signed in once in a private folder of kitchn's:
+    /// projects name them (kitchn identity set --account).
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
     /// The project's identity: the GitHub account kitchn uses for it and
     /// who its commits are by.
     Identity {
@@ -778,6 +787,35 @@ enum Command {
     Warm {
         #[command(subcommand)]
         action: WarmAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountAction {
+    /// Sign an account in, in your terminal: gh asks how, and its token
+    /// stays in kitchn's folder. Your own gh login is not touched.
+    Add {
+        /// The tool it is for.
+        tool: account::Tool,
+        /// The login it must be (default: whoever signs in).
+        login: Option<String>,
+    },
+    /// The accounts signed in and the projects that use them.
+    List,
+    /// Ask GitHub whether each account's login works and is its own.
+    Check {
+        /// The tool it is for.
+        #[arg(default_value = "github")]
+        tool: account::Tool,
+        /// One account (default: all, and those projects name).
+        login: Option<String>,
+    },
+    /// Remove an account no project, open task or sous-chef uses.
+    Remove {
+        /// The tool it is for.
+        tool: account::Tool,
+        /// Its login.
+        login: String,
     },
 }
 
@@ -802,7 +840,7 @@ enum IdentityAction {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
         dir: std::path::PathBuf,
-        /// The gh account (as `gh auth status` lists it).
+        /// The GitHub account (as `kitchn account list` names it).
         #[arg(long)]
         account: Option<String>,
         /// The commit name.
@@ -1008,7 +1046,26 @@ fn run_jobs_or_identity(cmd: Command) -> Result<()> {
     match cmd {
         Command::Job { action } => run_job(action),
         Command::Identity { action } => run_identity(action),
-        _ => anyhow::bail!("not a job or identity command"),
+        Command::Account { action } => run_account(action),
+        _ => anyhow::bail!("not a job, identity or account command"),
+    }
+}
+
+fn run_account(action: AccountAction) -> Result<()> {
+    match action {
+        AccountAction::Add {
+            tool: account::Tool::Github,
+            login,
+        } => account::run_add(login.as_deref()),
+        AccountAction::List => account::run_list(),
+        AccountAction::Check {
+            tool: account::Tool::Github,
+            login,
+        } => account::run_check(login.as_deref()),
+        AccountAction::Remove {
+            tool: account::Tool::Github,
+            login,
+        } => account::run_remove(&login),
     }
 }
 
@@ -1835,8 +1892,8 @@ fn run_notify(cmd: Command) -> Result<()> {
 /// (`tab-exec`), the resume reporter it starts (`resume-report`), and the
 /// notifications its Rex scripts post (`notify`).
 fn run_launcher(cmd: Command) -> Result<()> {
-    if let Command::TabExec { resume, argv } = cmd {
-        return resume::tab_exec(resume.as_deref(), &argv);
+    if let Command::TabExec { path, resume, argv } = cmd {
+        return resume::tab_exec(path.as_deref(), resume.as_deref(), &argv);
     }
     if matches!(cmd, Command::Notify(_)) {
         return run_notify(cmd);
@@ -1997,7 +2054,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Ready { task } => ready::run(&task),
         Command::Flush { task } => flush::run(&task),
         Command::Clean { confirm } => ops::clean(confirm),
-        cmd @ (Command::Job { .. } | Command::Identity { .. }) => run_jobs_or_identity(cmd),
+        cmd @ (Command::Job { .. } | Command::Identity { .. } | Command::Account { .. }) => {
+            run_jobs_or_identity(cmd)
+        }
         Command::Warm { action } => run_warm(action),
         cmd @ Command::Dishwash(_) => run_dishwash(cmd),
         cmd @ Command::Headless(_) => run_headless(cmd),

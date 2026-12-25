@@ -440,15 +440,15 @@ pub fn failure_message(
     failed: &[(String, String)],
 ) -> String {
     let short = head.get(..8).unwrap_or(head);
-    let logs = match crate::code_host::CodeHost::from_repo(&meta.repo, "gh".into()) {
-        crate::code_host::CodeHost::GitLab { .. } => "glab ci trace <job>",
-        crate::code_host::CodeHost::Azure(_) => {
-            "az pipelines runs show --id <build id>, and the link's logs"
-        }
-        crate::code_host::CodeHost::GitHub { .. } | crate::code_host::CodeHost::Local { .. } => {
-            "gh run view --log-failed"
-        }
-    };
+    let logs =
+        match crate::code_host::CodeHost::from_repo(&meta.repo, crate::account::Gh::nobody()) {
+            crate::code_host::CodeHost::GitLab { .. } => "glab ci trace <job>",
+            crate::code_host::CodeHost::Azure(_) => {
+                "az pipelines runs show --id <build id>, and the link's logs"
+            }
+            crate::code_host::CodeHost::GitHub { .. }
+            | crate::code_host::CodeHost::Local { .. } => "gh run view --log-failed",
+        };
     let list = failed
         .iter()
         .map(|(name, url)| {
@@ -487,10 +487,9 @@ pub(crate) fn local_head(worktree: &Path) -> Option<String> {
 #[must_use]
 pub fn host_for(home: &Home, meta: &TaskMeta) -> crate::code_host::CodeHost {
     let project = crate::workspace::project_of(home, &meta.root);
-    let gh = crate::account::wrapper_dir(home, &project)
-        .ok()
-        .flatten()
-        .map_or_else(|| PathBuf::from("gh"), |d| d.join("gh"));
+    // Settings kitchn cannot read name nobody: its calls say so.
+    let gh =
+        crate::account::gh_for(home, &project).unwrap_or_else(|_| crate::account::Gh::nobody());
     crate::code_host::CodeHost::from_repo(&meta.repo, gh)
 }
 

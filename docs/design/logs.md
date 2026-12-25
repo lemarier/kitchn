@@ -84,7 +84,7 @@ are never deleted.
 | `projects/<p>/todos.json` | the owner's and the sous-chef's to-dos: whose, text, task, due time, when the sous-chef was handed it | redacted | open ones until done (at most 100 each); the newest 50 done |
 | `projects/<p>/memory/…` | project facts, proposals, decision ledgers | none (facts the owner accepts) | forever |
 | `config.json`, `standards/`, `rex/*.lua`, `next/`, `last-root`, `usage/`, `dishwash-preview.json`, `trash/*.json` | settings, fixed assets, issue lists, numbers, paths | none needed | — |
-| `gh/<login>/gh` | a wrapper that asks `gh` for the token when run; stores none | — | 0755, a program |
+| `accounts/github/<login>/` | `gh`'s settings for one account, its token included (`hosts.yml`) | none: a secret, never shown | until `kitchn account remove`; folder 0700 |
 | `*.lock`, `*.pid`, `jobs/*.exit` | pids, times, exit codes | none needed | — |
 
 ## Limits

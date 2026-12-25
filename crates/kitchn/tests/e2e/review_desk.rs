@@ -905,9 +905,9 @@ fn a_review_brief_carries_the_pull_request_s_live_state_and_asks_github_four_tim
     );
     k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
 
-    let before = k.gh_calls_with_tokens().len();
+    let before = k.gh_calls_by_login().len();
     k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
-    let calls = k.gh_calls_with_tokens().split_off(before);
+    let calls = k.gh_calls_by_login().split_off(before);
     settled(&k, 604);
     let brief = briefs(&k, 604).pop().unwrap_or_default();
     for want in [
@@ -927,8 +927,7 @@ fn a_review_brief_carries_the_pull_request_s_live_state_and_asks_github_four_tim
         !brief.contains("Settled."),
         "a first read has open threads only"
     );
-    assert!(!brief.contains("for-acme-work"), "no token in the brief");
-    // Every call the command made, none left out.
+    // Every call the command made: who the account is, once, then four.
     let made: Vec<String> = calls
         .iter()
         .map(|(argv, _)| argv.iter().take(2).cloned().collect::<Vec<_>>().join(" "))
@@ -936,22 +935,16 @@ fn a_review_brief_carries_the_pull_request_s_live_state_and_asks_github_four_tim
     assert_eq!(
         made,
         [
-            "auth token",
+            "api --hostname",
             "pr view",
-            "auth token",
             "pr list",
-            "auth token",
             "pr view",
-            "auth token",
             "api --hostname"
         ],
-        "GitHub four times (the head, its parent, the live state, the threads), each after gh's own login is read here: {calls:#?}"
+        "GitHub four times after the login (the head, its parent, the live state, the threads): {calls:#?}"
     );
     assert!(
-        calls
-            .iter()
-            .filter(|(argv, _)| argv.first().is_some_and(|a| a != "auth"))
-            .all(|(_, token)| token == "for-acme-work"),
+        calls.iter().all(|(_, login)| login == "acme-work"),
         "read as the project's identity: {calls:#?}"
     );
 }

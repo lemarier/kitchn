@@ -14,7 +14,7 @@ use kitchn_core::{Config, Home, Rex, Role, TaskId, TaskMeta};
 use super::identity::{self, Signatures};
 use super::{
     Env, REVIEWED_HEAD, REVIEWED_ONTO, Work, batch, checkout_of, commit_of, commits_said, compare,
-    fold, git, is_ancestor, landing_lock, merges_in, origin_env, review_for, short, target_branch,
+    fold, git, is_ancestor, landing_lock, merges_in, push_env, review_for, short, target_branch,
     tree_of, unreviewed,
 };
 use crate::rebase::Sign;
@@ -260,7 +260,8 @@ pub fn run(task: &str, onto: Option<&str>) -> Result<()> {
     let config = Config::load(&home)?.for_project(&project);
     let until = Instant::now() + Duration::from_secs(u64::from(config.land_minutes) * 60);
     crate::account::use_root(&home, &cook.root)?;
-    let env = origin_env(&home, &project)?;
+    // It reads origin and pushes nothing.
+    let env = push_env(&crate::account::gh_for(&home, &project)?, &cook.repo, false)?;
     let _landing = landing_lock(&home, &project)?;
     let cook = home.load(&id)?;
     let rex = kitchn_core::RexCli::from_env();

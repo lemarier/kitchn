@@ -6,7 +6,7 @@
 
 use std::fs;
 
-use crate::harness::{Kitchen, PROJECT, wait_for};
+use crate::harness::{ACCOUNT, Kitchen, PROJECT, wait_for};
 
 /// Asks for the refresh as the sous-chef does; the question's number.
 fn ask(k: &Kitchen) -> String {
@@ -136,4 +136,34 @@ fn keep_it_changes_nothing() {
     // A worker cannot ask for it either.
     let refused = k.kitchn_as("shop-c1", &["souschef", "refresh"]);
     assert_ne!(refused.code, Some(0));
+}
+
+#[test]
+fn a_refresh_without_the_accounts_login_keeps_the_conversation() {
+    let k = Kitchen::on_github();
+    k.start();
+    started(&k, 1);
+    let n = ask(&k);
+    let old = k.sous();
+    k.sign_out(ACCOUNT);
+    let run = k.kitchn(&[
+        "answer",
+        "--by",
+        "owner",
+        "--q",
+        &n,
+        "shop-sous",
+        "refresh it",
+    ]);
+    let said = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        said.contains("kitchn account add github shop-bot"),
+        "{said}"
+    );
+    assert_eq!(
+        (&k.sous()["block"], &k.sous()["uuid"]),
+        (&old["block"], &old["uuid"])
+    );
+    assert!(k.pane(old["block"].as_str().unwrap_or_default()).is_some());
+    assert_eq!(sous_starts(&k).len(), 1);
 }

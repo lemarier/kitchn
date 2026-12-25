@@ -680,6 +680,7 @@ fn reserve(home: &Home, plan: &Plan<'_>, _pull: &PullLock) -> Result<Reserved> {
     let id = TaskId::fresh(&format!("{stem}{suffix}"))?;
     let mut extra = BTreeMap::new();
     extra.insert("base".into(), plan.base.clone().into());
+    extra.extend(crate::account::for_record(&repo.slug));
     extra.insert("protected_at".into(), now_utc().into());
     extra.insert(AWAITING_START.into(), true.into());
     extra.insert(ADOPTING.into(), true.into());
@@ -893,6 +894,7 @@ fn launch(
     id: &TaskId,
     model: Option<&str>,
 ) -> Result<TaskMeta> {
+    crate::launch::check_account(home, &home.load(id)?)?;
     let (meta, claimed) = home.update(id, |m| {
         if adopting(m) {
             return false;

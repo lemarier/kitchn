@@ -20,7 +20,7 @@
     ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
 
   GITHUB ACCOUNTS  2
-    ● dana-acme  gh's active account
+    ● dana-acme
     ○ dana-personal
 
 
@@ -44,7 +44,7 @@
 
 
 
-  The gh login kitchn and its agents use (gh auth login adds one).
+  The gh login kitchn and its agents use (kitchn account add github adds one).
 
 
  ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views   u system

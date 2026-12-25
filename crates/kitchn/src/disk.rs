@@ -324,7 +324,11 @@ impl Outside for Live {
         {
             return end(&saved.state);
         }
-        let host = crate::code_host::CodeHost::detect(&m.root, crate::account::gh_program());
+        // Tasks of every project: each asks as its own account.
+        let home = Home::from_env().ok()?;
+        let project = crate::workspace::project_of(&home, &m.root);
+        let gh = crate::account::gh_for(&home, &project).ok()?;
+        let host = crate::code_host::CodeHost::detect(&m.root, gh);
         let n = m.pr.or_else(|| {
             m.branch
                 .as_deref()

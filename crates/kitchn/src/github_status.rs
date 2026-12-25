@@ -498,7 +498,7 @@ fn ask(
 }
 
 /// Sends one query through `gh`, keeping the account's budget.
-fn send(host: &CodeHost, gh: &Path, fields: &[String]) -> Result<String> {
+fn send(host: &CodeHost, gh: &crate::account::Gh, fields: &[String]) -> Result<String> {
     github_budget::check_status(gh)?;
     let mut args = vec![
         "api",
@@ -910,7 +910,7 @@ impl Tick {
 #[must_use]
 pub fn on_github(repo: &str) -> bool {
     matches!(
-        CodeHost::from_repo(repo, "gh".into()),
+        CodeHost::from_repo(repo, crate::account::Gh::nobody()),
         CodeHost::GitHub { .. }
     )
 }

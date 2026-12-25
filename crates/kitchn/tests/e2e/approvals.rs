@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::{Kitchen, read_json, unread, wait_for};
+use crate::harness::{ACCOUNT, Kitchen, read_json, unread, wait_for};
 
 /// The plan's issues, as the gardener writes them.
 const ISSUES: &str = r#"[
@@ -230,10 +230,10 @@ fn none_of_it_leaves_github_untouched() {
     );
     assert!(writes(&k).is_empty(), "{:?}", writes(&k));
     assert!(
-        !k.gh_calls()
-            .iter()
-            .any(|c| c.first().is_some_and(|a| a == "api")
-                || c.get(1).is_some_and(|a| a == "create")),
+        // Who the account is may be asked; about issues, nothing.
+        !k.gh_calls().iter().any(|c| {
+            c.iter().any(|word| word.contains("/issues")) || c.get(1).is_some_and(|a| a == "create")
+        }),
         "{:?}",
         k.gh_calls()
     );
@@ -382,7 +382,8 @@ fn an_issue_that_cannot_be_recorded_is_named_and_not_printed_as_created() {
     let at = record.display();
     k.fake_program(
         "gh",
-        &format!("[ \"$1 $2\" = 'issue create' ] && rm '{at}' && mkdir '{at}' && echo '{url}'"),
+        // Whose login it is, asked before the write, is answered.
+        &format!("case \"$*\" in *' user '*) echo {ACCOUNT}; exit;; esac; [ \"$1 $2\" = 'issue create' ] && rm '{at}' && mkdir '{at}' && echo '{url}'"),
     );
 
     let run = k.kitchn_as(&id, &["plan", "issues", &id, "--create"]);

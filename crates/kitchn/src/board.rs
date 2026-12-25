@@ -2910,12 +2910,16 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     let global = kitchn_core::Config::read(&home).unwrap_or_default();
     let shown = project.map_or_else(|| global.clone(), |p| global.for_project(p));
     let hosting = project.map(|p| hosting(&home, p)).unwrap_or_default();
-    crate::setup_tui::Form::new(
+    let (accounts, unread) = match crate::account::accounts(&home) {
+        Ok(all) => (all, None),
+        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
+    let mut form = crate::setup_tui::Form::new(
         &shown,
         &crate::setup::tool_checks(),
         home.root(),
         true,
-        &crate::account::accounts(),
+        &accounts,
         project,
     )
     .hosted_on(hosting.note)
@@ -2924,7 +2928,11 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     .under(&global.stations)
     .against(&global)
     .models(crate::models::Catalog::read())
-    .embedded()
+    .embedded();
+    if let Some(why) = unread {
+        form.set_error(why);
+    }
+    form
 }
 
 /// What the board says once `kitchn cook` ends: the tab it opened, or why not.

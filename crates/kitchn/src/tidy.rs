@@ -1119,6 +1119,8 @@ pub fn reopen_with(
     if let Some(block) = agent_pane(rex, &meta)? {
         return bring_forward(home, rex, &meta, &block);
     }
+    // Before its shell is closed or a lock is held.
+    crate::launch::check_account(home, &meta)?;
     // No line is on its way into the shell this may close.
     let lines = LineLock::take(home, &meta.id)?;
     settle_shell(home, rex, &meta);
@@ -1139,6 +1141,15 @@ pub fn reopen_with(
         .clone()
         .filter(|w| w.is_dir())
         .with_context(|| format!("{id} has no worktree"))?;
+    // A run of its own, on the cook station's model for the cook's agent.
+    let worker = crate::launch::Worker::at_post(
+        &crate::launch::project_config(home, &meta.root)?,
+        kitchn_core::Post::Cook,
+        &meta.id,
+        (Some(meta.agent), None),
+        meta.agent,
+    );
+    let env = worker.env(home, &wt)?;
     // The shell Rex restored in its agent's place: the new tab replaces it.
     if let Some(shell) = &meta.block
         && rex.pane_exists(shell)?
@@ -1149,14 +1160,6 @@ pub fn reopen_with(
     // it starts again.
     crate::warm::start(&meta.id, &wt);
     let mut resume = conversation(home, &meta, &wt, session);
-    // A run of its own, on the cook station's model for the cook's agent.
-    let worker = crate::launch::Worker::at_post(
-        &crate::launch::project_config(home, &meta.root)?,
-        kitchn_core::Post::Cook,
-        &meta.id,
-        (Some(meta.agent), None),
-        meta.agent,
-    );
     resume.extend(worker.model_args());
     if let Some(text) = say.filter(|t| !t.trim().is_empty()) {
         if meta.agent == Agent::Claude {
@@ -1174,7 +1177,7 @@ pub fn reopen_with(
     let pane = rex.open(&Launch {
         title,
         cwd: wt.clone(),
-        env: worker.env(home, &wt),
+        env,
         command: crate::launch::agent_command(&bin, &resume, plan.as_ref()),
         place: repo_place(rex, &name)?,
     })?;
@@ -1184,6 +1187,7 @@ pub fn reopen_with(
     let hold = PaneLock::take(home, &pane.block);
     let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
         reopened(m, pane.window, pane.block.clone());
+        crate::account::keep_in(m);
     })?;
     crate::activity::note(
         home,
@@ -2440,6 +2444,7 @@ mod tests {
         cook.block =
             Some(kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")));
         cook.worktree = Some(tmp.path().to_path_buf());
+        cook.repo = "local/acme".into();
         home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
         // The close is refused, which ends the reopen before it opens a tab.
         let cases = format!(

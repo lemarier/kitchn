@@ -31,7 +31,7 @@ pub fn run_within(
 ) -> Result<String> {
     // gh runs as the project's account once one is chosen (account::use_project).
     let mut cmd = if program == "gh" {
-        Command::new(crate::account::gh_program())
+        crate::account::gh_program().command()?
     } else {
         Command::new(program)
     };
@@ -279,15 +279,31 @@ pub fn exclude_add(worktree: &Path, pattern: &str) -> Result<()> {
 }
 
 /// Whether a program is on `PATH`.
-/// The first `program` on PATH, skipping kitchn's own gh wrappers.
+/// The first `program` on PATH.
 pub fn which(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    path_dirs(&std::env::var_os("PATH")?)
         .map(|d| d.join(program))
-        .find(|p| {
-            p.is_file()
-                && !std::fs::read(p).is_ok_and(|b| b.starts_with(b"#!/bin/sh\n# kitchn: gh as"))
-        })
+        .find(|p| p.is_file())
+}
+
+/// This process's `PATH`, for a tab.
+#[must_use]
+pub fn tab_path() -> Option<String> {
+    let path = std::env::join_paths(path_dirs(&std::env::var_os("PATH")?)).ok()?;
+    path.into_string().ok().filter(|p| !p.is_empty())
+}
+
+/// The folders of `path`, but for those of the `gh` wrappers kitchn made
+/// before accounts had folders: a pane opened then still has one first, and
+/// what it starts must not run gh as the owner's own login.
+fn path_dirs(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> {
+    const WRAPPER: &[u8] = b"#!/bin/sh\n# kitchn: gh as";
+    std::env::split_paths(path).filter(|dir| {
+        let mut start = [0_u8; WRAPPER.len()];
+        fs::File::open(dir.join("gh"))
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start))
+            .map_or(true, |()| start != WRAPPER)
+    })
 }
 
 pub fn on_path(program: &str) -> bool {

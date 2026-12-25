@@ -85,9 +85,14 @@ Every agent and board pane starts with these variables, set with `rex --env`:
 | `KR_TASK` | The task's id. The sous-chef's is `<project>-sous`. kitchn commands use it to know who is calling. |
 | `KR_HOME` | kitchn's home. |
 | `REX_SERVER` | The server the pane is on, so what runs in it asks that one. |
-| `KR_PATH` | kitchn's `PATH`, put in front of the pane's own. Rex starts tabs from its login environment, whose `PATH` can find other installs. |
 | `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` | From `buildJobs` and `testThreads`, so several agents do not take every core. |
-| `KR_GH_DIR` and git credential settings | Only when the project has its own `ghUser`. |
+| `GH_CONFIG_DIR` and git settings | The folder of the task's GitHub account, an empty one when it has none; git's credentials from it, and GitHub's SSH addresses turned into HTTPS ones. |
+| `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | Always empty: `gh` would prefer a token in them to the account. |
+| `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and git signing settings | The project's commit identity, when it has one. |
+| `GIT_CONFIG_PARAMETERS` | In a worker's pane: turns commit signing off. [`kitchn fold`](/docs/reference/cli/#kitchn-fold) signs. |
+
+kitchn also puts its own `PATH` in front of the pane's: Rex starts tabs from
+its login environment, whose `PATH` can find other installs.
 
 Rex itself sets `REX_BLOCK` in each pane to the pane's id. kitchn reads it to
 check that a command such as `kitchn souschef reply` or `kitchn land
@@ -133,6 +138,9 @@ kitchn reports how to resume each Claude Code or Codex it starts: the same
 session, with kitchn's settings. `kitchn setup --rex-resume` shows the trust
 rules for them and adds them to `init.lua`. Without the rules, an agent's pane
 comes back as a shell, and kitchn reopens its sous-chef and board as above.
+The rules keep the pane's GitHub account and commit identity. Rules an older
+kitchn wrote do not keep them all, so kitchn then reports nothing to resume;
+run `kitchn setup --rex-resume` again to update them.
 
 A cook or a headless run (an inspection, a review) whose pane is only a shell
 has stopped: `kitchn status` shows it failed, "only a shell is left in its

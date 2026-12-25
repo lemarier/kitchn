@@ -717,6 +717,7 @@ fn relaunch(
         meta.window = Some(pane.window);
         meta.block = Some(pane.block.clone());
         meta.agent = agent;
+        crate::account::keep_in(meta);
     })?;
     drop(lock);
     drop(lines);
@@ -1047,6 +1048,7 @@ pub fn run_fix(args: &FixArgs, taker: FixTaker) -> Result<()> {
     if meta.branch.is_none() {
         bail!("the cook has no branch");
     }
+    crate::launch::check_account(&home, &meta)?;
     let state = state_of(&home, &meta, &rex)?;
     if !matches!(state, TaskState::Done | TaskState::Failed) {
         bail!("{id} is {state}: one writer per branch, so let it finish first");

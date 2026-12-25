@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_host_that_does_not_answer_gives_failed_reads() {
-        let host = CodeHost::from_repo("acme/app", "/nonexistent/gh".into());
+        let host = CodeHost::from_repo("acme/app", "/nonexistent/gh");
         let change = ChangeHead {
             number: 12,
             title: String::new(),

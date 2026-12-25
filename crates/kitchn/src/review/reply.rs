@@ -318,6 +318,8 @@ pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: AnswerBy) -> Resu
             "{why}: nothing posted; once every point is settled, kitchn review reply --task {task} asks again"
         );
     }
+    // Refused before any reply is marked as being sent.
+    host.check_write()?;
     let sent = send_all(&host, &task, &mut ledger, &asked.replies);
     close(home, &mut ledger, text, by.recorded())?;
     let (done, all) = (sent.done, asked.replies.len());

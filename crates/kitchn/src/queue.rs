@@ -183,14 +183,12 @@ const KEPT_ENV: &[&str] = &[
     "PATH",
     "KR_TASK",
     "KR_SESSION",
-    "KR_PATH",
     "KR_CLAUDE_BIN",
     "KR_CODEX_BIN",
     "KR_BRANCH_PREFIX",
     "KR_LEAN_DEBUG",
     "KR_MIN_FREE_GB",
     "KR_NO_COW",
-    "KR_GH_DIR",
     "KITCHN_LOAD_FILE",
 ];
 

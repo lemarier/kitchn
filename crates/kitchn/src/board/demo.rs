@@ -1262,13 +1262,11 @@ fn accounts() -> Vec<crate::account::GhAccount> {
     vec![
         GhAccount {
             login: "dana-acme".into(),
-            active: true,
-            state: "success".into(),
+            works: true,
         },
         GhAccount {
             login: "dana-personal".into(),
-            active: false,
-            state: "success".into(),
+            works: true,
         },
     ]
 }

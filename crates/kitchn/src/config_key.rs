@@ -329,6 +329,11 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
         }
         Scope::Project(_) | Scope::Global => None,
     };
+    let named = if set.was != set.now && set.key.fields == [GH_USER] {
+        crate::sous::name_accounts(&home)
+    } else {
+        Ok(())
+    };
     println!("{}", set.line());
     if set.was == set.now {
         return Ok(());
@@ -337,7 +342,8 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
     if let Some(line) = settled {
         println!("{line}");
     }
-    Ok(())
+    // The setting is saved all the same.
+    named
 }
 
 #[cfg(test)]

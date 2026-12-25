@@ -81,7 +81,7 @@ kitchn config set denyNames '["Acme Corp"]'
 | `owner` | your first name from git's `user.name` | The owner's name, as briefs and messages use it ("ask Dana"). |
 | `branchPrefix` | `<first name>/`, else `kitchn/` | New branches start with this. |
 | `stations` | see below | Which agent and model work each station (below). |
-| `ghUser` | `gh`'s active account | The GitHub account (a login from `gh auth status`) kitchn and its agents use. A project with its own account gets a `gh` wrapper in its tabs. |
+| `ghUser` | none | The GitHub account kitchn and its agents use, signed in with [`kitchn account add github`](/docs/reference/cli/#kitchn-account). A project on GitHub starts nothing without one. |
 | `commit` | git's own settings | Who commits are by and how they are signed: `{"name": "…", "email": "…", "signing": {"sign": "off"}}`, or `"signing": {"sign": "key", "format": "ssh", "key": "…"}` (`openpgp`, `ssh` or `x509`); without `signing`, git's own signing settings. With `ghUser`, the project's [identity](/docs/reference/cli/#kitchn-identity). |
 | `workersGh` | `"account"` | What `gh` is in workers' tabs: `"account"`, the project's account like the sous-chef's; `"none"`, a `gh` with no account. |
 | `skills` | none | Skills the briefs tell agents to use. A project's list replaces this one. |
@@ -258,8 +258,7 @@ kitchn reads these others. None of them has a settings field.
 | `NO_COLOR` | Plain output, no colour. |
 
 kitchn sets some variables for the agents and scripts it starts, such as
-`KR_TASK`, `KR_PATH`, `KR_GH_DIR`, `KR_BOARD_NONCE` and `KITCHN_CALLER`. They
-are internal: do not set them yourself. `kitchn land` removes every `KR_*`,
+`KR_TASK`, `KR_BOARD_NONCE` and `KITCHN_CALLER`. They are internal: do not set them yourself. `kitchn land` removes every `KR_*`,
 `REX_*`, `KITCHN_*` and `GIT_CONFIG_*` variable before it runs the checks.
 
 ## Load

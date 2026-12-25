@@ -65,16 +65,6 @@ fn lua_string(s: &str) -> String {
     out
 }
 
-/// PATH for tabs: this one, after the project's gh wrapper when the tab
-/// may use it.
-fn kr_path(gh: Option<&Path>) -> String {
-    let path = std::env::var("PATH").unwrap_or_default();
-    match gh {
-        Some(dir) => format!("{}:{path}", dir.display()),
-        None => path,
-    }
-}
-
 /// git settings as `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and
 /// `GIT_CONFIG_VALUE_<n>`; nothing for none.
 pub fn git_config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
@@ -92,8 +82,11 @@ pub fn git_config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
 /// Whose tab it is: gh rules differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    /// The project's sous-chef and board.
+    /// The project's sous-chef.
     SousChef,
+    /// Its board, which is kitchn's own: it opens whatever the account's
+    /// login is, as that is where the owner reads what is wrong.
+    Board,
     /// Any worker (cook, inspector, commis, …).
     Worker,
 }
@@ -105,37 +98,44 @@ fn no_gh_env(home: &Home) -> Vec<(String, String)> {
     if let Err(e) = kitchn_core::private::create_dir_all(&dir) {
         eprintln!("kitchn: creating {}: {e}", dir.display());
     }
-    vec![
-        ("GH_CONFIG_DIR".into(), dir.display().to_string()),
-        ("GH_TOKEN".into(), String::new()),
-        ("GITHUB_TOKEN".into(), String::new()),
-    ]
+    let mut env = crate::account::blank_tokens();
+    env.push((
+        crate::account::CONFIG_DIR.to_owned(),
+        dir.display().to_string(),
+    ));
+    env
 }
 
-/// Environment a worker's tab gets: its task, kitchn's home, gh as the
-/// project's account when the project allows workers it (`workersGh`), git
+/// Environment a worker's tab gets: its task, kitchn's home, gh as its
+/// record's account when the project allows workers it (`workersGh`), git
 /// committing as the project's identity, and build limits.
-pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+///
+/// # Errors
+/// When its account is not named, or not signed in ([`gh_of`]).
+pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Result<Vec<(String, String)>> {
     env_for_tab(home, Tab::Worker, task_id, cwd)
 }
 
-/// [`tab_env`] for the sous-chef's tab, which always has gh as the account.
-pub fn sous_tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
-    env_for_tab(home, Tab::SousChef, task_id, cwd)
+/// [`tab_env`] for a board's tab, which opens even without a login.
+///
+/// # Errors
+/// When the settings cannot be read.
+pub fn board_tab_env(home: &Home, task_id: &str, cwd: &Path) -> Result<Vec<(String, String)>> {
+    env_for_tab(home, Tab::Board, task_id, cwd)
 }
 
 /// Environment for a pane that only shows kitchn's records: no task of its
-/// own, so it is never taken for the worker it stands beside.
+/// own, so it is never taken for the worker it stands beside, and no GitHub
+/// account.
 pub fn view_env(home: &Home) -> Vec<(String, String)> {
-    vec![
-        ("KR_PATH".to_owned(), kr_path(None)),
-        ("KR_HOME".to_owned(), home.root().display().to_string()),
-    ]
+    let mut env = no_gh_env(home);
+    env.push(("KR_HOME".to_owned(), home.root().display().to_string()));
+    env
 }
 
 /// The environment for `w`'s tab: the sous-chef's when it runs as the
 /// sous-chef, else a worker's.
-fn worker_env(home: &Home, w: &Worker, cwd: &Path) -> Vec<(String, String)> {
+fn worker_env(home: &Home, w: &Worker, cwd: &Path) -> Result<Vec<(String, String)>> {
     let tab = if w.role == RunRole::SousChef {
         Tab::SousChef
     } else {
@@ -144,30 +144,178 @@ fn worker_env(home: &Home, w: &Worker, cwd: &Path) -> Vec<(String, String)> {
     env_for_tab(home, tab, w.task_id(), cwd)
 }
 
-fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+/// What a tab's record says of its account and where its work is hosted.
+struct Hosted {
+    /// The account it was started with; none in a record made before.
+    account: Option<String>,
+    /// What the record keeps as its `repo`.
+    repo: Option<String>,
+}
+
+fn hosted(home: &Home, tab: Tab, project: &str, task_id: &str) -> Result<Hosted> {
+    match tab {
+        Tab::SousChef | Tab::Board => {
+            let meta = crate::sous::Sous::new(home, project).meta();
+            Ok(Hosted {
+                account: meta.as_ref().and_then(|m| m.github_account.clone()),
+                repo: meta.map(|m| m.repo).filter(|r| !r.is_empty()),
+            })
+        }
+        Tab::Worker => {
+            let id = TaskId::new(task_id)?;
+            if !home.task_dir(&id).join("meta.json").is_file() {
+                return Ok(Hosted {
+                    account: None,
+                    repo: None,
+                });
+            }
+            let meta = home.load(&id)?;
+            Ok(Hosted {
+                account: meta.extra_str(crate::account::RECORDED),
+                repo: Some(meta.repo),
+            })
+        }
+    }
+}
+
+/// The gh of `tab`, checked before its agent starts: its record's account,
+/// else (a record that names none yet) its project's. `None`: a gh with no
+/// account, for workers a project gives none, and for work that is not on
+/// GitHub, which no GitHub account stands in for.
+///
+/// # Errors
+/// When the work is on GitHub and no account is named, or the account is
+/// not signed in as itself.
+fn gh_of(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Result<Option<crate::account::Gh>> {
     let project = crate::workspace::project_of(home, cwd);
-    let gh_ok = tab == Tab::SousChef
-        || kitchn_core::Config::load(home)
-            .unwrap_or_default()
-            .for_project(&project)
-            .workers_gh
-            == kitchn_core::WorkersGh::Account;
-    let gh = crate::account::current_dir().filter(|_| gh_ok);
+    let hosted = hosted(home, tab, &project, task_id)?;
+    gh_as(home, tab, &project, cwd, hosted)
+}
+
+fn gh_as(
+    home: &Home,
+    tab: Tab,
+    project: &str,
+    cwd: &Path,
+    Hosted { account, repo }: Hosted,
+) -> Result<Option<crate::account::Gh>> {
+    use crate::account::{Gh, Named};
+    use crate::code_host::CodeHost;
+    let config = kitchn_core::Config::load(home)?.for_project(project);
+    if tab == Tab::Worker && config.workers_gh == kitchn_core::WorkersGh::None {
+        return Ok(None);
+    }
+    let host = match repo.as_deref() {
+        Some(r) if r.starts_with(crate::workspace::PREFIX) => workspace_host(cwd),
+        Some(r) => CodeHost::from_repo(r, Gh::nobody()),
+        None => CodeHost::detect(cwd, Gh::nobody()),
+    };
+    let named = account.or(config.gh_user);
+    let gh = match (&host, named) {
+        (CodeHost::GitLab { .. } | CodeHost::Azure(_), _) | (CodeHost::Local { .. }, None) => {
+            return Ok(None);
+        }
+        (CodeHost::GitHub { .. } | CodeHost::Local { .. }, Some(login)) => {
+            Gh::named(Named::new(home, &login)?)
+        }
+        (CodeHost::GitHub { .. }, None) => crate::account::gh_for(home, project)?,
+    };
+    // A board, or work with no code host, goes on without an account.
+    let optional = tab == Tab::Board || matches!(host, CodeHost::Local { .. });
+    match gh.check_start() {
+        Ok(()) => Ok(Some(gh)),
+        Err(_) if optional => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where a workspace's repositories are: on GitHub when any is.
+fn workspace_host(root: &Path) -> crate::code_host::CodeHost {
+    use crate::code_host::CodeHost;
+    let mut hosts: Vec<CodeHost> = crate::workspace::members(root)
+        .iter()
+        .map(|m| CodeHost::detect(m, crate::account::Gh::nobody()))
+        .collect();
+    let at = hosts
+        .iter()
+        .position(|h| matches!(h, CodeHost::GitHub { .. }))
+        .unwrap_or(0);
+    if hosts.is_empty() {
+        return CodeHost::Local {
+            name: String::new(),
+        };
+    }
+    hosts.swap_remove(at)
+}
+
+/// Checks that `task`'s agent could start with its account, before anything
+/// of it is made, closed or locked.
+///
+/// # Errors
+/// As a tab's environment: no account named, or not signed in.
+pub fn check_account(home: &Home, task: &TaskMeta) -> Result<()> {
+    let cwd = task.worktree.as_deref().unwrap_or(&task.root);
+    gh_of(home, Tab::Worker, task.id.as_str(), cwd).map(drop)
+}
+
+/// Has this process's gh calls use the account of `task`'s project, checked
+/// for an agent that will read the task's work.
+///
+/// # Errors
+/// As [`check_account`]'s.
+pub fn use_checked(home: &Home, task: &TaskMeta) -> Result<()> {
+    let project = crate::workspace::project_of(home, &task.root);
+    crate::account::use_project(home, &project)?;
+    check_new(home, &project, &task.repo)
+}
+
+/// [`check_account`] for the sous-chef of the project at `root`, hosted at
+/// `repo`, whose record names `account`.
+///
+/// # Errors
+/// As [`check_account`]'s.
+pub fn check_sous(
+    home: &Home,
+    project: &str,
+    root: &Path,
+    repo: &str,
+    account: Option<String>,
+) -> Result<()> {
+    let hosted = Hosted {
+        account,
+        repo: Some(repo.to_owned()),
+    };
+    gh_as(home, Tab::SousChef, project, root, hosted).map(drop)
+}
+
+/// [`check_account`] for a task of `project` on `repo` that has no record
+/// yet.
+///
+/// # Errors
+/// As [`check_account`]'s.
+pub fn check_new(home: &Home, project: &str, repo: &str) -> Result<()> {
+    let workers = kitchn_core::Config::load(home)?
+        .for_project(project)
+        .workers_gh;
+    if workers == kitchn_core::WorkersGh::None || !crate::github_status::on_github(repo) {
+        return Ok(());
+    }
+    crate::account::gh_for(home, project)?.check_start()
+}
+
+fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Result<Vec<(String, String)>> {
     let mut env = vec![
         ("KR_TASK".to_owned(), task_id.to_owned()),
-        ("KR_PATH".to_owned(), kr_path(gh.as_deref())),
         ("KR_HOME".to_owned(), home.root().display().to_string()),
         (NO_CLAUDE_UPDATE.0.to_owned(), NO_CLAUDE_UPDATE.1.to_owned()),
     ];
     let mut config = Vec::new();
-    match (&gh, gh_ok) {
-        (Some(dir), _) => {
-            let (e, c) = crate::account::tab_env(dir);
-            env.extend(e);
-            config.extend(c);
-        }
-        (None, false) => env.extend(no_gh_env(home)),
-        (None, true) => {}
+    if let Some(gh) = gh_of(home, tab, task_id, cwd)? {
+        let (e, c) = gh.tab_env()?;
+        env.extend(e);
+        config.extend(c);
+    } else {
+        env.extend(no_gh_env(home));
     }
     let git = crate::identity::tab_env(home, cwd);
     env.extend(git.env);
@@ -178,8 +326,8 @@ fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String,
             let (name, value) = crate::identity::UNSIGNED;
             env.push((name.to_owned(), value.to_owned()));
         }
-        // It makes no commits; what kitchn makes from its tab is signed.
-        Tab::SousChef => {}
+        // They make no commits; what kitchn makes from their tabs is signed.
+        Tab::SousChef | Tab::Board => {}
     }
 
     // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
@@ -201,7 +349,7 @@ fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String,
         env.push(("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()));
         env.push(("CARGO_PROFILE_TEST_DEBUG".into(), "line-tables-only".into()));
     }
-    env
+    Ok(env)
 }
 
 /// A new tab in the repository's session, or a new session named after it.
@@ -250,6 +398,11 @@ fn launcher(program: &str, args: &[String], plan: Option<&Plan>) -> Vec<String> 
         Vec::new()
     };
     cmd.extend([kitchn_exe(), "tab-exec".into()]);
+    // Rex starts tabs from its login environment, whose PATH can find other
+    // installs: the launcher puts this one before it.
+    if let Some(path) = crate::repo::tab_path() {
+        cmd.extend(["--path".into(), path]);
+    }
     if let Some(json) = plan.and_then(|p| serde_json::to_string(p).ok()) {
         cmd.extend(["--resume".into(), json]);
     }
@@ -600,11 +753,13 @@ impl Worker {
 
     /// The environment of its tab: a worker's ([`tab_env`]), or the
     /// sous-chef's when it runs as one, and its subagent cap.
-    #[must_use]
-    pub fn env(&self, home: &Home, cwd: &Path) -> Vec<(String, String)> {
-        let mut env = worker_env(home, self, cwd);
+    ///
+    /// # Errors
+    /// When its GitHub account is not named or not signed in.
+    pub fn env(&self, home: &Home, cwd: &Path) -> Result<Vec<(String, String)>> {
+        let mut env = worker_env(home, self, cwd)?;
         env.push(subagent_env(self.subagent_cap(home, cwd)));
-        env
+        Ok(env)
     }
 
     /// Notes in the house's run ledger that the run began. Best effort: the
@@ -653,11 +808,12 @@ impl Interactive<'_> {
         let w = &self.worker;
         let args = interactive_args(w, w.subagent_cap(home, self.cwd), self.args, self.prompt);
         let bin = agent_bin(w.agent)?;
+        let env = w.env(home, self.cwd)?;
         let plan = resume_plan(home, w.agent, &bin, &args);
         let spec = Launch {
             title: self.title,
             cwd: self.cwd.to_path_buf(),
-            env: w.env(home, self.cwd),
+            env,
             command: agent_command(&bin, &args, plan.as_ref()),
             place: self.place,
         };
@@ -746,6 +902,8 @@ impl Headless<'_> {
         let bin = agent_bin(w.agent)?;
         let used = self.task_dir.join("agent.used");
         let observed = self.task_dir.join(crate::status::OBSERVED);
+        // Refused before anything of an earlier run is touched.
+        let env = w.env(home, self.cwd)?;
         let previous = SetAside::new(&[&exit_file, self.out, &used, &observed])?;
         let run = crate::headless::Run {
             agent: w.agent,
@@ -763,7 +921,7 @@ impl Headless<'_> {
             extra: self.args.into_iter().chain(w.model_args()).collect(),
         };
         let spec = Launch {
-            env: w.env(home, self.cwd),
+            env,
             command: tab_command(&kitchn_exe(), &run.to_args()),
             title: self.title,
             cwd: self.cwd.to_path_buf(),
@@ -889,6 +1047,10 @@ pub fn spawn_detached(program: &Path, args: &[&str]) {
 mod tests {
     use super::*;
 
+    fn ok<T>(r: Result<T>) -> T {
+        r.unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
     #[test]
     fn worker_tabs_cap_build_jobs_by_the_agents_allowed_at_once() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -897,7 +1059,7 @@ mod tests {
         let jobs = |config: &str| {
             std::fs::write(tmp.path().join("config.json"), config)
                 .unwrap_or_else(|e| unreachable!("{e}"));
-            tab_env(&home, "acme-i1", tmp.path())
+            ok(tab_env(&home, "acme-i1", tmp.path()))
                 .into_iter()
                 .find(|(k, _)| k == "CARGO_BUILD_JOBS")
                 .map(|(_, v)| v)
@@ -1111,8 +1273,11 @@ mod tests {
             );
         }
         assert_eq!(cmd.get(at - 1), Some(&kitchn_exe()));
-        assert_eq!(cmd.get(at + 1).map(String::as_str), Some("--"));
-        assert_eq!(cmd.get(at + 2).map(String::as_str), Some("/bin/claude"));
+        // kitchn's own PATH, then the program.
+        assert_eq!(cmd.get(at + 1).map(String::as_str), Some("--path"));
+        assert_eq!(cmd.get(at + 2).cloned(), crate::repo::tab_path());
+        assert_eq!(cmd.get(at + 3).map(String::as_str), Some("--"));
+        assert_eq!(cmd.get(at + 4).map(String::as_str), Some("/bin/claude"));
         assert_eq!(cmd.last().map(String::as_str), Some("brief with spaces"));
     }
 
@@ -1316,8 +1481,8 @@ mod tests {
         assert!(!claude.iter().any(|a| a.contains("check_for_update")));
         let home = Home::new("/h");
         for env in [
-            tab_env(&home, "r-i1", Path::new("/nowhere")),
-            sous_tab_env(&home, "r-sous", Path::new("/nowhere")),
+            ok(tab_env(&home, "r-i1", Path::new("/nowhere"))),
+            ok(board_tab_env(&home, "r-sous", Path::new("/nowhere"))),
         ] {
             assert!(env.contains(&("DISABLE_AUTOUPDATER".into(), "1".into())));
         }
@@ -1363,7 +1528,7 @@ mod tests {
         let task = TaskId::new("acme-i1").unwrap_or_else(|e| unreachable!("{e}"));
         let cook = Worker::new(&task, RunRole::Cook, Agent::Claude, None);
         assert!(
-            cook.env(&home, &cwd)
+            ok(cook.env(&home, &cwd))
                 .contains(&("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS".into(), "5".into()))
         );
         // Settings kitchn cannot read: kitchn's default, not a failed launch.
@@ -1385,7 +1550,7 @@ mod tests {
         let cwd = tmp.path().join("shop");
         std::fs::create_dir_all(&cwd).unwrap_or_else(|e| unreachable!("{e}"));
         // A worker whose id ends like the sous-chef's tab is still a worker.
-        let worker = tab_env(&home, "shop-board", &cwd);
+        let worker = ok(tab_env(&home, "shop-board", &cwd));
         let none = tmp.path().join("gh").join("none").display().to_string();
         assert!(worker.contains(&("GH_CONFIG_DIR".into(), none)));
         assert!(worker.contains(&("GH_TOKEN".into(), String::new())));
@@ -1397,35 +1562,79 @@ mod tests {
         assert!(worker.contains(&("GIT_CONFIG_VALUE_2".into(), "key::ssh-ed25519 AAAA".into())));
         // It commits as the project, unsigned; the sous-chef's tab signs.
         let off = |env: &[(String, String)]| env.iter().any(|(k, _)| k == "GIT_CONFIG_PARAMETERS");
-        assert!(off(&worker) && !off(&sous_tab_env(&home, "shop-sous", &cwd)));
-        // The sous-chef's agent, run as the sous-chef, keeps gh too.
-        let task = kitchn_core::TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
-        let agent = Worker::new(&task, kitchn_core::RunRole::SousChef, Agent::Claude, None);
-        assert!(
-            !worker_env(&home, &agent, &cwd)
-                .iter()
-                .any(|(k, _)| k == "GH_CONFIG_DIR")
-        );
-        let cook = Worker::new(&task, kitchn_core::RunRole::Cook, Agent::Claude, None);
-        assert!(
-            worker_env(&home, &cook, &cwd)
-                .iter()
-                .any(|(k, _)| k == "GH_CONFIG_DIR")
-        );
-        // The sous-chef's tab keeps gh.
-        let sous = sous_tab_env(&home, "shop-board", &cwd);
-        assert!(
-            !sous
-                .iter()
-                .any(|(k, _)| k == "GH_CONFIG_DIR" || k == "GH_TOKEN")
-        );
-        assert!(sous.contains(&("GIT_AUTHOR_NAME".into(), "Acme Dev".into())));
+        let sous = env_for_tab(&home, Tab::SousChef, "shop-sous", &cwd);
+        assert!(off(&worker) && !off(&ok(sous)));
+    }
+
+    #[test]
+    fn only_a_project_on_github_gets_an_account_and_none_stands_in() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let asked = |tab, config: &str, account: Option<&str>, repo: &str| {
+            std::fs::write(kitchn_core::Config::path(&home), config)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            let hosted = Hosted {
+                account: account.map(str::to_owned),
+                repo: Some(repo.to_owned()),
+            };
+            gh_as(&home, tab, "shop", tmp.path(), hosted).map_err(|e| format!("{e:#}"))
+        };
+        let named = r#"{"ghUser":"shop-bot"}"#;
+        // Not signed in, or not named: refused, with the fix.
+        for tab in [Tab::Worker, Tab::SousChef] {
+            let missing = asked(tab, named, None, "acme/shop")
+                .err()
+                .unwrap_or_default();
+            assert!(
+                missing.contains("kitchn account add github shop-bot"),
+                "{missing}"
+            );
+            let unnamed = asked(tab, "{}", None, "acme/shop")
+                .err()
+                .unwrap_or_default();
+            assert!(
+                unnamed.contains("shop names no GitHub account"),
+                "{unnamed}"
+            );
+        }
+        // The record's account, whatever the project names by now.
+        let recorded = asked(Tab::Worker, named, Some("old-bot"), "acme/shop")
+            .err()
+            .unwrap_or_default();
+        assert!(recorded.contains("old-bot is not signed in"), "{recorded}");
+        // The board opens all the same, with none.
+        assert_eq!(asked(Tab::Board, named, None, "acme/shop"), Ok(None));
+        // Hosted elsewhere, or nowhere: none, and no refusal.
+        for repo in [
+            "gitlab.com/acme/shop",
+            "dev.azure.com/acme/Shop/shop-api",
+            "local/shop",
+        ] {
+            assert_eq!(asked(Tab::Worker, named, None, repo), Ok(None), "{repo}");
+        }
+        let none = r#"{"ghUser":"shop-bot","workersGh":"none"}"#;
+        assert_eq!(asked(Tab::Worker, none, None, "acme/shop"), Ok(None));
+        assert!(asked(Tab::SousChef, none, None, "acme/shop").is_err());
+    }
+
+    #[test]
+    fn a_tab_without_an_account_still_blanks_every_token() {
+        let home = Home::new("/h");
+        for env in [
+            ok(tab_env(&home, "r-i1", Path::new("/nowhere"))),
+            view_env(&home),
+        ] {
+            for var in crate::account::TOKEN_VARS {
+                assert!(env.contains(&((*var).into(), String::new())), "{var}");
+            }
+            assert!(env.contains(&("GH_CONFIG_DIR".into(), "/h/gh/none".into())));
+        }
     }
 
     #[test]
     fn tab_env_sets_the_task_and_home() {
         let home = Home::new("/h");
-        let env = tab_env(&home, "r-i1", Path::new("/nowhere"));
+        let env = ok(tab_env(&home, "r-i1", Path::new("/nowhere")));
         assert!(env.contains(&("KR_TASK".into(), "r-i1".into())));
         assert!(env.contains(&("KR_HOME".into(), "/h".into())));
         assert!(!env.iter().any(|(k, _)| k.starts_with("CARGO_PROFILE")));

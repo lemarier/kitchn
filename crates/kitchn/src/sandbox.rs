@@ -394,6 +394,7 @@ pub mod tests {
                 ("home/.local/bin/tool", "tool"),
                 ("home/Library/Keychains/login.keychain-db", "login"),
                 ("kr/checks/pass.json", "record"),
+                ("kr/accounts/github/shop-bot/hosts.yml", "login"),
                 ("kr/checkout/basket.txt", "basket"),
             ] {
                 let path = kit.root.join(file);
@@ -485,6 +486,9 @@ pub mod tests {
             "cat \"$HOME/.cargo/credentials.toml\"",
             "cat \"$HOME/Library/Keychains/login.keychain-db\"",
             "cat \"$1/kr/checks/pass.json\"",
+            "cat \"$1/kr/accounts/github/shop-bot/hosts.yml\"",
+            "ls \"$1/kr/accounts/github\"",
+            "ln \"$1/kr/accounts/github/shop-bot/hosts.yml\" hard && cat hard",
             "ln -s \"$HOME/.netrc\" soft && cat soft",
             "ln \"$HOME/.netrc\" hard && cat hard",
             "ln \"$HOME/.cargo/credentials.toml\" hard && cat hard",
@@ -678,6 +682,27 @@ pub mod tests {
         assert!(of(|_| false).contains(&pair("PATH", "")));
         let none = environment(&[], |_| true).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert_eq!(none.len(), SETTINGS.len());
+    }
+
+    #[test]
+    fn nothing_of_a_tabs_github_account_passes_the_list() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = kitchn_core::Home::new(tmp.path());
+        let gh = crate::account::Gh::signed_in(&home, Path::new("/b/gh"), "shop-bot");
+        let (mut tab, config) = gh.tab_env().unwrap_or_else(|e| unreachable!("{e:#}"));
+        tab.extend(crate::launch::git_config_env(&config));
+        // A token the tab blanks, as another program may have set it.
+        tab.extend(
+            crate::account::TOKEN_VARS
+                .iter()
+                .map(|v| ((*v).to_owned(), "synthetic".to_owned())),
+        );
+        assert!(tab.iter().any(|(_, v)| v.contains("shop-bot")));
+        let ambient: Vec<(OsString, OsString)> =
+            tab.into_iter().map(|(n, v)| (n.into(), v.into())).collect();
+        let env = environment(&ambient, |_| true).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let none = environment(&[], |_| true).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(env, none);
     }
 
     #[test]

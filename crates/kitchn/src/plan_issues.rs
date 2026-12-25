@@ -725,7 +725,7 @@ fn extract_in_pane(home: &Home, plan: &Plan) -> Result<()> {
     rex.open(&Launch {
         title: "issues from plan".into(),
         cwd: wt.clone(),
-        env: tab_env(home, plan.meta.id.as_str(), &wt),
+        env: tab_env(home, plan.meta.id.as_str(), &wt)?,
         command: tab_command(&kitchn_exe(), &args),
         place,
     })?;
@@ -1035,7 +1035,7 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) ->
         };
         let sub = format!("sub_issue_id={id}");
         if host
-            .gh_api(&[
+            .gh_api_write(&[
                 "-X",
                 "POST",
                 &format!("repos/{slug}/issues/{parent}/sub_issues"),
@@ -1051,7 +1051,7 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) ->
                 continue;
             };
             let linked = github_id(host, slug, dep.number).is_some_and(|dep_id| {
-                host.gh_api(&[
+                host.gh_api_write(&[
                     "-X",
                     "POST",
                     &format!("repos/{slug}/issues/{}/dependencies/blocked_by", c.number),
@@ -1503,7 +1503,7 @@ mod tests {
         let (gh, log) = crate::code_host::fake_gh_elsewhere(tmp.path());
         let host = CodeHost::GitHub {
             slug: "acme/app".into(),
-            gh,
+            gh: gh.into(),
         };
         let failed = link_github(
             &host,
@@ -1535,7 +1535,7 @@ mod tests {
         let (gh, _) = crate::code_host::fake_gh_elsewhere(tmp.path());
         let host = CodeHost::GitHub {
             slug: "acme/app".into(),
-            gh,
+            gh: gh.into(),
         };
         let err = create_tracking(&host, "Plan: export", "- [ ] #1")
             .err()
@@ -1545,7 +1545,7 @@ mod tests {
             err,
             "could not confirm whether the tracking issue was created; check the host before retrying"
         );
-        assert!(create_tracking(&CodeHost::from_repo("local/n", "gh".into()), "t", "b").is_err());
+        assert!(create_tracking(&CodeHost::from_repo("local/n", "gh"), "t", "b").is_err());
     }
 
     #[test]

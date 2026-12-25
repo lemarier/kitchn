@@ -328,7 +328,7 @@ fn a_refused_read_is_made_at_a_later_tick() {
     assert_eq!(queries(&k, before, "query KitchnReview"), 1, "paused");
 
     fs::remove_file(&limit).unwrap_or_else(|e| unreachable!("{e}"));
-    let path = k.kr_home().join("github/budget/_active.json");
+    let path = k.kr_home().join("github/budget/shop-bot.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
     let mut budget: Value = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
     budget["pause"]["until"] = json!(1);

@@ -7,12 +7,15 @@
 //! GitHub, `host/group/name` on GitLab, `dev.azure.com/org/project/name` on
 //! Azure DevOps, `local/<folder>` for plain git.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::account::Gh;
 use crate::azure::AzureRepo;
 use crate::remote_host::{Detected, GitOnly, Glab, Lookup, over_ssh};
 
@@ -23,12 +26,12 @@ pub const GITHUB_HOST: &str = "github.com";
 /// Where a repository is hosted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeHost {
-    /// github.com, through `gh` (the project's account wrapper, if any).
+    /// github.com, through `gh` as the project's account.
     GitHub {
         /// `owner/name`.
         slug: String,
-        /// The `gh` to run.
-        gh: PathBuf,
+        /// The `gh` to run, and as whom.
+        gh: Gh,
     },
     /// A GitLab host `glab` is logged in to.
     GitLab {
@@ -194,7 +197,7 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
 pub fn classify(
     remote: Option<&str>,
     name: String,
-    gh: PathBuf,
+    gh: Gh,
     look: &impl Lookup,
 ) -> (CodeHost, Option<Detected>) {
     let Some((named, path)) = remote.and_then(parse_remote) else {
@@ -244,11 +247,23 @@ pub fn classify(
 
 pub(crate) fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new(program);
-    cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    answered(&mut cmd, program, args)
+}
+
+/// `gh args`, as its account.
+fn gh_output(gh: &Gh, args: &[&str]) -> Result<String> {
+    let mut cmd = gh.command()?;
+    let program = cmd.get_program().to_owned();
+    answered(&mut cmd, Path::new(&program), args)
+}
+
+/// What `cmd`, `program`'s, prints when run with `args`.
+fn answered(cmd: &mut Command, program: &Path, args: &[&str]) -> Result<String> {
     let out = cmd
+        .args(args)
         .output()
         .with_context(|| format!("running {}", program.display()))?;
     if !out.status.success() {
@@ -271,13 +286,13 @@ impl CodeHost {
     /// The code host of the checkout at `root`, from its `origin`: github.com is
     /// GitHub, a host `glab` is set up for is GitLab, anything else is git
     /// only. An SSH alias is resolved first. `gh` is the program GitHub calls run.
-    pub fn detect(root: &Path, gh: PathBuf) -> Self {
+    pub fn detect(root: &Path, gh: impl Into<Gh>) -> Self {
         Self::detection(root, gh).0
     }
 
     /// [`CodeHost::detect`], with where the host came from (none without a
     /// remote kitchn can read).
-    pub fn detection(root: &Path, gh: PathBuf) -> (Self, Option<Detected>) {
+    pub fn detection(root: &Path, gh: impl Into<Gh>) -> (Self, Option<Detected>) {
         let name = root
             .file_name()
             .and_then(|n| n.to_str())
@@ -292,14 +307,14 @@ impl CodeHost {
         classify(
             remote.as_deref(),
             name,
-            gh,
+            gh.into(),
             &crate::remote_host::System::default(),
         )
     }
 
     /// The code host a task's `repo` names (see the module docs).
     #[must_use]
-    pub fn from_repo(repo: &str, gh: PathBuf) -> Self {
+    pub fn from_repo(repo: &str, gh: impl Into<Gh>) -> Self {
         if let Some(name) = repo
             .strip_prefix("local/")
             .or_else(|| repo.strip_prefix(crate::workspace::PREFIX))
@@ -318,7 +333,7 @@ impl CodeHost {
             },
             _ => Self::GitHub {
                 slug: repo.to_owned(),
-                gh,
+                gh: gh.into(),
             },
         }
     }
@@ -358,7 +373,7 @@ impl CodeHost {
 
     fn gh(&self, args: &[&str]) -> Result<String> {
         match self {
-            Self::GitHub { gh, .. } => crate::github_budget::guarded(gh, || output(gh, args, None)),
+            Self::GitHub { gh, .. } => crate::github_budget::guarded(gh, || gh_output(gh, args)),
             Self::GitLab { .. } | Self::Azure(_) | Self::Local { .. } => {
                 bail!("not a GitHub repository")
             }
@@ -380,8 +395,26 @@ impl CodeHost {
         let Self::GitHub { gh, .. } = self else {
             bail!("not a GitHub repository");
         };
-        kitchn_core::child::output(Command::new(gh).args(args), limit)
-            .with_context(|| format!("running {}", gh.display()))
+        kitchn_core::child::output(gh.command()?.args(args), limit).context("running gh")
+    }
+
+    /// [`Self::gh`] for a call that writes: GitHub is asked first who it
+    /// would be by.
+    fn gh_write(&self, args: &[&str]) -> Result<String> {
+        self.check_write()?;
+        self.gh(args)
+    }
+
+    /// Checks, before a write on GitHub, that the account's login is its own;
+    /// other hosts have no named accounts to check.
+    ///
+    /// # Errors
+    /// When the account is not named, not signed in, or GitHub does not say.
+    pub fn check_write(&self) -> Result<()> {
+        match self {
+            Self::GitHub { gh, .. } => gh.check_write(),
+            Self::GitLab { .. } | Self::Azure(_) | Self::Local { .. } => Ok(()),
+        }
     }
 
     fn gitlab(&self, endpoint: &str) -> Result<serde_json::Value> {
@@ -671,7 +704,7 @@ impl CodeHost {
                 ];
                 args.extend(labels.iter().map(|l| format!("--label={l}")));
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                github_created(&self.gh(&args)?)
+                github_created(&self.gh_write(&args)?)
             }
             Self::GitLab { host, path } => {
                 let url = format!("{}/issues", project(path));
@@ -767,7 +800,7 @@ impl CodeHost {
         std::io::Write::write_all(&mut file, review.to_string().as_bytes())
             .context("writing the review's file")?;
         let input = file.path().display().to_string();
-        let out = self.gh_api(&[
+        let out = self.gh_api_write(&[
             "--method",
             "POST",
             &format!("repos/{slug}/pulls/{number}/reviews"),
@@ -829,6 +862,15 @@ impl CodeHost {
         all.extend(["api", "--hostname", GITHUB_HOST]);
         all.extend_from_slice(args);
         self.gh(&all)
+    }
+
+    /// [`Self::gh_api`] for a call that writes, its account checked first.
+    ///
+    /// # Errors
+    /// As [`Self::gh_api`]'s, and when the account's login is not its own.
+    pub fn gh_api_write(&self, args: &[&str]) -> Result<String> {
+        self.check_write()?;
+        self.gh_api(args)
     }
 }
 
@@ -1303,7 +1345,7 @@ mod tests {
         let (gh, log) = fake_gh_elsewhere(tmp.path());
         let hub = CodeHost::GitHub {
             slug: "acme/app".into(),
-            gh,
+            gh: gh.into(),
         };
         assert_eq!(
             hub.gh_api(&["repos/acme/app"]).ok().as_deref(),

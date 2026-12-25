@@ -222,12 +222,12 @@ mod tests {
 
     #[test]
     fn azure_and_plain_git_cannot_say() {
-        let az = CodeHost::from_repo("dev.azure.com/acme/Shop/shop-api", "gh".into());
+        let az = CodeHost::from_repo("dev.azure.com/acme/Shop/shop-api", "gh");
         assert!(matches!(
             parent_of(&az, &change(1, "x")),
             Ok(Lineage::Unknown(_))
         ));
-        let local = CodeHost::from_repo("local/notes", "gh".into());
+        let local = CodeHost::from_repo("local/notes", "gh");
         assert!(matches!(
             parent_of(&local, &change(1, "x")),
             Ok(Lineage::Unknown(_))

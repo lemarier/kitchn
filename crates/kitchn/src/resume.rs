@@ -53,23 +53,42 @@ const ARGV_LIMIT: usize = 64;
 const CODEX_PATIENCE: Duration = Duration::from_mins(5);
 
 /// The variables a resumed agent keeps (Rex runs it in a new terminal's
-/// environment): its task, kitchn's home and its `PATH` (the project's `gh`
-/// account wrapper first), git's credential helper for that account, that
-/// a worker commits unsigned, and kitchn's build limits and Claude's
-/// subagent cap
+/// environment): its task, kitchn's home and its `PATH`, its GitHub account's
+/// folder with every token variable blank ([`crate::account::TOKEN_VARS`]:
+/// one left out would come back with the server's value), git's settings for
+/// that account and the project's commit identity, that a worker commits
+/// unsigned ([`crate::identity::UNSIGNED`]), and kitchn's build limits and
+/// Claude's subagent cap
 /// ([`crate::launch::CLAUDE_SUBAGENT_CAP`]). Rex keeps a listed variable
 /// only when the agent had it.
 pub const KEPT_ENV: &[&str] = &[
     "KR_TASK",
     "KR_HOME",
-    "KR_PATH",
     "PATH",
-    "KR_GH_DIR",
+    "GH_CONFIG_DIR",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_KEY_0",
     "GIT_CONFIG_VALUE_0",
     "GIT_CONFIG_KEY_1",
     "GIT_CONFIG_VALUE_1",
+    "GIT_CONFIG_KEY_2",
+    "GIT_CONFIG_VALUE_2",
+    "GIT_CONFIG_KEY_3",
+    "GIT_CONFIG_VALUE_3",
+    "GIT_CONFIG_KEY_4",
+    "GIT_CONFIG_VALUE_4",
+    "GIT_CONFIG_KEY_5",
+    "GIT_CONFIG_VALUE_5",
+    "GIT_CONFIG_KEY_6",
+    "GIT_CONFIG_VALUE_6",
     crate::identity::UNSIGNED.0,
     "CARGO_BUILD_JOBS",
     "RUST_TEST_THREADS",
@@ -469,19 +488,22 @@ pub fn save_plan(home: &Home, plan: &Plan) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// `kitchn tab-exec [--resume PLAN] -- PROGRAM ARGS…`: what a tab runs. It
-/// puts `KR_PATH` before `PATH`, starts the reporter when it has a plan and
-/// Rex gave the pane a token, takes the token out of the environment and
-/// becomes the program. Returns only when the program cannot start.
+/// `kitchn tab-exec [--path PATH] [--resume PLAN] -- PROGRAM ARGS…`: what a
+/// tab runs. It puts `path` before `PATH`, blanks every GitHub token a login
+/// shell's startup files or Rex's server put in the environment, starts the
+/// reporter when it has a plan and Rex gave the pane a token, takes the token
+/// out of the environment and becomes the program. Returns only when the program cannot start.
 ///
 /// # Errors
 /// When the plan does not read, the reporter cannot start, or the program
 /// cannot be run.
-pub fn tab_exec(plan: Option<&str>, argv: &[String]) -> Result<()> {
+pub fn tab_exec(path: Option<&str>, plan: Option<&str>, argv: &[String]) -> Result<()> {
     let (program, rest) = argv.split_first().context("tab-exec: no program")?;
     let mut cmd = Command::new(program);
-    cmd.args(rest).env_remove(TOKEN_VAR);
-    if let Some(path) = std::env::var("KR_PATH").ok().filter(|p| !p.is_empty()) {
+    cmd.args(rest)
+        .env_remove(TOKEN_VAR)
+        .envs(crate::account::blank_tokens());
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
         let rest = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{path}:{rest}"));
     }
@@ -559,6 +581,13 @@ pub fn run_report(args: &ReportArgs) -> Result<()> {
             .stderr(Stdio::null())
             .spawn()
             .context("starting the resume reporter")?;
+        return Ok(());
+    }
+    // Rex would bring it back without its account: left to its record, which
+    // kitchn reopens it from.
+    if std::fs::read_to_string(crate::setup::rex_config())
+        .is_ok_and(|init| outdated(&init, plan.agent))
+    {
         return Ok(());
     }
     let token = Token::from_env().with_context(|| format!("no {TOKEN_VAR}"))?;
@@ -824,6 +853,23 @@ pub fn trust_rules(agents: &[RuleFor], dirs: &[PathBuf]) -> String {
     );
     let _ = writeln!(out, "{END}");
     out
+}
+
+/// Whether kitchn's block in `init`, written by an earlier kitchn, keeps less
+/// than [`KEPT_ENV`] for `agent`: one brought back by it would lack its
+/// GitHub account. `kitchn setup --rex-resume` writes it again. False without
+/// a block: Rex then brings back none.
+#[must_use]
+pub fn outdated(init: &str, agent: Agent) -> bool {
+    let rule = format!("rex.set(\"resume.trust.{}", rule_name(agent));
+    let block = init
+        .split_once(BEGIN)
+        .and_then(|(_, rest)| rest.split_once(END))
+        .map_or("", |(block, _)| block);
+    block.contains(&rule)
+        && KEPT_ENV
+            .iter()
+            .any(|var| !block.contains(&format!("{rule}.env.{var}\", \"keep\")")))
 }
 
 /// `init` with kitchn's block set to `rules`: replaced where `init` has one,
@@ -1214,6 +1260,53 @@ rex.set(\"resume.trust.kitchn-claude\", {{
             }
         }
         Some(command.collect())
+    }
+
+    #[test]
+    fn an_older_block_brings_no_agent_back_without_its_account() {
+        let rules = trust_rules(&[rule_for(Agent::Claude, "/b/claude", &[])], &["/w".into()]);
+        assert!(!outdated(&rules, Agent::Claude));
+        // No rule for it: Rex brings none back.
+        assert!(!outdated(&rules, Agent::Codex));
+        assert!(!outdated("", Agent::Claude));
+        let line = "rex.set(\"resume.trust.kitchn-claude.env.GH_CONFIG_DIR\", \"keep\")\n";
+        let older = rules.replace(line, "");
+        assert_ne!(older, rules);
+        assert!(outdated(&older, Agent::Claude));
+        // The owner's own line outside kitchn's block does not count.
+        assert!(outdated(&format!("{older}{line}"), Agent::Claude));
+    }
+
+    #[test]
+    fn a_restored_agent_keeps_its_account_and_identity_and_commits_unsigned() {
+        let account = [crate::account::CONFIG_DIR];
+        // Without it, a restored worker would sign.
+        let unsigned = [crate::identity::UNSIGNED.0];
+        let who = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ];
+        for var in crate::account::TOKEN_VARS
+            .iter()
+            .chain(&account)
+            .chain(&unsigned)
+            .chain(&who)
+        {
+            assert!(KEPT_ENV.contains(var), "{var}");
+        }
+        // The account's four settings and all that signing sets.
+        let signing: kitchn_core::Signing = "ssh:key::ssh-ed25519 AAAA"
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let most = crate::signing::git_settings(&signing).len() + 4;
+        for n in 0..most {
+            for part in ["KEY", "VALUE"] {
+                let var = format!("GIT_CONFIG_{part}_{n}");
+                assert!(KEPT_ENV.contains(&var.as_str()), "{var}");
+            }
+        }
     }
 
     fn env_lines(rule: &str) -> String {

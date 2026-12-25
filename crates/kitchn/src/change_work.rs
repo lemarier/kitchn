@@ -409,7 +409,7 @@ pub mod fake {
         );
         CodeHost::GitHub {
             slug: "acme/app".into(),
-            gh,
+            gh: gh.into(),
         }
     }
 }

@@ -44,6 +44,9 @@ Steps of a rule's `do` list, in order:
                                   id, as Claude Code's and Codex's do) and its
                                   stop with its last message, each through
                                   `kitchn hook`; outputs go to `subagents.jsonl`
+  {"login_shell": "<script>"}     run it as the agent's own commands run, in
+                                  a login shell; its output goes to
+                                  `shells.jsonl` with the task
   {"child": <seconds>}            leave a `sleep` running in the worktree
   {"await": "<name>"}             stay in this step until the file `<name>`
                                   is next to agents.json
@@ -324,6 +327,11 @@ def step(action, cwd, result, brief=""):
                 "cleared.jsonl")
         else:
             run_kitchn(action["kitchn"], action.get("hooked", False))
+    elif "login_shell" in action:
+        shell = shutil.which("zsh") or shutil.which("bash")
+        ran = subprocess.run([shell, "-lc", action["login_shell"]], capture_output=True, text=True)
+        log({"task": os.environ.get("KR_TASK", ""), "out": ran.stdout.strip(), "err": ran.stderr},
+            "shells.jsonl")
     elif "stop" in action:
         continuing = action.get("continuing", False)
         out = hook("stop", {"hook_event_name": "Stop",

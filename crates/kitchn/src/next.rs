@@ -863,7 +863,7 @@ mod tests {
         let (gh, log) = crate::code_host::fake_gh_elsewhere(tmp.path());
         let host = crate::code_host::CodeHost::GitHub {
             slug: "acme/app".into(),
-            gh,
+            gh: gh.into(),
         };
         assert_eq!(
             issue_graph(&host, "acme", "app").ok().as_deref(),
@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn the_issue_graph_is_refused_off_github() {
-        let local = crate::code_host::CodeHost::from_repo("local/notes", "gh".into());
+        let local = crate::code_host::CodeHost::from_repo("local/notes", "gh");
         assert!(issue_graph(&local, "local", "notes").is_err());
     }
 

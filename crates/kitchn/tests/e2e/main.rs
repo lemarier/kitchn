@@ -5,6 +5,7 @@ mod harness;
 #[path = "../../../kitchn-core/src/test_exe.rs"]
 mod test_exe;
 
+mod accounts;
 mod adopt;
 mod advisory;
 mod approvals;

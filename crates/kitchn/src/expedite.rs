@@ -470,6 +470,7 @@ fn record(
     let mut extra = BTreeMap::new();
     extra.insert("head".into(), change.head.as_str().into());
     extra.insert("base".into(), base.into());
+    extra.extend(crate::account::for_record(&repo.slug));
     TaskMeta {
         id: id.clone(),
         role: Role::Expediter,
@@ -769,6 +770,7 @@ pub fn start(
     number: u64,
     opts: &StartOpts,
 ) -> Result<Started> {
+    crate::launch::check_new(home, &repo.project, &repo.slug)?;
     let change = repo.host.change_head(number)?;
     require_open(&change)?;
     let id = task_id(&repo.name, change.number, &change.head)?;

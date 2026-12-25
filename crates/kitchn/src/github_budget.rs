@@ -9,15 +9,14 @@
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kitchn_core::{Home, valid_login};
 use serde::{Deserialize, Serialize};
 
+use crate::account::Gh;
 use crate::util::now_secs;
 
 /// The first pause when GitHub does not say how long, doubled at each
@@ -56,27 +55,18 @@ impl Account {
         valid_login(login).then(|| Self(login.to_ascii_lowercase()))
     }
 
-    /// The account `gh` runs as: a kitchn wrapper's own
-    /// (`<home>/gh/<login>/gh`), else gh's active one.
-    fn of(home: &Home, gh: &Path) -> Self {
-        let wrapped = |p: &Path| {
-            let dir = p.strip_prefix(home.root().join("gh")).ok()?.parent()?;
-            Self::login(dir.to_str()?)
-        };
-        // A bare name is found on PATH, which may lead to a wrapper.
-        let found = if gh.components().count() == 1 {
-            on_path(gh)
-        } else {
-            None
-        };
-        wrapped(found.as_deref().unwrap_or(gh)).unwrap_or_else(|| active().clone())
+    /// The account `gh` runs as.
+    fn of(gh: &Gh) -> Self {
+        gh.login()
+            .and_then(Self::login)
+            .unwrap_or_else(|| Self(UNKNOWN.into()))
     }
 }
 
 impl fmt::Display for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0.as_str() {
-            UNKNOWN => f.write_str("gh's active account"),
+            UNKNOWN => f.write_str("no named account"),
             login => f.write_str(login),
         }
     }
@@ -84,35 +74,6 @@ impl fmt::Display for Account {
 
 /// The name of an account kitchn cannot tell; no login holds `_`.
 const UNKNOWN: &str = "_active";
-
-/// The first `program` on PATH.
-fn on_path(program: &Path) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(program))
-        .find(|p| p.is_file())
-}
-
-/// gh's active account, asked once a process: gh reads its own settings
-/// for it, not GitHub. A token in the environment may be anyone's.
-fn active() -> &'static Account {
-    static ACTIVE: OnceLock<Account> = OnceLock::new();
-    ACTIVE.get_or_init(|| {
-        let given = ["GH_TOKEN", "GITHUB_TOKEN"]
-            .iter()
-            .any(|v| std::env::var_os(v).is_some_and(|t| !t.is_empty()));
-        if given {
-            return Account(UNKNOWN.into());
-        }
-        kitchn_core::child::output(
-            Command::new("gh").args(["config", "get", "user", "--host", "github.com"]),
-            Duration::from_secs(10),
-        )
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| Account::login(String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or_else(|| Account(UNKNOWN.into()))
-    })
-}
 
 /// Who a call is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,9 +404,9 @@ fn folder(home: &Home) -> PathBuf {
 
 /// The budget of the account `gh` runs as; `None` when this process keeps
 /// none ([`keep_in`]).
-fn ledger(gh: &Path) -> Option<Ledger> {
+fn ledger(gh: &Gh) -> Option<Ledger> {
     let home = HOUSE.get()?;
-    Some(Ledger::new(home, Account::of(home, gh)))
+    Some(Ledger::new(home, Account::of(gh)))
 }
 
 /// Makes `call`, a run of `gh`, unless its account is paused; when GitHub
@@ -453,7 +414,7 @@ fn ledger(gh: &Path) -> Option<Ledger> {
 ///
 /// # Errors
 /// [`Paused`] when no call was made; `call`'s own error otherwise.
-pub fn guarded<T>(gh: &Path, call: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn guarded<T>(gh: &Gh, call: impl FnOnce() -> Result<T>) -> Result<T> {
     guarded_by(ledger(gh).as_ref(), call)
 }
 
@@ -498,7 +459,7 @@ fn guarded_by<T>(ledger: Option<&Ledger>, call: impl FnOnce() -> Result<T>) -> R
 ///
 /// # Errors
 /// [`Paused`] when not; otherwise when the budget cannot be read.
-pub fn check_status(gh: &Path) -> Result<()> {
+pub fn check_status(gh: &Gh) -> Result<()> {
     ledger(gh).map_or(Ok(()), |l| l.check(Use::Status, now_secs()))
 }
 
@@ -507,7 +468,7 @@ pub fn check_status(gh: &Path) -> Result<()> {
 ///
 /// # Errors
 /// [`Paused`] when it is a refusal; otherwise when it cannot be noted.
-pub fn heard(gh: &Path, answer: &Heard<'_>, stderr: &str) -> Result<()> {
+pub fn heard(gh: &Gh, answer: &Heard<'_>, stderr: &str) -> Result<()> {
     let now = now_secs();
     let refusal = answer.refusal(stderr, now);
     match (ledger(gh), refusal, answer.status) {
@@ -800,12 +761,12 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapper_names_its_account() {
-        let home = Home::new("/kr");
-        let of = |gh: &str| Account::of(&home, Path::new(gh)).0;
-        assert_eq!(of("/kr/gh/Dana-Work/gh"), "dana-work");
+    fn a_gh_names_its_account() {
+        let named = ok(crate::account::Named::new(&Home::new("/kr"), "Dana-Work"));
+        assert_eq!(Account::of(&Gh::named(named)).0, "dana-work");
+        assert_eq!(Account::of(&Gh::nobody()).0, UNKNOWN);
         assert_eq!(Account::login("not a login"), None);
         assert_eq!(Account::login("../x"), None);
-        assert_eq!(Account(UNKNOWN.into()).to_string(), "gh's active account");
+        assert_eq!(Account(UNKNOWN.into()).to_string(), "no named account");
     }
 }

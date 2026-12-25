@@ -6,3 +6,5 @@
 - `kitchn plan waiting` offers the plans it can read when another's Rex
   server does not answer, and names that one: its JSON is now
   `{"plans": [...], "unknown": [...]}`.
+- A file in a sous-chef's outbox that cannot be read, or a line that fails on
+  its own, no longer stops the other lines: it stays, and watch.log names it.

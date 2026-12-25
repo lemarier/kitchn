@@ -307,20 +307,30 @@ fn link(home: &Home, meta: &TaskMeta, branch: &str, n: u64, confirm: bool) {
 /// Minutes a worker may sit idle after its turn before its sous-chef looks.
 const IDLE_MINUTES: i64 = 5;
 
-/// How long a worker has been idle: its last turn ended `turn_at` and it ran
-/// nothing after (`last_run_at`). None when it ran something since,
-/// compared to the millisecond (a time in whole seconds reads as its
-/// second's start).
-fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> {
+/// What a worker last did, besides ending a turn: each a UTC time, if known.
+#[derive(Debug, Clone, Copy, Default)]
+struct Last<'a> {
+    /// It started a turn.
+    prompt: Option<&'a str>,
+    /// It started or finished a command.
+    run: Option<&'a str>,
+    /// Its `kitchn wait-proc` ended.
+    wait: Option<&'a str>,
+}
+
+/// How long a worker has been idle: since its last turn ended (`turn_at`),
+/// or since a wait on its own process that ended later. None when it
+/// started a turn or ran something after that turn. Compared to the
+/// millisecond (a time in whole seconds reads as its second's start).
+fn idle_for(turn_at: &str, last: Last<'_>, now: &str) -> Option<i64> {
     let at = kitchn_core::unix_nanos_from_utc;
-    if last_run_at
-        .and_then(at)
-        .zip(at(turn_at))
-        .is_some_and(|(run, turn)| run > turn)
-    {
+    let turn = at(turn_at)?;
+    let after_turn = |t: &&str| at(t).is_some_and(|t| t > turn);
+    if last.prompt.as_ref().is_some_and(after_turn) || last.run.as_ref().is_some_and(after_turn) {
         return None;
     }
-    crate::board_questions::minutes_between(turn_at, now)
+    let since = last.wait.filter(after_turn).unwrap_or(turn_at);
+    crate::board_questions::minutes_between(since, now)
 }
 
 /// What is left of a cook's `n` commits origin does not have, given where
@@ -390,7 +400,7 @@ fn idle_message(
         (None, _) => "Its branch could not be read.".to_owned(),
     };
     format!(
-        "kitchn heartbeat: {label} ({id}) has been idle {minutes} min since its last turn. It said: \"{said}\" {work} If its work is finished, mark it done with kitchn done {id} \"<why>\" and kitchn tidy closes its tab. If it waits on something, give the order with kitchn tell or bring it to the owner with kitchn ask."
+        "kitchn heartbeat: {label} ({id}) has been idle {minutes} min. It said: \"{said}\" {work} If its work is finished, mark it done with kitchn done {id} \"<why>\" and kitchn tidy closes its tab. If it waits on something, give the order with kitchn tell or bring it to the owner with kitchn ask."
     )
 }
 
@@ -424,10 +434,11 @@ fn running_inspection(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<Ta
 }
 
 /// Cooks idle past [`IDLE_MINUTES`] since their last turn (from the stop
-/// hook), with no open question: their sous-chef is told once per turn. A
-/// cook whose pane still runs something, or whose inspection still runs,
-/// is busy, not idle: its feed says what it waits on, once per turn, and
-/// the sous-chef is not told. Its pull request is read from `tick`.
+/// hook) or their last wait ([`idle_for`]), with no open question: their
+/// sous-chef is told once per turn. A cook whose pane still runs something,
+/// or whose inspection still runs, is busy, not idle: its feed says what it
+/// waits on, once per turn, and the sous-chef is not told. Its pull request
+/// is read from `tick`.
 fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool, tick: &Tick) {
     let now = now_utc();
     for meta in open.iter().filter(|m| {
@@ -451,10 +462,15 @@ fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool, tic
         {
             continue;
         }
-        let last_run = crate::hook::last_run_at(home, &meta.id);
-        let Some(minutes) =
-            idle_for(&turn.at, last_run.as_deref(), &now).filter(|m| *m >= IDLE_MINUTES)
-        else {
+        let prompt = crate::hook::last_prompt_at(home, &meta.id);
+        let run = crate::hook::last_run_at(home, &meta.id);
+        let wait = crate::wait_proc::waited_at(home, &meta.id);
+        let last = Last {
+            prompt: prompt.as_deref(),
+            run: run.as_deref(),
+            wait: wait.as_deref(),
+        };
+        let Some(minutes) = idle_for(&turn.at, last, &now).filter(|m| *m >= IDLE_MINUTES) else {
             continue;
         };
         let inspection = running_inspection(home, rex, meta);
@@ -508,7 +524,7 @@ fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool, tic
                 home,
                 meta,
                 kitchn_core::ActivityKind::Guard,
-                &format!("idle {minutes} min after its turn: sous-chef told"),
+                &format!("idle {minutes} min: sous-chef told"),
             );
         }
     }
@@ -656,25 +672,56 @@ mod tests {
     #[test]
     fn idle_counts_from_the_turn_unless_it_ran_something_since() {
         let now = "2026-12-17T12:10:00Z";
-        assert_eq!(idle_for("2026-12-17T12:00:00Z", None, now), Some(10));
-        assert_eq!(
-            idle_for("2026-12-17T12:00:00Z", Some("2026-12-17T11:59:00Z"), now),
-            Some(10)
-        );
-        assert_eq!(
-            idle_for("2026-12-17T12:00:00Z", Some("2026-12-17T12:01:00Z"), now),
-            None
-        );
-        assert_eq!(idle_for("garbage", None, now), None);
+        let ran = |turn: &str, run| {
+            let last = Last {
+                run,
+                ..Last::default()
+            };
+            idle_for(turn, last, now)
+        };
+        let turn = "2026-12-17T12:00:00Z";
+        assert_eq!(ran(turn, None), Some(10));
+        assert_eq!(ran(turn, Some("2026-12-17T11:59:00Z")), Some(10));
+        assert_eq!(ran(turn, Some("2026-12-17T12:01:00Z")), None);
+        assert_eq!(ran("garbage", None), None);
         // To the millisecond; an older whole-second run is its second's start.
         let turn = "2026-12-17T12:00:00.700Z";
-        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:00Z"), now), Some(10));
-        assert_eq!(
-            idle_for(turn, Some("2026-12-17T12:00:00.600Z"), now),
-            Some(10)
-        );
-        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:00.900Z"), now), None);
-        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:01Z"), now), None);
+        assert_eq!(ran(turn, Some("2026-12-17T12:00:00Z")), Some(10));
+        assert_eq!(ran(turn, Some("2026-12-17T12:00:00.600Z")), Some(10));
+        assert_eq!(ran(turn, Some("2026-12-17T12:00:00.900Z")), None);
+        assert_eq!(ran(turn, Some("2026-12-17T12:00:01Z")), None);
+    }
+
+    #[test]
+    fn a_turn_started_since_the_last_one_ended_is_not_idle() {
+        let prompted = |prompt| {
+            let last = Last {
+                prompt: Some(prompt),
+                ..Last::default()
+            };
+            idle_for("2026-12-17T12:00:00.700Z", last, "2026-12-17T12:10:00.700Z")
+        };
+        assert_eq!(prompted("2026-12-17T12:00:00.701Z"), None);
+        // The turn that ended began before its end.
+        assert_eq!(prompted("2026-12-17T12:00:00.700Z"), Some(10));
+        assert_eq!(prompted("2026-12-17T11:50:00.000Z"), Some(10));
+        assert_eq!(prompted("garbage"), Some(10));
+    }
+
+    #[test]
+    fn idle_counts_from_the_end_of_a_wait_after_the_turn() {
+        let waited = |wait| {
+            let last = Last {
+                wait: Some(wait),
+                ..Last::default()
+            };
+            idle_for("2026-12-17T12:00:00.000Z", last, "2026-12-17T12:22:00.000Z")
+        };
+        assert_eq!(waited("2026-12-17T12:22:00.000Z"), Some(0));
+        assert_eq!(waited("2026-12-17T12:15:00.000Z"), Some(7));
+        // A wait within the turn changes nothing, nor one that does not read.
+        assert_eq!(waited("2026-12-17T11:59:00.000Z"), Some(22));
+        assert_eq!(waited("garbage"), Some(22));
     }
 
     #[test]

@@ -21,6 +21,7 @@ mod gh_calls;
 mod github;
 mod human_output;
 mod identity;
+mod idle;
 mod inspection_ends;
 mod jobs;
 mod land;

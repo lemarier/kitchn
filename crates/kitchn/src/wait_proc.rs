@@ -9,7 +9,9 @@
 //!
 //! While it waits, `tasks/<id>/waiting.json` says so: the heartbeat counts
 //! the task as waiting, not idle, as long as the waiter is alive and its
-//! timeout has not passed. The file is removed when the wait ends.
+//! timeout has not passed. The file is removed when the wait ends, and
+//! `waited.at` keeps when that was: a task is idle from then, not from the
+//! turn before.
 
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -38,6 +40,9 @@ const LOG_TAIL_BYTES: u64 = 64 * 1024;
 
 /// The marker's file in a task's folder.
 const MARKER: &str = "waiting.json";
+
+/// The file in a task's folder holding when its latest wait ended.
+const WAITED_AT: &str = "waited.at";
 
 /// What is waited on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,21 +246,49 @@ fn marker_path(home: &Home, task: &TaskId) -> PathBuf {
     home.task_dir(task).join(MARKER)
 }
 
-/// Removes the marker when the wait ends, however it ends.
-struct MarkerGuard(PathBuf);
+/// Records when the wait ended and removes the marker, however it ends short
+/// of the waiter being killed.
+struct MarkerGuard {
+    marker: PathBuf,
+    waited_at: PathBuf,
+}
 
 impl Drop for MarkerGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // The end first: a heartbeat that finds no marker finds the end.
+        if let Err(e) = record_end(&self.waited_at, &kitchn_core::now_utc_millis()) {
+            eprintln!("kitchn: when this wait ended is not recorded: {e}");
+        }
+        let _ = fs::remove_file(&self.marker);
     }
 }
 
-/// Writes `task`'s marker; it goes when the guard is dropped.
+/// Writes `at` to `path`, renamed into place: a heartbeat never reads half
+/// a time.
+fn record_end(path: &Path, at: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("at.{}.tmp", std::process::id()));
+    kitchn_core::private::write(&tmp, at)?;
+    fs::rename(&tmp, path)
+}
+
+/// When `task`'s latest `kitchn wait-proc` ended, if one did.
+#[must_use]
+pub fn waited_at(home: &Home, task: &TaskId) -> Option<String> {
+    let at = fs::read_to_string(home.task_dir(task).join(WAITED_AT)).ok()?;
+    let at = at.trim();
+    (!at.is_empty()).then(|| at.to_owned())
+}
+
+/// Writes `task`'s marker; it goes, and the end is recorded, when the guard
+/// is dropped.
 fn mark_waiting(home: &Home, task: &TaskId, marker: &Marker) -> Result<MarkerGuard> {
     let path = marker_path(home, task);
     kitchn_core::private::write(&path, serde_json::to_string(marker)?)
         .with_context(|| format!("writing {}", path.display()))?;
-    Ok(MarkerGuard(path))
+    Ok(MarkerGuard {
+        marker: path,
+        waited_at: home.task_dir(task).join(WAITED_AT),
+    })
 }
 
 /// Whether `task` waits in `kitchn wait-proc` at `now` (seconds since
@@ -543,8 +576,10 @@ mod tests {
             pid: 10,
             until: 200,
         };
+        let before = kitchn_core::now_utc_millis();
         {
             let _guard = mark_waiting(&home, &id, &marker).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(waited_at(&home, &id), None, "it has not ended");
             assert!(waiting_with(&home, &id, 100, |pid| pid == 9));
             assert!(!waiting_with(&home, &id, 200, |_| true), "timed out");
             assert!(!waiting_with(&home, &id, 100, |_| false), "waiter gone");
@@ -553,6 +588,10 @@ mod tests {
             !marker_path(&home, &id).exists(),
             "the marker goes with the wait"
         );
+        let ended = waited_at(&home, &id).unwrap_or_default();
+        assert!(ended >= before, "ended {ended}, began {before}");
+        let left = fs::read_dir(home.task_dir(&id)).map_or(0, Iterator::count);
+        assert_eq!(left, 1, "no temporary file stays");
     }
 
     #[test]

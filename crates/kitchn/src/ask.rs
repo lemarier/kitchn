@@ -558,11 +558,14 @@ fn pick_under_lock(
 /// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
 /// An answer given as the owner's is first traced to who runs the command
 /// ([`crate::caller::my_seat`]) and noted in the asker's [`GIVEN`].
+/// Nobody has to read what it prints: once claimed, the answer is delivered
+/// or acted on and the sous-chef told, also when the board that ran it quit.
 ///
 /// # Errors
 /// When kitchn cannot tell who answers, may not take the answer from them,
 /// or cannot record or deliver it.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
+    crate::pipe::outlive_reader();
     steps::answering(id, only);
     let answered = answer_steps(id, only, text, by);
     steps::exit(answered.is_ok());

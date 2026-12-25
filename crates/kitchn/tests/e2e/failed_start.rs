@@ -390,6 +390,49 @@ fn any_other_failure_is_one_question_and_recover_runs_it_again() {
 }
 
 #[test]
+fn a_recover_nobody_reads_is_finished_and_the_sous_chef_told() {
+    let k = Kitchen::new();
+    k.start();
+    k.sous_ready("shop");
+    k.agents(&json!([
+        {"when": "# Inspector brief", "do": [
+            {"print": "thread 'main' panicked at src/review.rs:12"}, {"exit": 101}
+        ]},
+        cooking()
+    ]));
+    let cook = cooked(&k);
+    k.kitchn(&["inspect", "--agent", "codex", &cook])
+        .ok("kitchn inspect");
+    watch_until(&k, &format!("{cook}-inspect-1"), "failed");
+    let n = wait_for("the owner's question", || {
+        k.questions("shop-sous").first()?["n"].as_u64()
+    })
+    .to_string();
+    k.agents(&json!([
+        {"when": "# Inspector brief", "do": [{"result": "Verdict: sound\nNo findings."}]},
+        cooking()
+    ]));
+
+    // The board that sent it quit: the start prints, then the answer is
+    // marked delivered and the sous-chef told.
+    let answer = ["answer", "--by", "owner", "--q", &n, "shop-sous", "recover"];
+    assert_eq!(k.kitchn_unread(&answer), Some(0));
+    watch_until(&k, &format!("{cook}-inspect-2"), "done");
+    let q = k
+        .questions("shop-sous")
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(q["answer"], "recover", "{q}");
+    assert!(q["delivering"].is_null(), "{q}");
+    wait_for("the sous-chef told of the recover", || {
+        told_sous(&k)
+            .contains(&format!("(Q{n}): recover | kitchn acted on it"))
+            .then_some(())
+    });
+}
+
+#[test]
 fn a_parked_task_leaves_the_stuck_ones_and_comes_back() {
     let k = Kitchen::new();
     k.start();

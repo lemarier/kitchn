@@ -1,11 +1,63 @@
 //! A closed stdout (`kitchn tidy | head -5`): the reader went away, so the
 //! command ends quietly, as `head`'s other writers do, instead of panicking
-//! in `println!` or reporting the broken pipe as kitchn's error.
+//! in `println!` or reporting the broken pipe as kitchn's error. A command
+//! that must finish what it started calls [`outlive_reader`] and prints to
+//! nobody instead.
+//!
+//! The macros below stand in for std's of the same names in the whole crate,
+//! so a print anywhere under such a command, however deep, never stops it.
 
 use std::any::Any;
-use std::io;
+use std::fmt;
+use std::io::{self, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// std's `print!`, through [`out`].
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::pipe::out(format_args!($($arg)*)) };
+}
+
+/// std's `println!`, through [`out`].
+macro_rules! println {
+    () => { $crate::pipe::out(format_args!("\n")) };
+    ($($arg:tt)*) => { $crate::pipe::out(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+/// std's `eprintln!`, through [`err`].
+macro_rules! eprintln {
+    ($($arg:tt)*) => { $crate::pipe::err(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+/// Set by [`outlive_reader`], for the rest of the process.
+static OUTLIVES: AtomicBool = AtomicBool::new(false);
+
+/// From now on what this process prints is lost when nobody can read it,
+/// and the process carries on: for a command whose work must not stop
+/// halfway because the board or the pipe that read it went away.
+pub fn outlive_reader() {
+    OUTLIVES.store(true, Ordering::Relaxed);
+}
+
+/// Prints to stdout: as std's `print!`, unless [`outlive_reader`] was called.
+pub fn out(text: fmt::Arguments<'_>) {
+    if OUTLIVES.load(Ordering::Relaxed) {
+        // Lost: the work it tells of matters more than who reads it.
+        let _ = io::stdout().write_fmt(text);
+    } else {
+        std::print!("{text}");
+    }
+}
+
+/// Prints to stderr: as [`out`].
+pub fn err(text: fmt::Arguments<'_>) {
+    if OUTLIVES.load(Ordering::Relaxed) {
+        let _ = io::stderr().write_fmt(text);
+    } else {
+        std::eprint!("{text}");
+    }
+}
 
 /// The status a shell gives a writer that a closed pipe stopped (128 + SIGPIPE).
 pub const CLOSED: u8 = 141;

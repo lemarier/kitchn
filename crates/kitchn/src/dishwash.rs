@@ -23,6 +23,10 @@
 //!   branch, a remote-tracking branch or a tag, never the worktree's own
 //!   branch, so the task stays until merged.
 //!
+//! A preview reads each worktree, origin and pull request once and side by
+//! side, and moves nothing. A confirmed run shares no such answer: it reads
+//! them for each task, and again before each move.
+//!
 //! Tasks that share a worktree are planned together. When every user of a
 //! worktree is in the run and finished, one of them (the cook, else the first)
 //! owns the decision: the others are released and the owner is judged as the
@@ -61,6 +65,7 @@ use std::fmt::{self, Write as _};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -72,7 +77,7 @@ use crate::code_host::CodeHost;
 use crate::launch::{kitchn_exe, spawn_detached};
 use crate::pane_lock::LineLock;
 use crate::repo::{self, Repo};
-use crate::util::{now_utc, say};
+use crate::util::{now_utc, say, side_by_side};
 
 mod empty;
 pub use empty::{Build, build_output, empty, size_of, trash_line, trim, trim_build};
@@ -296,18 +301,34 @@ fn same_place(a: &Place, b: &Place) -> bool {
     }
 }
 
+/// Answers read once per key, by whichever thread asks first; the others
+/// wait for that one, and other keys are read meanwhile.
+#[derive(Debug)]
+struct Once<K, T>(Mutex<BTreeMap<K, Arc<OnceLock<T>>>>);
+
+impl<K, T> Default for Once<K, T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Ord, T: Clone> Once<K, T> {
+    fn get(&self, key: K, read: impl FnOnce() -> T) -> T {
+        let slot = {
+            let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(known.entry(key).or_default())
+        };
+        slot.get_or_init(read).clone()
+    }
+}
+
 /// [`place_of`] for each path once per run.
 #[derive(Debug, Default, Clone)]
-struct Places(std::cell::RefCell<BTreeMap<PathBuf, std::result::Result<Place, Keep>>>);
+struct Places(Arc<Once<PathBuf, std::result::Result<Place, Keep>>>);
 
 impl Places {
     fn of(&self, p: &Path) -> std::result::Result<Place, Keep> {
-        if let Some(known) = self.0.borrow().get(p) {
-            return known.clone();
-        }
-        let place = place_of(p);
-        self.0.borrow_mut().insert(p.to_path_buf(), place.clone());
-        place
+        self.0.get(p.to_path_buf(), || place_of(p))
     }
 
     /// Whether `a` and `b` name one worktree, by identity, never by
@@ -316,6 +337,79 @@ impl Places {
         Ok(a == b || same_place(&self.of(a)?, &self.of(b)?))
     }
 }
+
+/// A checkout's repository (its common git dir), the URL of its origin, and
+/// the worktree when that URL is [`relative`]: it leads elsewhere from each.
+type OriginKey = (String, String, Option<PathBuf>);
+
+/// Whether git reads `url` as a path from the worktree it runs in: not an
+/// absolute path, `scheme://…` or `host:path` (a colon before any slash).
+fn relative(url: &str) -> bool {
+    !url.starts_with('/') && !url.split('/').next().is_some_and(|s| s.contains(':'))
+}
+
+/// A worktree's checkout and [`proof_refs`], or why it stays.
+type Settled = std::result::Result<(Checkout, bool, Proof), Keep>;
+
+/// How worktrees and the branches their origins have now are read.
+#[derive(Debug, Default, Clone)]
+enum Reads {
+    /// Anew each time: a run that moves worktrees.
+    #[default]
+    Anew,
+    /// Once each: a preview, which moves nothing.
+    Once(Arc<Known>),
+}
+
+/// What a preview has read: each worktree once, and each repository's origin
+/// once, its answer (or that it gave none) taken for every worktree of it,
+/// and each cook's pull request once, for the cook and its inspections.
+#[derive(Debug, Default)]
+struct Known {
+    settled: Once<PathBuf, Settled>,
+    tips: Once<OriginKey, std::result::Result<Proof, Keep>>,
+    changes: Once<TaskId, Option<ChangeProof>>,
+}
+
+impl Reads {
+    /// [`settle`] of `wt`.
+    fn settled(&self, wt: &Path) -> Settled {
+        match self {
+            Self::Anew => settle(wt, self),
+            Self::Once(known) => known.settled.get(wt.to_path_buf(), || settle(wt, self)),
+        }
+    }
+
+    /// What `cook`'s pull request says, as `read` finds it.
+    fn change(
+        &self,
+        cook: &TaskMeta,
+        read: impl FnOnce() -> Option<ChangeProof>,
+    ) -> Option<ChangeProof> {
+        match self {
+            Self::Anew => read(),
+            Self::Once(known) => known.changes.get(cook.id.clone(), read),
+        }
+    }
+
+    /// The branch tips of `wt`'s origin, their objects fetched.
+    fn tips(&self, wt: &Path) -> std::result::Result<Proof, Keep> {
+        match self {
+            Self::Anew => origin_tips(wt),
+            Self::Once(known) => {
+                let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+                let url = git_ok(wt, &["remote", "get-url", "origin"])?;
+                let from = relative(&url).then(|| wt.to_path_buf());
+                let key = (git_ok(wt, &common)?, url, from);
+                known.tips.get(key, || origin_tips(wt))
+            }
+        }
+    }
+}
+
+/// How many tasks are read side by side: what each waits for is mostly its
+/// remote and its code host, and the rest must not load the machine.
+const SIDE_BY_SIDE: usize = 8;
 
 /// The users of worktrees: open tasks, and released tasks the owner
 /// protected (a protection keeps the worktree whatever its task's state).
@@ -329,6 +423,8 @@ pub struct Inventory {
     changes: BTreeMap<TaskId, ChangeProof>,
     /// Worktree identities, resolved once.
     places: Places,
+    /// How worktrees and their origins are read.
+    reads: Reads,
 }
 
 impl Inventory {
@@ -400,6 +496,7 @@ impl Inventory {
             unreadable: self.unreadable.clone(),
             changes: self.changes.clone(),
             places: self.places.clone(),
+            reads: self.reads.clone(),
         }
     }
 }
@@ -535,7 +632,7 @@ pub fn judge(meta: &TaskMeta, state: &TaskState, inventory: &Inventory) -> Plan 
     if let Some(why) = inventory.unreadable.first() {
         return Plan::Keep(Keep::Unreadable(why.clone()));
     }
-    match prove(wt, inventory.changes.get(&meta.id)) {
+    match prove(wt, inventory.changes.get(&meta.id), &inventory.reads) {
         Ok(removal) => match not_its_checkout(meta, &removal.checkout) {
             Some(keep) => Plan::Keep(keep),
             None => Plan::Release {
@@ -566,8 +663,7 @@ pub fn plan_batch(tasks: &[(TaskMeta, TaskState)], inventory: &Inventory) -> Vec
             .min_by_key(|(m, _)| (m.role != Role::Cook, m.id.as_str().to_owned()))
             .map(|(m, _)| m.id.clone())
     };
-    let mut plans: Vec<(bool, TaskMeta, Plan)> = Vec::with_capacity(tasks.len());
-    for (meta, state) in tasks {
+    let mut plans = side_by_side(tasks, SIDE_BY_SIDE, |(meta, state)| {
         let plan = match (gate(meta, state), meta.worktree.as_deref()) {
             (Some(keep), _) => Plan::Keep(keep),
             (None, None) => judge(meta, state, inventory),
@@ -598,8 +694,8 @@ pub fn plan_batch(tasks: &[(TaskMeta, TaskState)], inventory: &Inventory) -> Vec
             }
         };
         let leaves = matches!(plan, Plan::ReleaseShared { .. });
-        plans.push((!leaves, meta.clone(), plan));
-    }
+        (!leaves, meta.clone(), plan)
+    });
     // Stable: the tasks that leave their worktree to another go first, so a
     // worktree's owner is judged and released after them.
     plans.sort_by_key(|(after, _, _)| *after);
@@ -851,31 +947,40 @@ fn containing(wt: &Path, head: &str, refs: Proof) -> std::result::Result<Proof, 
     Ok(proof)
 }
 
+/// The branch tips `wt`'s origin lists now, not tracking refs an earlier
+/// fetch left, with their objects fetched to compare with: no tag and no ref
+/// is written.
+fn origin_tips(wt: &Path) -> std::result::Result<Proof, Keep> {
+    let tips = parse_ls_remote(&git_remote(wt, &["ls-remote", "--heads", "origin"], "")?)?;
+    if !tips.is_empty() {
+        let input = lines("", tips.iter().map(|(_, sha)| sha.as_str()));
+        let fetch = [
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--stdin",
+            "origin",
+        ];
+        git_remote(wt, &fetch, &input)?;
+    }
+    Ok(tips)
+}
+
 /// The refs a commit must be in for it to be safe: with an
 /// `origin` remote, the branch tips it lists now (their objects fetched, no
 /// ref written); without one, the local branches, remote-tracking branches
 /// and tags except `own` (a full ref name). Read in `wt`. Whether origin
 /// was used, and the refs.
-fn proof_refs(wt: &Path, own: Option<&str>) -> std::result::Result<(bool, Proof), Keep> {
+fn proof_refs(
+    wt: &Path,
+    own: Option<&str>,
+    reads: &Reads,
+) -> std::result::Result<(bool, Proof), Keep> {
     let remotes = git_ok(wt, &["remote"])?;
     let with_origin = remotes.lines().any(|r| r.trim() == "origin");
     let refs = if with_origin {
-        // Origin's branches now, not tracking refs an earlier fetch left.
-        let tips = parse_ls_remote(&git_remote(wt, &["ls-remote", "--heads", "origin"], "")?)?;
-        if !tips.is_empty() {
-            // Their objects, to compare with; no tag and no ref is written.
-            let input = lines("", tips.iter().map(|(_, sha)| sha.as_str()));
-            let fetch = [
-                "fetch",
-                "-q",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--stdin",
-                "origin",
-            ];
-            git_remote(wt, &fetch, &input)?;
-        }
-        tips
+        reads.tips(wt)?
     } else {
         let text = git_ok(
             wt,
@@ -893,19 +998,23 @@ fn proof_refs(wt: &Path, own: Option<&str>) -> std::result::Result<(bool, Proof)
 }
 
 /// The checkout of a clean, unlocked worktree, and its [`proof_refs`].
-fn settled(wt: &Path) -> std::result::Result<(Checkout, bool, Proof), Keep> {
+fn settle(wt: &Path, reads: &Reads) -> Settled {
     clean(wt)?;
     let checkout = checkout_of(wt)?;
     unlocked(&checkout)?;
-    let (with_origin, refs) = proof_refs(wt, checkout.branch.as_deref())?;
+    let (with_origin, refs) = proof_refs(wt, checkout.branch.as_deref(), reads)?;
     Ok((checkout, with_origin, refs))
 }
 
 /// The worktree's HEAD and the refs that contain it when nothing in it would
 /// be lost, else why it stays. `change` is what its pull request says, used
 /// only for commits origin's branches do not have.
-fn prove(wt: &Path, change: Option<&ChangeProof>) -> std::result::Result<Removal, Keep> {
-    let (checkout, with_origin, refs) = settled(wt)?;
+fn prove(
+    wt: &Path,
+    change: Option<&ChangeProof>,
+    reads: &Reads,
+) -> std::result::Result<Removal, Keep> {
+    let (checkout, with_origin, refs) = reads.settled(wt)?;
     let head = checkout.head.clone();
     let ahead = count_not(wt, &head, &refs)?;
     if ahead > 0 && !with_origin {
@@ -1006,30 +1115,27 @@ fn change_proof(
 fn changes_of(
     home: &Home,
     ids: &[String],
-    host_of: &dyn Fn(&TaskMeta) -> CodeHost,
+    host_of: &(dyn Fn(&TaskMeta) -> CodeHost + Sync),
+    reads: &Reads,
 ) -> Result<BTreeMap<TaskId, ChangeProof>> {
     let (tasks, _) = select(home, ids)?;
-    let mut changes = BTreeMap::new();
-    for meta in tasks {
-        let Some(wt) = meta.worktree.as_deref() else {
-            continue;
-        };
+    let read = side_by_side(&tasks, SIDE_BY_SIDE, |meta| {
+        let wt = meta.worktree.as_deref()?;
         if meta.extra_str("protected_at").is_some() || !matches!(present(wt), Ok(true)) {
-            continue;
+            return None;
         }
-        let Ok((checkout, true, tips)) = settled(wt) else {
-            continue;
+        let Ok((checkout, true, tips)) = reads.settled(wt) else {
+            return None;
         };
         if !count_not(wt, &checkout.head, &tips).is_ok_and(|ahead| ahead > 0) {
-            continue;
+            return None;
         }
-        if let Some(cook) = cook_of(home, &meta)
-            && let Some(proof) = change_proof(home, &host_of(&cook), &cook, &tips, wt)
-        {
-            changes.insert(meta.id.clone(), proof);
-        }
-    }
-    Ok(changes)
+        let cook = cook_of(home, meta)?;
+        let read = || change_proof(home, &host_of(&cook), &cook, &tips, wt);
+        let proof = reads.change(&cook, read)?;
+        Some((meta.id.clone(), proof))
+    });
+    Ok(read.into_iter().flatten().collect())
 }
 
 /// Whether Git has the checkout locked: a `locked` file in its git dir.
@@ -1476,7 +1582,7 @@ fn release(
                 Evidence::Change(landed) => Some(ChangeProof::Holds(landed.clone())),
                 Evidence::Origin | Evidence::Local => None,
             };
-            match prove(&r.worktree, change.as_ref()) {
+            match prove(&r.worktree, change.as_ref(), &Reads::Anew) {
                 Ok(now) if now == *r => Some(now),
                 Ok(_) => {
                     return Ok(Outcome::Kept(Keep::Changed(
@@ -1666,6 +1772,14 @@ fn select(home: &Home, ids: &[String]) -> Result<(Vec<TaskMeta>, Inventory)> {
         .filter(|m| m.is_open())
         .cloned()
         .collect();
+    // Every path compared below, resolved first: one Git each.
+    let paths: Vec<&Path> = inventory
+        .open
+        .iter()
+        .chain(&released)
+        .filter_map(|m| m.worktree.as_deref())
+        .collect();
+    side_by_side(&paths, SIDE_BY_SIDE, |p| inventory.places.of(p).is_ok());
     released.retain(left_behind);
     // The record that says which checkout it left first, then the cook.
     released.sort_by_key(|m| {
@@ -1999,6 +2113,48 @@ fn render(
     text
 }
 
+/// What a first look at a task says, before its worktree is judged.
+enum Look {
+    /// Nothing more to ask.
+    Decided(Washed),
+    /// Its worktree decides, its worker being in this state.
+    Judge(TaskMeta, TaskState),
+}
+
+/// Looks at `meta`'s jobs, worker and pane.
+fn look_at(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Look {
+    let meta = meta.clone();
+    if let Some(at) = meta.released_at.clone()
+        && !meta
+            .worktree
+            .as_deref()
+            .is_some_and(|wt| present(wt).unwrap_or(true))
+    {
+        return Look::Decided(Washed::Skipped { meta, at });
+    }
+    // An unclear Rex answer keeps the task; it stays a user of its
+    // worktree through the inventory.
+    let state = match observe(home, &meta, rex) {
+        Ok(state) => state,
+        Err(e) => {
+            let why = Keep::Rex(e.to_string());
+            return Look::Decided(Washed::Kept { meta, why });
+        }
+    };
+    // A background job of the task runs on whatever its worker does.
+    if let Some(why) = crate::jobs::keeps(home, &meta) {
+        let why = Keep::Job(why);
+        return Look::Decided(Washed::Kept { meta, why });
+    }
+    // A settled worker whose pane does not say so stays.
+    if gate(&meta, &state).is_none()
+        && let Some(why) = pane_settled(rex, &meta)
+    {
+        return Look::Decided(Washed::Kept { meta, why });
+    }
+    Look::Judge(meta, state)
+}
+
 /// [`run`] with its home, Rex and each task's code host given: what it decided, or did, for each
 /// task.
 fn run_in(
@@ -2007,17 +2163,23 @@ fn run_in(
     confirm: bool,
     ids: &[String],
     cow: bool,
-    host_of: &dyn Fn(&TaskMeta) -> CodeHost,
+    host_of: &(dyn Fn(&TaskMeta) -> CodeHost + Sync),
 ) -> Result<Vec<Washed>> {
     // A Rex that does not answer makes every pane look gone, and every
     // worker failed: nothing could be told apart.
     if !rex.answers()? {
         bail!("Rex does not answer; dishwash cannot tell a running worker from a gone one");
     }
-    let changes = changes_of(home, ids, host_of)?;
+    let reads = if confirm {
+        Reads::Anew
+    } else {
+        Reads::Once(Arc::default())
+    };
+    let changes = changes_of(home, ids, host_of, &reads)?;
     let _lock = if confirm { Some(home.lock()?) } else { None };
     let (tasks, mut inventory) = select(home, ids)?;
     inventory.changes = changes;
+    inventory.reads = reads;
     if tasks.is_empty() && !inventory.unreadable.is_empty() {
         bail!(
             "no task to judge, and records that cannot be read:\n{}",
@@ -2032,38 +2194,11 @@ fn run_in(
     let added: Vec<TaskId> = inspections.iter().map(|i| i.id.clone()).collect();
     let mut washed = Vec::with_capacity(tasks.len());
     let mut judged = Vec::with_capacity(tasks.len());
-    for meta in tasks.into_iter().chain(inspections) {
-        if let Some(at) = meta.released_at.clone()
-            && !meta
-                .worktree
-                .as_deref()
-                .is_some_and(|wt| present(wt).unwrap_or(true))
-        {
-            washed.push(Washed::Skipped { meta, at });
-            continue;
-        }
-        // An unclear Rex answer keeps the task; it stays a user of its
-        // worktree through the inventory.
-        match observe(home, &meta, rex) {
-            // A background job of the task runs on whatever its worker does.
-            Ok(_) if let Some(why) = crate::jobs::keeps(home, &meta) => {
-                washed.push(Washed::Kept {
-                    meta,
-                    why: Keep::Job(why),
-                });
-            }
-            // A settled worker whose pane does not say so stays.
-            Ok(state)
-                if gate(&meta, &state).is_none()
-                    && let Some(why) = pane_settled(rex, &meta) =>
-            {
-                washed.push(Washed::Kept { meta, why });
-            }
-            Ok(state) => judged.push((meta, state)),
-            Err(e) => washed.push(Washed::Kept {
-                meta,
-                why: Keep::Rex(e.to_string()),
-            }),
+    let all: Vec<TaskMeta> = tasks.into_iter().chain(inspections).collect();
+    for look in side_by_side(&all, SIDE_BY_SIDE, |meta| look_at(home, rex, meta)) {
+        match look {
+            Look::Decided(w) => washed.push(w),
+            Look::Judge(meta, state) => judged.push((meta, state)),
         }
     }
     let plans = plan_batch(&judged, &inventory);
@@ -3414,7 +3549,7 @@ mod tests {
     #[test]
     fn a_commit_made_after_the_pull_request_was_read_keeps_the_worktree() {
         let (k, host) = squashed(ChangeState::Merged);
-        let changes = changes_of(&k.home, &["r-c1".into()], &|_| host.clone())
+        let changes = changes_of(&k.home, &["r-c1".into()], &|_| host.clone(), &Reads::Anew)
             .unwrap_or_else(|e| unreachable!("{e:#}"));
         assert!(matches!(
             changes.values().next(),
@@ -3422,7 +3557,7 @@ mod tests {
         ));
         commit(&k.wt, "late.txt");
         assert_eq!(
-            prove(&k.wt, changes.values().next()),
+            prove(&k.wt, changes.values().next(), &Reads::Anew),
             Err(Keep::Unpushed(3))
         );
     }
@@ -4159,6 +4294,155 @@ mod tests {
                 pack.to_str().unwrap_or(""),
             ],
         );
+    }
+
+    /// [`kitchen`] with two more finished cooks, `r-c2` and `r-c3`, each
+    /// pushed from its own worktree, and an origin that runs `hook` too each
+    /// time it is asked, after noting it in `asked`.
+    fn three_cooks(hook: &str) -> Kitchen {
+        let k = kitchen();
+        let asked = k.dir.join("asked");
+        hooked_origin(&k, &format!("echo asked >> '{}'\n{hook}", asked.display()));
+        for n in ["2", "3"] {
+            let (branch, wt) = (format!("cook{n}"), k.dir.join(format!("wt{n}")));
+            let path = wt.display().to_string();
+            sh(&k.root, &["worktree", "add", "-qb", &branch, &path]);
+            let mut cook = meta(&format!("r-c{n}"), Role::Cook, &k.root, Some(&wt));
+            cook.branch = Some(branch);
+            cook.block = BlockId::new(&format!("block:{n}")).ok();
+            k.home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+            fs::write(wt.join(".kr-report.md"), "Outcome: done\n")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        k
+    }
+
+    /// How often [`three_cooks`]' origin was asked since the last look.
+    fn times_asked(k: &Kitchen) -> usize {
+        let file = k.dir.join("asked");
+        let asked = fs::read_to_string(&file).unwrap_or_default();
+        let _ = fs::remove_file(&file);
+        asked.lines().count()
+    }
+
+    #[test]
+    fn a_preview_asks_an_origin_once_and_a_release_once_more_for_each_worktree() {
+        let k = three_cooks("");
+        let rex = fake_rex(&k.dir, 0, 0);
+        // The second has work of its own, which origin lacks.
+        commit(&k.dir.join("wt2"), "b.txt");
+        let shown = run_out(&k, &rex, false, &[]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 3, "{shown}");
+        assert!(lines[0].starts_with("release r-c1"), "{shown}");
+        assert_eq!(lines[1], "keep    r-c2: 1 commit(s) not on origin");
+        assert!(lines[2].starts_with("release r-c3"), "{shown}");
+        // Its branches are all here, so listing them is the one connection,
+        // however many worktrees.
+        assert_eq!(times_asked(&k), 1);
+
+        let done = run_out(&k, &rex, true, &[]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(
+            done,
+            "released r-c1\nkeep    r-c2: 1 commit(s) not on origin\nreleased r-c3\n"
+        );
+        // Each worktree's own: read twice to judge it, and once more before
+        // each of the two moves.
+        assert_eq!(times_asked(&k), 3 * 2 + 2);
+    }
+
+    #[test]
+    fn a_relative_origin_is_asked_from_each_worktree() {
+        for (url, is) in [
+            ("../origin.git", true),
+            ("origin.git", true),
+            ("./a:b", true),
+            ("/srv/origin.git", false),
+            ("file:///srv/origin.git", false),
+            ("https://example.org/acme/app.git", false),
+            ("git@example.org:acme/app.git", false),
+        ] {
+            assert_eq!(relative(url), is, "{url}");
+        }
+
+        let k = three_cooks("");
+        let rex = fake_rex(&k.dir, 0, 0);
+        let url = ["config", "remote.origin.url", "../origin.git"];
+        sh(&k.root, &url);
+        // From one folder deeper, the same URL leads nowhere.
+        let deep = k.dir.join("deep/wt3");
+        fs::create_dir_all(k.dir.join("deep")).unwrap_or_else(|e| unreachable!("{e}"));
+        let (from, to) = (k.dir.join("wt3"), deep.display().to_string());
+        let from = from.display().to_string();
+        sh(&k.root, &["worktree", "move", &from, &to]);
+        let mut third = k.load("r-c3");
+        third.worktree = Some(deep);
+        k.home.save(&third).unwrap_or_else(|e| unreachable!("{e}"));
+
+        let shown = run_out(&k, &rex, false, &[]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 3, "{shown}");
+        assert!(lines[0].starts_with("release r-c1"), "{shown}");
+        assert!(lines[1].starts_with("release r-c2"), "{shown}");
+        assert_eq!(
+            lines[2],
+            "keep    r-c3: cannot reach origin to prove commits are pushed"
+        );
+    }
+
+    #[test]
+    fn a_preview_asks_a_pull_request_once_for_a_cook_and_its_inspection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (k, host) = squashed(ChangeState::Merged);
+        inspected(&k);
+        let rex = fake_rex(&k.dir, 0, 0);
+        let asked = AtomicUsize::new(0);
+        let host_of = |_: &TaskMeta| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            host.clone()
+        };
+        let washed = run_in(&k.home, &rex, false, &[], false, &host_of)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let goes = |id: &str| {
+            washed
+                .iter()
+                .any(|w| w.meta().id.as_str() == id && matches!(w, Washed::WouldRelease { .. }))
+        };
+        assert!(goes("r-c1") && goes("r-c1-inspect-1"), "{washed:?}");
+        assert_eq!(asked.into_inner(), 1);
+    }
+
+    #[test]
+    fn an_origin_that_does_not_answer_a_preview_keeps_every_worktree_of_it() {
+        let k = three_cooks("exit 1");
+        let rex = fake_rex(&k.dir, 0, 0);
+        let shown = run_out(&k, &rex, false, &[]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let why = "cannot reach origin to prove commits are pushed";
+        assert_eq!(
+            shown,
+            format!("keep    r-c1: {why}\nkeep    r-c2: {why}\nkeep    r-c3: {why}\n")
+        );
+        assert_eq!(times_asked(&k), 1, "not waited for again");
+    }
+
+    #[test]
+    fn a_preview_takes_no_origin_s_answer_for_another_s() {
+        let k = three_cooks("");
+        let rex = fake_rex(&k.dir, 0, 0);
+        // In the third's worktree, origin is elsewhere, and not there.
+        sh(&k.root, &["config", "extensions.worktreeConfig", "true"]);
+        let gone = k.dir.join("gone.git").display().to_string();
+        let bare = k.dir.join("origin.git").display().to_string();
+        let elsewhere = format!("url.{gone}.insteadOf");
+        let own = ["config", "--worktree", &elsewhere, &bare];
+        sh(&k.dir.join("wt3"), &own);
+        let shown = run_out(&k, &rex, false, &[]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let last = shown.lines().last().unwrap_or_default();
+        assert_eq!(
+            last,
+            "keep    r-c3: cannot reach origin to prove commits are pushed"
+        );
+        assert!(shown.starts_with("release r-c1"), "{shown}");
     }
 
     #[test]

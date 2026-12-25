@@ -20,7 +20,7 @@ use kitchn_core::{
 };
 
 use crate::sous::{Ensured, Sous, SousMeta};
-use crate::util::now_utc;
+use crate::util::{now_utc, side_by_side};
 
 /// What found a sous-chef closed, for an automatic reopen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -363,6 +363,9 @@ pub fn scan(home: &Home, rex: &RexCli, closed: Option<&BlockId>, now: u64) -> Re
 /// How long one project's `kitchn souschef ensure` may take in a pass: a
 /// start waits for Rex to lay out several panes.
 const PROJECT_LIMIT: Duration = Duration::from_secs(120);
+/// How many projects a pass works on side by side: most of their time is
+/// waiting for Rex to lay out a pane, and each is a process and its agent.
+const PROJECTS_AT_ONCE: usize = 4;
 /// How long all of them may take together.
 const PROJECTS_LIMIT: Duration = Duration::from_secs(240);
 /// How long telling the sous-chefs what's new may take in a pass.
@@ -399,16 +402,17 @@ fn note_tried(home: &Home, name: &str) -> Result<()> {
 
 /// Runs `exe souschef ensure --cause <cause>` for each project, each in its
 /// own process (one account and lock each) and for at most `each`, none
-/// past `until`. Gives what failed: a stuck project is stopped and named,
-/// and the next one runs. The one tried longest ago goes first, so projects
-/// that use up a pass every time cannot keep the others from theirs.
+/// past `until`, `most` of them at once. Gives what failed: a stuck project
+/// is stopped and named, and the next one runs. They are taken in
+/// order, the one tried longest ago first, several at once, so projects that
+/// use up a pass every time do not keep the others from theirs for long.
 fn ensure_each(
     home: &Home,
     projects: &[(String, PathBuf)],
     exe: &str,
     cause: &str,
-    each: Duration,
-    until: Instant,
+    most: usize,
+    (each, until): (Duration, Instant),
 ) -> Vec<String> {
     use crate::bounded::Ended;
     let run = |root: &Path| -> std::io::Result<Ended> {
@@ -420,32 +424,30 @@ fn ensure_each(
     };
     let mut order: Vec<_> = projects.iter().collect();
     order.sort_by_cached_key(|(name, _)| last_tried(home, name));
-    order
-        .into_iter()
-        .filter_map(|(name, root)| {
-            if Instant::now() >= until {
-                return Some(format!(
-                    "{name}: skipped, the pass ran out of time; it goes first in the next one, \
+    let failed = side_by_side(&order, most, |(name, root)| {
+        if Instant::now() >= until {
+            return Some(format!(
+                "{name}: skipped, the pass ran out of time; it goes first in the next one, \
                      or run kitchn souschef ensure -C {}",
-                    root.display()
-                ));
-            }
-            // Before it runs, so that one that never ends counts too.
-            if let Err(e) = note_tried(home, name) {
-                eprintln!("kitchn: {name}: its place in the next pass: {e:#}");
-            }
-            match run(root) {
-                Ok(Ended::Exited(s)) if s.success() => None,
-                Ok(Ended::Exited(s)) => Some(format!("{name}: kitchn souschef ensure exited {s}")),
-                Ok(Ended::OutOfTime) => Some(format!(
-                    "{name}: kitchn souschef ensure did not finish in time and was stopped; \
+                root.display()
+            ));
+        }
+        // Before it runs, so that one that never ends counts too.
+        if let Err(e) = note_tried(home, name) {
+            eprintln!("kitchn: {name}: its place in the next pass: {e:#}");
+        }
+        match run(root) {
+            Ok(Ended::Exited(s)) if s.success() => None,
+            Ok(Ended::Exited(s)) => Some(format!("{name}: kitchn souschef ensure exited {s}")),
+            Ok(Ended::OutOfTime) => Some(format!(
+                "{name}: kitchn souschef ensure did not finish in time and was stopped; \
                      kitchn souschef ensure -C {} tries again",
-                    root.display()
-                )),
-                Err(e) => Some(format!("{name}: {e}")),
-            }
-        })
-        .collect()
+                root.display()
+            )),
+            Err(e) => Some(format!("{name}: {e}")),
+        }
+    });
+    failed.into_iter().flatten().collect()
 }
 
 /// Tells the open sous-chefs what's new, for at most `limit`: past it the
@@ -498,8 +500,8 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
         &projects,
         &crate::launch::kitchn_exe(),
         cause_arg,
-        PROJECT_LIMIT,
-        Instant::now() + PROJECTS_LIMIT,
+        PROJECTS_AT_ONCE,
+        (PROJECT_LIMIT, Instant::now() + PROJECTS_LIMIT),
     ));
     // An open sous-chef not yet told what's new (its earlier tell failed,
     // or it was busy when the watcher started) is told now.
@@ -754,7 +756,14 @@ mod tests {
         let home = Home::new(tmp.path().join("home"));
         // Long enough for the second to run on a busy machine.
         let each = Duration::from_secs(5);
-        let failed = ensure_each(&home, &projects, &exe, "sweep", each, until);
+        let failed = ensure_each(
+            &home,
+            &projects,
+            &exe,
+            "sweep",
+            PROJECTS_AT_ONCE,
+            (each, until),
+        );
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(
             failed[0].starts_with("stuck: ") && failed[0].contains("did not finish in time"),
@@ -775,12 +784,36 @@ mod tests {
     }
 
     #[test]
+    fn projects_are_worked_on_side_by_side() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let exe = tmp.path().join("kitchn");
+        // Each ends only once the other has started.
+        crate::test_exe::write(
+            &exe,
+            "#!/bin/sh\n: > \"$6.started\"\nuntil [ -e \"${6%/*}/a.started\" ] && [ -e \"${6%/*}/b.started\" ]; do sleep 0.05; done\n",
+        );
+        let projects = ["a", "b"].map(|n| (n.to_owned(), tmp.path().join(n)));
+        let limits = (PROJECT_LIMIT, Instant::now() + Duration::from_secs(60));
+        let exe = exe.display().to_string();
+        let failed = ensure_each(&home, &projects, &exe, "sweep", 2, limits);
+        assert_eq!(failed, [] as [String; 0]);
+    }
+
+    #[test]
     fn a_pass_out_of_time_names_the_projects_it_skips() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (projects, exe) = stuck_then_fine(tmp.path());
         let home = Home::new(tmp.path().join("home"));
         let now = Instant::now();
-        let failed = ensure_each(&home, &projects, &exe, "sweep", PROJECT_LIMIT, now);
+        let failed = ensure_each(
+            &home,
+            &projects,
+            &exe,
+            "sweep",
+            PROJECTS_AT_ONCE,
+            (PROJECT_LIMIT, now),
+        );
         assert_eq!(failed.len(), 2, "{failed:?}");
         assert!(failed.iter().all(|f| f.contains("skipped")), "{failed:?}");
         assert!(!tmp.path().join("ran").exists(), "nothing ran");
@@ -801,7 +834,8 @@ mod tests {
         let projects = ["a", "b", "c", "d"].map(|n| (n.to_owned(), tmp.path().join(n)));
         let pass = |until| {
             let exe = exe.display().to_string();
-            ensure_each(&home, &projects, &exe, "sweep", PROJECT_LIMIT, until)
+            // One at a time, so that the order they ran in is on record.
+            ensure_each(&home, &projects, &exe, "sweep", 1, (PROJECT_LIMIT, until))
         };
         // A pass that reached a and b only, which come first by name.
         for name in ["a", "b"] {

@@ -1085,6 +1085,15 @@ impl Kitchen {
         );
     }
 
+    /// Has the fake gh print each answer for the calls with all of its words.
+    pub fn gh_answers(&self, answers: &[(&[&str], String)]) {
+        let all: Vec<Value> = answers
+            .iter()
+            .map(|(args, out)| json!({"args": args, "out": out}))
+            .collect();
+        write(&self.fakes().join("answers.json"), &json!(all).to_string());
+    }
+
     /// Runs `kitchn args` as the owner on a terminal (a pseudo-terminal
     /// `script` opens), with `env` added; what the terminal showed.
     pub fn kitchn_on_terminal(&self, args: &[&str], env: &[(&str, &str)]) -> String {

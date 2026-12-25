@@ -55,10 +55,10 @@ settled but it sits idle, so tidy can close it.
 The proof is where the worktree's commit already lives. With an `origin`
 remote, origin must list a branch that contains it right now; a remote that
 doesn't answer keeps the task. A squash merge leaves the cook's own commits on
-no branch, so a pull request that merged or closed at a head with exactly the
-worktree's files counts too; one that ended at an older head does not. Without
-a remote, another branch or a tag
-must contain it, so the work stays until it is merged.
+no branch, so a pull request that merged or closed at a head with all the
+worktree's work counts too, also when it was rebased onto a newer main first;
+one that ended at an older head does not. Without a remote, another branch or
+a tag must contain it, so the work stays until it is merged.
 
 When a task passes, dishwash first pins its commit at
 `refs/kitchn/kept/<task>-<time>`, then closes its pane, then moves the whole

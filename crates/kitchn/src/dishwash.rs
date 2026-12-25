@@ -16,8 +16,9 @@
 //! - with an `origin` remote, branch tips origin lists now (`git ls-remote`);
 //!   a tracking ref left from an earlier fetch proves nothing. A remote that
 //!   does not answer keeps the task. A squash merge leaves the commits on no
-//!   branch, so a pull request that merged or closed at a head with exactly
-//!   HEAD's files proves them too (`changes_of`, asked before the lock);
+//!   branch, so a pull request that merged or closed at a head holding
+//!   HEAD's work proves them too, even rebased (`change_work`; `changes_of`
+//!   asks before the lock);
 //! - without one (a cook started in a repository with no remote), another
 //!   branch, a remote-tracking branch or a tag, never the worktree's own
 //!   branch, so the task stays until merged.
@@ -34,8 +35,8 @@
 //! every worktree.
 //!
 //! The preview writes nothing in kitchn's home: it reads worker output where
-//! it is. In each repository it only fetches the objects of origin's tips,
-//! with no tags and no ref written.
+//! it is. In each repository it only adds objects (origin's tips, a pull
+//! request's head, a merge tried in memory), with no tags and no ref written.
 //!
 //! `--confirm` holds the house lock ([`Home::lock`]) for its whole pass; every
 //! command that launches a worker or changes protection takes it around its
@@ -66,7 +67,7 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, observe, stage};
 
 use crate::change_head::ChangeState;
-use crate::change_work::{Files, Standing};
+use crate::change_work::{Files, Standing, Tips};
 use crate::code_host::CodeHost;
 use crate::launch::{kitchn_exe, spawn_detached};
 use crate::pane_lock::LineLock;
@@ -183,7 +184,7 @@ pub struct Landed {
     number: u64,
     /// The commit it ended at.
     change_head: String,
-    /// The worktree's HEAD it was compared with: exactly the same files.
+    /// The worktree's HEAD it was compared with: the pull request holds its work.
     head: String,
 }
 
@@ -891,15 +892,21 @@ fn proof_refs(wt: &Path, own: Option<&str>) -> std::result::Result<(bool, Proof)
     Ok((with_origin, refs))
 }
 
+/// The checkout of a clean, unlocked worktree, and its [`proof_refs`].
+fn settled(wt: &Path) -> std::result::Result<(Checkout, bool, Proof), Keep> {
+    clean(wt)?;
+    let checkout = checkout_of(wt)?;
+    unlocked(&checkout)?;
+    let (with_origin, refs) = proof_refs(wt, checkout.branch.as_deref())?;
+    Ok((checkout, with_origin, refs))
+}
+
 /// The worktree's HEAD and the refs that contain it when nothing in it would
 /// be lost, else why it stays. `change` is what its pull request says, used
 /// only for commits origin's branches do not have.
 fn prove(wt: &Path, change: Option<&ChangeProof>) -> std::result::Result<Removal, Keep> {
-    clean(wt)?;
-    let checkout = checkout_of(wt)?;
-    unlocked(&checkout)?;
+    let (checkout, with_origin, refs) = settled(wt)?;
     let head = checkout.head.clone();
-    let (with_origin, refs) = proof_refs(wt, checkout.branch.as_deref())?;
     let ahead = count_not(wt, &head, &refs)?;
     if ahead > 0 && !with_origin {
         return Err(Keep::Unshared(ahead));
@@ -957,8 +964,14 @@ fn cook_of(home: &Home, meta: &TaskMeta) -> Option<TaskMeta> {
 }
 
 /// What the pull request of the cook in `wt` says of its HEAD, when it has
-/// one that ended.
-fn change_proof(home: &Home, host: &CodeHost, cook: &TaskMeta, wt: &Path) -> Option<ChangeProof> {
+/// one that ended. `tips` are origin's branches now.
+fn change_proof(
+    home: &Home,
+    host: &CodeHost,
+    cook: &TaskMeta,
+    tips: &Tips,
+    wt: &Path,
+) -> Option<ChangeProof> {
     let copy = crate::change_work::shared(home, host);
     let number = crate::change_work::number_of(copy.as_ref(), host, cook)?;
     let head = match head_of(wt) {
@@ -966,7 +979,7 @@ fn change_proof(home: &Home, host: &CodeHost, cook: &TaskMeta, wt: &Path) -> Opt
         Err(keep) => return Some(ChangeProof::Unread(keep.to_string())),
     };
     let ended = |s: &Standing| s.state != ChangeState::Open && s.files == Files::Same;
-    match crate::change_work::standing_from(copy.as_ref(), ended, host, number, wt, &head) {
+    match crate::change_work::standing_from(copy.as_ref(), ended, host, number, tips, wt, &head) {
         Err(e) => Some(ChangeProof::Unread(crate::change_work::reason(&format!(
             "{e:#}"
         )))),
@@ -1001,14 +1014,17 @@ fn changes_of(
         let Some(wt) = meta.worktree.as_deref() else {
             continue;
         };
-        if meta.extra_str("protected_at").is_some()
-            || !matches!(present(wt), Ok(true))
-            || !matches!(prove(wt, None), Err(Keep::Unpushed(_)))
-        {
+        if meta.extra_str("protected_at").is_some() || !matches!(present(wt), Ok(true)) {
+            continue;
+        }
+        let Ok((checkout, true, tips)) = settled(wt) else {
+            continue;
+        };
+        if !count_not(wt, &checkout.head, &tips).is_ok_and(|ahead| ahead > 0) {
             continue;
         }
         if let Some(cook) = cook_of(home, &meta)
-            && let Some(proof) = change_proof(home, &host_of(&cook), &cook, wt)
+            && let Some(proof) = change_proof(home, &host_of(&cook), &cook, &tips, wt)
         {
             changes.insert(meta.id.clone(), proof);
         }
@@ -3289,6 +3305,79 @@ mod tests {
         );
         assert!(k.wt.is_dir());
         assert_eq!(pinned(&k), None);
+    }
+
+    /// [`squashed`], but main moved on before the landing: #12's head is the
+    /// fold rebased onto it, its `b.txt` as `resolved` when that is given.
+    /// Origin squash-merged it; the checkout fetched main at neither step.
+    fn rebased(resolved: Option<&str>) -> (Kitchen, CodeHost) {
+        let (k, _) = squashed(ChangeState::Merged);
+        let sous = k.dir.join("sous");
+        let url = k.dir.join("origin.git").display().to_string();
+        sh(&k.root, &["push", "-qf", "origin", "main:main"]);
+        sh(&k.dir, &["clone", "-q", "-b", "main", &url, "sous"]);
+        commit(&sous, "main.txt");
+        sh(&sous, &["push", "-q", "origin", "HEAD:main"]);
+        for file in ["b.txt", "c.txt"] {
+            fs::copy(k.wt.join(file), sous.join(file)).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        if let Some(text) = resolved {
+            fs::write(sous.join("b.txt"), text).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        sh(&sous, &["add", "b.txt"]);
+        commit(&sous, "c.txt");
+        let theirs = head(&sous);
+        sh(&sous, &["push", "-qf", "origin", "HEAD:refs/pull/12/head"]);
+        let squash = sh(
+            &sous,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD~1", "-m", "(#12)"],
+        );
+        let onto_main = format!("{}:refs/heads/main", squash.trim());
+        sh(&sous, &["push", "-q", "origin", &onto_main]);
+        let host = crate::change_work::fake::github(&k.dir, ChangeState::Merged, &theirs, "");
+        (k, host)
+    }
+
+    #[test]
+    fn a_pull_request_rebased_before_its_merge_releases_the_cook() {
+        let (k, host) = rebased(None);
+        let own = head(&k.wt);
+        let main = |k: &Kitchen| sh(&k.root, &["rev-parse", "origin/main"]);
+        let stale = main(&k);
+        assert_eq!(wash(&k, &host, &["r-c1"]), "released r-c1\n");
+        assert!(!k.wt.exists());
+        assert_eq!(pinned(&k), Some(own));
+        assert_eq!(main(&k), stale, "no tracking ref moved");
+    }
+
+    #[test]
+    fn a_rebased_pull_request_without_all_the_work_keeps_the_cook() {
+        let (k, host) = rebased(None);
+        commit(&k.wt, "d.txt");
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: 3 commit(s) not on origin, and PR #12 is merged without this work\n"
+        );
+        let (k, host) = rebased(Some("resolved"));
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: 2 commit(s) not on origin, and PR #12 is merged without this work\n"
+        );
+        assert!(k.wt.is_dir());
+        assert_eq!(pinned(&k), None);
+    }
+
+    #[test]
+    fn a_pull_request_whose_head_origin_lacks_keeps_the_cook() {
+        let (k, _) = rebased(None);
+        let gone = "1".repeat(40);
+        let host = crate::change_work::fake::github(&k.dir, ChangeState::Merged, &gone, "");
+        let kept = wash(&k, &host, &["r-c1"]);
+        assert!(
+            kept.contains("its PR could not be read: origin did not give its head 1111"),
+            "{kept}"
+        );
+        assert!(k.wt.is_dir());
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! first, then the newest, never a high one) waits until the cook is idle
 //! at its prompt. A cook mid-turn is told to reach a safe checkpoint
 //! (commit its work in progress, then stop), and the pause waits for that
-//! turn's end, at most [`CHECKPOINT_SECS`]. Then kitchn records the
-//! conversation and why, stops the build processes the cook launched, and
+//! turn's end, at most [`CHECKPOINT_SECS`]. Then kitchn stops the build
+//! processes the cook launched, records the conversation and why, and
 //! closes its pane. Its state reads `blocked:paused`, never failed.
 //!
 //! `kitchn resume` (and the watcher once there is room, oldest pause first)
@@ -255,24 +255,22 @@ pub fn step(
         // As recorded now, and nothing opened beside it until it is paused.
         let lock = home.lock()?;
         let now = home.load(&meta.id)?;
-        if now.block != meta.block {
+        let changed = if now.block == meta.block {
+            refusal(&now, facts, auto)
+        } else {
+            Some(format!("{}'s tab was replaced meanwhile", meta.id))
+        };
+        if let Some(r) = changed {
             home.update_held(&lock, &meta.id, |m| m.extra.remove(PAUSE_ASKED))?;
-            return Ok(Step::Refused(format!(
-                "{}'s tab was replaced meanwhile",
-                meta.id
-            )));
+            return Ok(Step::Refused(r));
         }
-        pane.close(&lock, &now)?;
         let mark = Paused {
             at: now_utc(),
             why: why.to_owned(),
             session: facts.session.clone(),
             auto,
         };
-        let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
-            m.extra.remove(PAUSE_ASKED);
-            m.extra.insert(PAUSED.into(), serde_json::json!(mark));
-        })?;
+        let meta = close_paused(home, &lock, &now, pane, &mark)?;
         drop(lock);
         crate::activity::note(
             home,
@@ -313,6 +311,36 @@ pub fn step(
         });
     }
     Ok(Step::Waiting)
+}
+
+/// Records `meta` paused as `mark`, then closes its pane, so that no state
+/// check finds the pane gone and no pause. A close that fails takes the mark
+/// back, unless the pane is gone all the same.
+fn close_paused(
+    home: &Home,
+    lock: &HouseLock,
+    meta: &TaskMeta,
+    pane: &impl Pane,
+    mark: &Paused,
+) -> Result<TaskMeta> {
+    let (paused, asked) = home.update_held(lock, &meta.id, |m| {
+        m.extra.insert(PAUSED.into(), serde_json::json!(mark));
+        m.extra.remove(PAUSE_ASKED)
+    })?;
+    let Err(e) = pane.close(lock, &paused) else {
+        return Ok(paused);
+    };
+    if matches!(pane.open(), Ok(false)) {
+        return Ok(paused);
+    }
+    home.update_held(lock, &meta.id, |m| {
+        m.extra.remove(PAUSED);
+        if let Some(asked) = asked {
+            m.extra.insert(PAUSE_ASKED.into(), asked);
+        }
+    })
+    .with_context(|| format!("{} still reads paused, its tab not closed: {e:#}", meta.id))?;
+    Err(e)
 }
 
 /// Tells `meta`'s cook to reach a checkpoint, or records that it is still to

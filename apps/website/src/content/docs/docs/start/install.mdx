@@ -4,7 +4,7 @@ description: What kitchn needs, how to install it on macOS, and how to start it 
 ---
 
 import { Code } from "@astrojs/starlight/components";
-import { agentPrompt, build, check, install, setup, start } from "../../../../data/install";
+import { account, agentPrompt, build, check, install, setup, start } from "../../../../data/install";
 
 kitchn runs on macOS (Apple Silicon or Intel) with the Rex terminal app.
 There is no Linux build and no crates.io release. kitchn is in development
@@ -34,7 +34,8 @@ credentials.
   [Codex](https://github.com/openai/codex) is optional: it inspects Claude's
   work and reviews pull requests.
 - git.
-- The CLI for where your code lives, logged in:
+- The CLI for where your code lives. `glab` and `az` must be logged in; for
+  GitHub you sign in [once kitchn is installed](#sign-in-to-github):
 
   | Code host | CLI |
   | --- | --- |
@@ -111,6 +112,17 @@ After you upgrade kitchn, `kitchn setup --check` shows the installed skill
 next to the new binary's version, and `kitchn setup` updates it. Its Stations
 section picks which agent and model work each station.
 [Settings](/docs/reference/settings/) lists every field.
+
+## Sign in to GitHub
+
+For projects on GitHub, sign in each account you use, once, in your own
+terminal:
+
+<Code code={account} lang="sh" />
+
+kitchn keeps that login in a private folder of its own, apart from your own
+`gh` login, and starts nothing in a GitHub project without one. See
+[GitHub accounts](/docs/guides/code-hosts/#github-accounts).
 
 ## Start kitchn in a project
 

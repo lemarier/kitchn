@@ -19,6 +19,9 @@ export const check = { version: "kitchn --version", help: "kitchn --help" };
 
 export const setup = "kitchn setup";
 
+/** Signs a GitHub account in for kitchn; projects on GitHub need one. */
+export const account = "kitchn account add github";
+
 export const start = "kitchn new";
 
 /** The open command for Rex, once it is installed. */

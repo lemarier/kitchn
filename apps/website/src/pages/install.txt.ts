@@ -2,6 +2,7 @@
 // Codex) that a reader asks to set kitchn up. Its commands come from
 // src/data/install.ts, the same data as the install guide.
 import {
+  account,
   build,
   check,
   firstRequest,
@@ -59,7 +60,7 @@ kitchn needs git, and Claude Code or Codex logged in. The code host's CLI
 GitHub, once kitchn is installed, the person signs in themselves, in their own
 terminal:
 
-    kitchn account add github
+${block([account])}
 
 A repository without a remote works with written tasks only. Offer the person
 the steps; install nothing without their yes.
@@ -135,10 +136,12 @@ that repository, with their yes:
 ${block([start])}
 
 kitchn says where the repository is hosted, starts its watcher, and opens
-the sous-chef in a Rex tab with the board above it. If Claude Code or Codex
-has not trusted the repository yet, kitchn says so: the person opens that
-agent there once and accepts the trust prompt. Point them at the board: what
-needs them comes first, and questions are answered there.
+the sous-chef in a Rex tab with the board above it. Running it means the
+person trusts that repository: when Claude Code or Codex asks whether to trust
+it, kitchn accepts for them and says so. Tell them that before you run it. If
+kitchn says a GitHub account is missing, the person runs the command it names.
+Point them at the board: what needs them comes first, and questions are
+answered there.
 
 Then hand their first request to the sous-chef, in their own words, from the
 same repository:

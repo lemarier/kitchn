@@ -25,7 +25,7 @@ phone. [Why Rex, point by point](https://getkitchn.com/#why-rex).
 
 You need macOS (Apple Silicon or Intel) with Rex, git, and
 [Claude Code](https://claude.com/claude-code) logged in. For your code host,
-have `gh`, `glab` or `az` logged in too.
+have `gh` installed, or `glab` or `az` logged in.
 [Codex](https://github.com/openai/codex) is optional.
 
 ```sh
@@ -52,6 +52,7 @@ In a Rex tab:
 
 ```sh
 kitchn setup                  # once: settings, tool checks, the agent skill
+kitchn account add github     # on GitHub, once per login: signs it in for kitchn
 cd /path/to/your/repository
 kitchn new                    # opens the sous-chef, with the board above it
 ```

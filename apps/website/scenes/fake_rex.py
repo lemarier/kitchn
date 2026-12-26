@@ -20,6 +20,8 @@ def act(command: str, root: Path) -> None:
     action = DOES.get("on", {}).get(command)
     if action == "stop":
         os.kill(os.getppid(), signal.SIGTERM)
+    elif action == "exit":
+        sys.exit("no room")
     elif action == "replace login":
         login = root / ".codex" / "auth.json"
         login.unlink()

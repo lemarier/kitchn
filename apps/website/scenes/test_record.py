@@ -36,8 +36,10 @@ from record import (
     scene_env,
     screen_unless_closed,
     shown_spans,
+    stops_held,
     thin,
     trim_hidden,
+    write_scene,
 )
 
 
@@ -421,22 +423,77 @@ class Prepare(unittest.TestCase):
         self.root = Path(self.tmp.name) / "root"
         self.kitchn = Path(self.tmp.name) / "kitchn"
         self.kitchn.write_text("")
-
-    def test_a_server_that_does_not_start_leaves_no_root(self):
-        with mock.patch("record.start_server", side_effect=SystemExit("no server")):
-            with self.assertRaises(SystemExit):
-                prepare(self.root, str(self.kitchn), {}, "brigade")
-        self.assertFalse(self.root.exists())
-
-    def test_a_missing_kitchn_leaves_no_root(self):
-        with self.assertRaises(FileNotFoundError):
-            prepare(self.root, str(self.kitchn) + "-gone", {}, "brigade")
-        self.assertFalse(self.root.exists())
+        self.root.mkdir()
 
     def test_a_started_scene_keeps_its_root(self):
-        with mock.patch("record.start_server", return_value=("proc", "unix:///x")):
-            self.assertEqual(prepare(self.root, str(self.kitchn), {}, "brigade"), ("proc", "unix:///x"))
+        with (
+            mock.patch("record.start_server", return_value="proc"),
+            mock.patch.dict(os.environ, {"CODEX_HOME": self.tmp.name}),
+        ):
+            self.assertEqual(prepare(self.root, str(self.kitchn), {}, "brigade", "unix:///x"), "proc")
         self.assertTrue((self.root / "bin" / "kitchn").exists())
+
+
+class StopsHeld(unittest.TestCase):
+    def setUp(self):
+        def stopped(*_):
+            raise SystemExit("stopped")
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, stopped))
+        self.handler = stopped
+
+    def test_a_stop_acts_once_the_block_is_done(self):
+        done = []
+        with self.assertRaises(SystemExit):
+            with stops_held():
+                signal.raise_signal(signal.SIGTERM)
+                done.append("cleaned")
+        self.assertEqual(done, ["cleaned"])
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.handler)
+
+    def test_no_stop_changes_nothing(self):
+        with stops_held():
+            pass
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.handler)
+
+    def test_an_error_in_the_block_is_kept(self):
+        with self.assertRaises(RexError):
+            with stops_held():
+                raise RexError("gone")
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.handler)
+
+
+class WriteScene(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "acme.json"
+        self.path.write_text("old", encoding="utf-8")
+
+    def assert_only(self, text):
+        self.assertEqual(self.path.read_text(encoding="utf-8"), text)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def cut_short(self, error):
+        def write(path, text, encoding):
+            with open(path, "w", encoding=encoding) as f:
+                f.write(text[:2])
+            raise error
+
+        with mock.patch.object(Path, "write_text", write), self.assertRaises(type(error)):
+            write_scene(self.path, "new scene")
+
+    def test_replaces_the_scene(self):
+        write_scene(self.path, "new scene")
+        self.assert_only("new scene")
+
+    def test_a_stop_half_way_keeps_the_old_scene(self):
+        self.cut_short(SystemExit("stopped"))
+        self.assert_only("old")
+
+    def test_a_full_disk_keeps_the_old_scene(self):
+        self.cut_short(OSError("no space left on device"))
+        self.assert_only("old")
 
 
 # Runs record.py's main with its folders in the test's own.
@@ -446,6 +503,7 @@ from pathlib import Path
 import record
 at = Path(os.environ["TEST_FOLDER"])
 record.HERE, record.OUT, record.ROOT, record.SETTLE = at / "scenes", at / "out", at / "root", 0
+record.START = 120  # a busy machine starts the fake server late
 sys.argv = ["record.py", str(at / "bin" / "kitchn"), "acme"]
 record.main()
 """
@@ -502,7 +560,7 @@ class Recording(unittest.TestCase):
             "TEST_FOLDER": str(self.at),
         }
         return subprocess.run(
-            [sys.executable, "-c", RUN], cwd=HERE, env=env, capture_output=True, text=True, timeout=60, check=False
+            [sys.executable, "-c", RUN], cwd=HERE, env=env, capture_output=True, text=True, timeout=240, check=False
         )
 
     def assert_nothing_left(self):
@@ -521,6 +579,32 @@ class Recording(unittest.TestCase):
         done = self.record(screen="")
         self.assertEqual(done.returncode, 1)
         self.assertIn("acme: no screen of pane board", done.stderr)
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def assert_stopped(self, done):
+        self.assertEqual((done.returncode, done.stderr), (1, "stopped: an unfinished recording writes nothing\n"))
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def test_a_stop_while_the_server_starts_leaves_no_server(self):
+        self.assert_stopped(self.record(listens=False, on={"server run": "stop"}))
+
+    def test_a_stop_while_recording_leaves_no_server(self):
+        self.assert_stopped(self.record(screen="ready", on={"capture": "stop"}))
+
+    def test_a_stop_while_cleaning_up_leaves_no_server(self):
+        self.assert_stopped(self.record(screen="ready", on={"kill": "stop"}))
+
+    def test_a_failed_start_leaves_no_root(self):
+        (self.at / "scenes" / "demo-repo.sh").write_text("exit 3\n", encoding="utf-8")
+        self.assertNotEqual(self.record().returncode, 0)
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def test_a_server_that_ends_at_once_leaves_no_root(self):
+        done = self.record(on={"server run": "exit"})
+        self.assertIn("the scratch Rex server did not start", done.stderr)
         self.assert_nothing_left()
         self.assertFalse(self.root.exists())
 

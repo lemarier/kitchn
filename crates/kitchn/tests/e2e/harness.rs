@@ -42,6 +42,10 @@ impl Bound {
 /// How long a killed command's end, and then its output, is waited for.
 const LAST_WORDS: Duration = Duration::from_secs(2);
 
+/// How long listing the processes may take: a `ps` that hangs must not keep
+/// what is to be killed running.
+const LISTING: Duration = Duration::from_secs(5);
+
 /// The longest [`patience`] grows to, however loaded the machine.
 const MOST_PATIENCE: Duration = Duration::from_secs(300);
 
@@ -151,7 +155,7 @@ pub struct Process {
 }
 
 /// Every process on the machine (zombies aside) with its environment;
-/// `None` when `ps` could not list them.
+/// `None` when `ps` could not list them within [`LISTING`].
 /// macOS hides that of its own programs (`sleep`, `sh`): those are found
 /// through the group of the kitchn or fake that started them.
 fn all_processes() -> Option<Vec<Process>> {
@@ -160,9 +164,7 @@ fn all_processes() -> Option<Vec<Process>> {
     } else {
         "axeww"
     };
-    let ps = Command::new("ps")
-        .args([list, "-o", "pid=,pgid=,stat=,command="])
-        .output()
+    let ps = listing("ps", &[list, "-o", "pid=,pgid=,stat=,command="])
         .ok()
         .filter(|o| o.status.success())?;
     let processes = String::from_utf8_lossy(&ps.stdout)
@@ -179,6 +181,20 @@ fn all_processes() -> Option<Vec<Process>> {
         })
         .collect();
     Some(processes)
+}
+
+/// What `ps args` (`ps` itself, but for a test) lists, within [`LISTING`]:
+/// past it `ps` is killed, and left to the system when even that does not
+/// end it.
+fn listing(ps: &str, args: &[&str]) -> std::io::Result<Output> {
+    let mut cmd = Command::new(ps);
+    cmd.args(args);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kitchn_core::child::output(&mut cmd, LISTING));
+    });
+    rx.recv_timeout(LISTING + LAST_WORDS)
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 /// The processes running for the kitchen at `root`: its path, which no
@@ -1404,7 +1420,7 @@ pub fn unread(cmd: &mut Command) -> Option<i32> {
 #[track_caller]
 pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>, stderr: Option<Stdio>) -> Output {
     let mut bound = Bound::default();
-    run_until(cmd, stdout, stderr, || bound.now())
+    run_until(cmd, stdout, stderr, "ps", || bound.now())
 }
 
 /// `cmd`'s program and arguments, without the environment `Debug` shows.
@@ -1421,12 +1437,13 @@ fn words(cmd: &Command) -> String {
 /// `bound`, read again as it runs: past it, the group is killed and its
 /// pipes are no longer read, so a stuck command or a child holding a pipe
 /// never hangs the suite. The failure names the command, the machine's load,
-/// what still ran and what the command had said.
+/// what still ran (as `ps` lists it) and what the command had said.
 #[track_caller]
 fn run_until(
     cmd: &mut Command,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    ps: &str,
     mut bound: impl FnMut() -> Duration,
 ) -> Output {
     use std::os::unix::process::CommandExt;
@@ -1470,7 +1487,7 @@ fn run_until(
     let mut open = 2;
     // Fails the test: `cmd` did not do `what` in time.
     let give_up = |child: &mut Child, what: &str, limit: Duration, open: usize| -> ! {
-        let running = running_in(group);
+        let running = running_in(ps, group);
         kill_group();
         reap(child);
         // The pipes close with it, unless something left the group.
@@ -1532,11 +1549,8 @@ fn tail(said: &[u8]) -> String {
 
 /// The processes of group `group`, one a line with how long each has run:
 /// what a command that does not end waits on.
-fn running_in(group: u32) -> String {
-    let ps = Command::new("ps")
-        .args(["-axww", "-o", "pgid=,pid=,ppid=,etime=,command="])
-        .output();
-    match ps {
+fn running_in(ps: &str, group: u32) -> String {
+    match listing(ps, &["-axww", "-o", "pgid=,pid=,ppid=,etime=,command="]) {
         Ok(ps) => of_group(&ps, group),
         Err(e) => format!("(ps: {e})"),
     }
@@ -1672,6 +1686,11 @@ const GITCONFIG: &str = "[user]\n\tname = E2E Cook\n\temail = cook@example.com\n
 /// The message [`run_until`] fails with for the shell command `script`,
 /// whose time is up once it has made the file `$1`, however slow the machine.
 fn stuck(script: &str) -> String {
+    stuck_with("ps", script)
+}
+
+/// [`stuck`], what still runs listed by the program `ps`.
+fn stuck_with(ps: &str, script: &str) -> String {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
     let ready = tmp.path().join("ready");
     let mut cmd = Command::new("/bin/sh");
@@ -1686,7 +1705,7 @@ fn stuck(script: &str) -> String {
         }
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_until(&mut cmd, None, None, bound)
+        run_until(&mut cmd, None, None, ps, bound)
     }))
     .err()
     .and_then(|e| e.downcast::<String>().ok())
@@ -1766,4 +1785,27 @@ fn a_ps_that_fails_is_said_and_one_that_works_gives_the_groups_lines() {
     let listed = ps("printf ' 7 8 1 0:01 git gc\\n77 9 1 0:02 sh\\n'");
     assert_eq!(of_group(&listed, 7), "8 1 0:01 git gc");
     assert_eq!(of_group(&listed, 5), "");
+}
+
+#[test]
+fn a_ps_that_hangs_does_not_keep_a_stuck_command_running() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let ps = tmp.path().join("ps");
+    // It ends by itself, long past its bound.
+    test_exe::write(&ps, "#!/bin/sh\nexec sleep 30\n");
+    let said = stuck_with(
+        &ps.display().to_string(),
+        "echo $$.; : > \"$1\"; exec sleep 605",
+    );
+    assert!(said.contains("(ps: no answer within 5 s)"), "{said}");
+    let pid = said
+        .split_once("stdout: ")
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .map_or("", |(pid, _)| pid);
+    assert!(pid.parse::<u32>().is_ok(), "{said}");
+    let there = Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status();
+    assert!(there.is_ok_and(|s| !s.success()), "{pid} still runs");
 }

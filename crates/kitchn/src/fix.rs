@@ -665,7 +665,7 @@ fn relaunch(
         agent,
     );
     // The house lock from closing the old tab to saving the new one, so a
-    // dishwash never judges the old pane while the new agent starts; the
+    // dishwash never closes the task while the new agent starts; the
     // task's lines first, so the old tab never closes under one.
     let lines = LineLock::take(home, &meta.id)?;
     let lock = home.lock()?;

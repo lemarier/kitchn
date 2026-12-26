@@ -816,6 +816,18 @@ fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
 /// Most rows a message takes on the status line; the rest is cut.
 const STATUS_ROWS: usize = 3;
 
+/// `text` wrapped at `room` columns, at most [`STATUS_ROWS`] rows of it.
+fn status_rows(text: &str, room: usize) -> Vec<String> {
+    let mut rows = look::wrapped(text, room);
+    if rows.len() > STATUS_ROWS {
+        rows.truncate(STATUS_ROWS);
+        if let Some(last) = rows.last_mut() {
+            *last = cut(&format!("{last} …"), room);
+        }
+    }
+    rows
+}
+
 /// The status line's rows at `room` columns: the line being typed (a new
 /// cook, a search), its end in sight and on two rows on a phone, else the
 /// last action's outcome, wrapped at words.
@@ -852,25 +864,34 @@ fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
     }
     let status = app.status_line();
     if status.is_empty() {
-        return vec![app.sending.line().map_or_else(Line::default, |sending| {
-            Line::from(Span::styled(format!(" {sending}"), quiet()))
-        })];
+        return app
+            .sending
+            .line()
+            .map_or_else(|| vec![Line::default()], |s| sending_rows(&s, room));
     }
     let failed = ["not ", "can't ", "no "]
         .iter()
         .any(|p| status.starts_with(p));
-    let mut rows = look::wrapped(&status, room);
-    if rows.len() > STATUS_ROWS {
-        rows.truncate(STATUS_ROWS);
-        if let Some(last) = rows.last_mut() {
-            *last = cut(&format!("{last} …"), room);
-        }
-    }
-    rows.into_iter()
+    status_rows(&status, room)
+        .into_iter()
         .map(|row| {
             let text = Span::from(format!(" {row}"));
             Line::from(if failed { text.fg(BAD) } else { text })
         })
+        // Another job's message never hides why an answer is slow.
+        .chain(
+            app.sending
+                .waiting()
+                .map_or_default(|s| sending_rows(&s, room)),
+        )
+        .collect()
+}
+
+/// The rows that say which answers are under way.
+fn sending_rows(sending: &str, room: usize) -> Vec<Line<'static>> {
+    status_rows(sending, room)
+        .into_iter()
+        .map(|row| Line::from(Span::styled(format!(" {row}"), quiet())))
         .collect()
 }
 

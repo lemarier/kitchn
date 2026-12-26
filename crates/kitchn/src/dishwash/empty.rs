@@ -16,8 +16,9 @@
 //!
 //! The preview prints a token: a digest of what it would do, entry by entry
 //! (manifest, path, checkout, `git status`, sizes). `--confirm=<token>`
-//! acts only when a fresh judgment under the house lock gives the same
-//! token; otherwise nothing is deleted.
+//! acts only when a fresh judgment gives the same token; otherwise nothing
+//! is deleted. Each entry is then judged once more, measured with no lock,
+//! and at last under the house lock, held for that entry's removal alone.
 //!
 //! `--trim` ([`trim`]) runs `cargo clean` and removes `node_modules/`.
 
@@ -521,7 +522,8 @@ fn token(rows: &[Row]) -> Result<String> {
 }
 
 /// What a preview plans for one entry.
-fn plan_entry(home: &Home, name: &str, entry: &TrashEntry) -> Row {
+/// `sizes` are those of an earlier judgment, instead of measuring again.
+fn plan_entry(home: &Home, name: &str, entry: &TrashEntry, sizes: Option<&Assessed>) -> Row {
     let mut row = Row::new(
         name,
         &entry.path,
@@ -529,7 +531,7 @@ fn plan_entry(home: &Home, name: &str, entry: &TrashEntry) -> Row {
         Subject::Entry(entry.clone()),
     );
     let mut a = Assessed::default();
-    row.outcome = match judge_entry(home, name, entry, &mut a) {
+    row.outcome = match judge_entry(home, name, entry, sizes, &mut a) {
         Ok(action) => Outcome::Would(action),
         Err(why) => Outcome::Kept(why),
     };
@@ -542,6 +544,7 @@ fn judge_entry(
     home: &Home,
     name: &str,
     entry: &TrashEntry,
+    sizes: Option<&Assessed>,
     a: &mut Assessed,
 ) -> std::result::Result<Action, Stay> {
     let record = trash_record(home, name, entry)?;
@@ -567,6 +570,11 @@ fn judge_entry(
     only_build_output(&entry.path, &home.task_dir(&record.id))?;
     a.status = status(&entry.path)?;
     a.registration = registration(&entry.repo, &entry.path)?.unwrap_or_default();
+    if let Some(known) = sizes {
+        a.size = known.size;
+        a.rebuildable = known.rebuildable;
+        return Ok(Action::Empty);
+    }
     a.size = Some(size_of(&entry.path));
     // An estimate for the preview: the build output --trim would look at.
     a.rebuildable = Some(trim::candidates(&entry.path).map_or(0, |(cargo, node)| {
@@ -683,10 +691,21 @@ fn run_entry(home: &Home, row: &Row) -> Outcome {
     };
     // Judged again right before its own effect, not only with the batch:
     // its manifest, records, HEAD, branch, status and Git's record of it.
-    let same = reread(home, &row.name).is_some_and(|now| now == *entry)
-        && plan_entry(home, &row.name, entry).fingerprint() == row.fingerprint();
-    if !same {
-        return Outcome::Kept(Stay::Check(Keep::Changed("the entry")));
+    let same = |sizes| {
+        reread(home, &row.name).is_some_and(|now| now == *entry)
+            && plan_entry(home, &row.name, entry, sizes).fingerprint() == row.fingerprint()
+    };
+    let changed = || Outcome::Kept(Stay::Check(Keep::Changed("the entry")));
+    // Measured with no lock, which answers wait for: that can take long.
+    if !same(None) {
+        return changed();
+    }
+    let _house = match home.lock() {
+        Ok(held) => held,
+        Err(e) => return Outcome::Kept(Stay::Check(Keep::Unknown(e.to_string()))),
+    };
+    if !same(Some(&row.assessed)) {
+        return changed();
     }
     if *action == Action::Empty {
         let Some(path) = entry.path.to_str() else {
@@ -709,7 +728,6 @@ fn run_entry(home: &Home, row: &Row) -> Outcome {
 /// would do, and the token of that plan. With `confirm`, a token that must
 /// be that plan's; then each entry's plan is carried out.
 fn empty_in(home: &Home, confirm: Option<&str>, only: &[String]) -> Result<(Vec<Row>, String)> {
-    let _lock = confirm.map(|_| home.lock()).transpose()?;
     let all = entries(home)?;
     if let Some(unknown) = only
         .iter()
@@ -723,7 +741,7 @@ fn empty_in(home: &Home, confirm: Option<&str>, only: &[String]) -> Result<(Vec<
             continue;
         }
         rows.push(match parsed {
-            Ok(entry) => plan_entry(home, &name, &entry),
+            Ok(entry) => plan_entry(home, &name, &entry, None),
             Err(why) => {
                 let path = trash_dir(home).join(&name);
                 let mut row = Row::new(&name, &path, None, Subject::Unreadable);

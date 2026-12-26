@@ -248,12 +248,13 @@ impl Home {
     }
 
     /// Takes kitchn's house-wide lock, waiting for it. `dishwash --confirm`
-    /// holds it for its whole pass; every command that launches a worker or
-    /// changes protection holds it around its record save, so no record
-    /// changes under a dishwash. The operating system releases it when the
-    /// guard is dropped or the process ends. One guard at a time: a thread
-    /// that holds it already is refused, so no step nests a lock it would
-    /// lose when an inner guard drops.
+    /// holds it for each task's last check and release; every command that
+    /// launches a worker or changes protection holds it around its record
+    /// save, so no record changes under a release. Answers and orders wait
+    /// for it: nothing slow (a network, a long read) goes under it. The
+    /// operating system releases it when the guard is dropped or the process
+    /// ends. One guard at a time: a thread that holds it already is refused,
+    /// so no step nests a lock it would lose when an inner guard drops.
     ///
     /// # Errors
     /// [`Error::LockHeld`] when this thread holds it already; otherwise when
@@ -296,7 +297,7 @@ impl Home {
 
     /// [`Home::lock`], waiting at most `patience` for another holder:
     /// `None` when it still holds it then. For a step that can wait for its
-    /// next turn, such as the watcher's look, rather than for a dishwash.
+    /// next turn, such as the watcher's look.
     ///
     /// # Errors
     /// As [`Home::lock`].

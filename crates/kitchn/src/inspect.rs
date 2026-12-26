@@ -355,11 +355,11 @@ enum Reserved {
 
 /// Picks the inspection's id and saves its first record (`make` builds it
 /// for the id) in one step under the house lock, which `dishwash --confirm`
-/// holds for its whole pass: once saved, dishwash sees the inspection uses
-/// the worktree; if dishwash removed it first, this refuses. The round limit
-/// of a cook inspecting itself is checked in the same step, so two
-/// inspections started at once cannot both take the last one, nor one id;
-/// nor do both start when they are for the same `head`: the second joins.
+/// holds to check and release a task: once saved, dishwash sees the
+/// inspection uses the worktree; if dishwash removed it first, this refuses.
+/// The round limit of a cook inspecting itself is checked in the same step,
+/// so two inspections started at once cannot both take the last one, nor one
+/// id; nor do both start when they are for the same `head`: the second joins.
 fn reserve(
     home: &Home,
     rex: &RexCli,

@@ -4,9 +4,22 @@
 
 use std::sync::{Arc, mpsc};
 
-/// How the board sends an answer: question `n` of `task`, `text`; what to
-/// say once it is sent (`Ok`) or not (`Err`).
-pub type Answerer = Arc<dyn Fn(&str, u32, &str) -> Result<String, String> + Send + Sync>;
+/// How the board sends an answer: question `n` of `task`, `text`, and where
+/// to say what it waits for meanwhile; what to say once it is sent (`Ok`) or
+/// not (`Err`).
+pub type Answerer =
+    Arc<dyn Fn(&str, u32, &str, &Waits<'_>) -> Result<String, String> + Send + Sync>;
+
+/// Takes what an answer waits for now, or `None` once it no longer does.
+pub type Waits<'a> = dyn Fn(Option<&str>) + 'a;
+
+/// What an answer's thread says.
+enum News {
+    /// What it waits for now, if anything.
+    Waits(Option<String>),
+    /// How it ended.
+    Ended(Result<String, String>),
+}
 
 /// The answers under way.
 #[derive(Default)]
@@ -18,7 +31,9 @@ pub struct Sending {
 struct UnderWay {
     task: String,
     n: u32,
-    rx: mpsc::Receiver<Result<String, String>>,
+    rx: mpsc::Receiver<News>,
+    /// What it waits for, once it said so.
+    waits: Option<String>,
 }
 
 /// An answer whose sending ended.
@@ -46,12 +61,15 @@ impl Sending {
         let answerer = Arc::clone(answerer);
         let (owned, text) = (task.to_owned(), text.to_owned());
         std::thread::spawn(move || {
-            let _ = tx.send(answerer(&owned, n, &text));
+            let waits = |why: Option<&str>| drop(tx.send(News::Waits(why.map(str::to_owned))));
+            let outcome = answerer(&owned, n, &text, &waits);
+            let _ = tx.send(News::Ended(outcome));
         });
         self.under_way.push(UnderWay {
             task: task.to_owned(),
             n,
             rx,
+            waits: None,
         });
         true
     }
@@ -74,14 +92,17 @@ impl Sending {
     /// read shows whether it was answered.
     pub fn receive(&mut self) -> Vec<Sent> {
         let mut ended = Vec::new();
-        self.under_way.retain(|u| {
-            let outcome = match u.rx.try_recv() {
-                Ok(outcome) => outcome,
-                Err(mpsc::TryRecvError::Empty) => return true,
-                Err(mpsc::TryRecvError::Disconnected) => Err(format!(
-                    "not known whether Q{} was sent: the board lost its answer; look at the question",
-                    u.n
-                )),
+        self.under_way.retain_mut(|u| {
+            let outcome = loop {
+                match u.rx.try_recv() {
+                    Ok(News::Waits(why)) => u.waits = why,
+                    Ok(News::Ended(outcome)) => break outcome,
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                    Err(mpsc::TryRecvError::Disconnected) => break Err(format!(
+                        "not known whether Q{} was sent: the board lost its answer; look at the question",
+                        u.n
+                    )),
+                }
             };
             ended.push(Sent {
                 task: u.task.clone(),
@@ -98,23 +119,37 @@ impl Sending {
     #[cfg(test)]
     pub fn ended(&mut self, task: &str, n: u32, outcome: Result<String, String>) {
         let (tx, rx) = mpsc::channel();
-        let _ = tx.send(outcome);
+        let _ = tx.send(News::Ended(outcome));
         self.under_way.push(UnderWay {
             task: task.to_owned(),
             n,
             rx,
+            waits: None,
         });
     }
 
+    /// What the first answer that waits long waits for: "Q3 waits for another
+    /// kitchn command to finish". Shown beside another message too.
+    #[must_use]
+    pub fn waiting(&self) -> Option<String> {
+        self.under_way
+            .iter()
+            .find_map(|u| Some(format!("Q{} waits for {}", u.n, u.waits.as_ref()?)))
+    }
+
     /// The status line while answers are under way: "sending Q3…",
-    /// "sending Q3, Q5…".
+    /// "sending Q3, Q5…", then [`Sending::waiting`].
     #[must_use]
     pub fn line(&self) -> Option<String> {
         if self.under_way.is_empty() {
             return None;
         }
         let qs: Vec<String> = self.under_way.iter().map(|u| format!("Q{}", u.n)).collect();
-        Some(format!("sending {}…", qs.join(", ")))
+        let sending = format!("sending {}…", qs.join(", "));
+        Some(match self.waiting() {
+            Some(why) => format!("{sending} {why}"),
+            None => sending,
+        })
     }
 }
 
@@ -128,7 +163,7 @@ mod tests {
     fn held(said: Result<String, String>) -> (Answerer, mpsc::Sender<()>) {
         let (go, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
-        let answerer: Answerer = Arc::new(move |_, _, _| {
+        let answerer: Answerer = Arc::new(move |_, _, _, _| {
             let _ = wait
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -173,6 +208,39 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_answer_says_what_it_waits_for_until_it_no_longer_does() {
+        // Each `go` has the answerer say the next thing.
+        let (go, wait) = mpsc::channel::<Option<&'static str>>();
+        let (said, heard) = mpsc::channel::<()>();
+        let (wait, said) = (Mutex::new(wait), Mutex::new(said));
+        let answerer: Answerer = Arc::new(move |_, _, _, waits| {
+            let wait = wait.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            let said = said.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            while let Ok(why) = wait.recv() {
+                waits(why);
+                let _ = said.send(());
+            }
+            Ok("sent: answered Q3".into())
+        });
+        let mut sending = Sending::default();
+        assert!(sending.start(&answerer, "eu-sous", 3, "yes"));
+        for (why, line) in [
+            (
+                Some("another kitchn command to finish"),
+                "sending Q3… Q3 waits for another kitchn command to finish",
+            ),
+            (None, "sending Q3…"),
+        ] {
+            let _ = go.send(why);
+            assert_eq!(heard.recv(), Ok(()));
+            assert_eq!(sending.receive(), []);
+            assert_eq!(sending.line().as_deref(), Some(line));
+        }
+        drop(go);
+        assert_eq!(ended(&mut sending).len(), 1);
+    }
+
+    #[test]
     fn one_question_is_never_sent_twice_at_once() {
         let (answerer, go) = held(Err("not sent: no".into()));
         let mut sending = Sending::default();
@@ -199,6 +267,7 @@ mod tests {
                 task: "eu-sous".into(),
                 n: 9,
                 rx,
+                waits: None,
             }],
         };
         let done = sending.receive();

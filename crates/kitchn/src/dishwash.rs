@@ -18,7 +18,7 @@
 //!   does not answer keeps the task. A squash merge leaves the commits on no
 //!   branch, so a pull request that merged or closed at a head holding
 //!   HEAD's work proves them too, even rebased (`change_work`; `changes_of`
-//!   asks before the lock);
+//!   asks before anything is judged);
 //! - without one (a cook started in a repository with no remote), another
 //!   branch, a remote-tracking branch or a tag, never the worktree's own
 //!   branch, so the task stays until merged.
@@ -42,12 +42,17 @@
 //! it is. In each repository it only adds objects (origin's tips, a pull
 //! request's head, a merge tried in memory), with no tags and no ref written.
 //!
-//! `--confirm` holds the house lock ([`Home::lock`]) for its whole pass; every
-//! command that launches a worker or changes protection takes it around its
-//! record save. Per task it does the slow work first (origin asked again, the
-//! worker's files copied aside), then one last check with nothing slow after
-//! it: the record reread, the worker observed idle (an unclear Rex answer
-//! keeps it), no other user, the same checkout and proof. Then, in order:
+//! `--confirm` judges the tasks with no lock, then releases them one by one.
+//! Per task it does the slow work first, still with no lock (origin asked
+//! again, the worker's files copied aside). Then it takes the house lock
+//! ([`Home::lock`]) for that task alone, as answers and orders wait for it.
+//! Every command that launches a worker or changes protection takes it
+//! around its record save, so under it one last check holds until the
+//! release is done: the record reread and still the one judged, the worker
+//! observed idle (an unclear Rex answer keeps it), no job, no other user, the
+//! same checkout and proof, the worker's files as copied. Two passes at once
+//! take turns task by task: the second finds a task the first released, and
+//! says so. Then, in order:
 //!
 //! 1. HEAD is pinned: `refs/kitchn/kept/<task>-<time>` (`git update-ref
 //!    --no-deref`, never moving an existing ref) names its commit (the reflog
@@ -702,8 +707,8 @@ pub fn plan_batch(tasks: &[(TaskMeta, TaskState)], inventory: &Inventory) -> Vec
     plans.into_iter().map(|(_, m, p)| (m, p)).collect()
 }
 
-/// How long `git ls-remote` and `git fetch` may take: dishwash holds the
-/// house lock meanwhile, and a stalled remote must not hold it for ever.
+/// How long `git ls-remote` and `git fetch` may take: a stalled remote must
+/// not hold up the tasks after it for ever.
 const NETWORK_LIMIT: Duration = Duration::from_secs(60);
 
 /// Runs `cmd` with `input` on its stdin: its exit code and output, or `None`
@@ -1101,9 +1106,9 @@ fn change_proof(
 }
 
 /// What the pull requests of the tasks to judge say, for those whose commits
-/// origin's branches lack. Read with no lock held, since a code host can be
-/// slow: a pull request that ended keeps its head, and the worktree's own
-/// HEAD is compared again under the lock.
+/// origin's branches lack. Read before anything is judged, side by side: a
+/// pull request that ended keeps its head, and the worktree's own HEAD is
+/// compared again under the lock.
 fn changes_of(
     home: &Home,
     ids: &[String],
@@ -1211,14 +1216,53 @@ fn on_path(name: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-/// The last look before an effect, with nothing slow after it: the record
-/// reread from its folder (same pane, not protected), the worker observed
-/// again and still settled, and for a removal: no other user, the worktree
-/// still the task's own checkout and still as proven.
+/// What of `planned`'s record is no longer as it was judged, if anything
+/// dishwash relies on: released or moved by another pass, opened again, or
+/// given another worktree.
+fn moved_on(planned: &TaskMeta, now: &TaskMeta) -> Option<Keep> {
+    let same = now.released_at == planned.released_at
+        && now.extra_str("trash_path") == planned.extra_str("trash_path")
+        && now.worktree == planned.worktree
+        && now.branch == planned.branch
+        && now.root == planned.root
+        && now.role == planned.role;
+    (!same).then_some(Keep::Changed("its record"))
+}
+
+/// Why a release that moves no worktree no longer holds, if so: the task the
+/// worktree is left to names another one now, or one that was gone is back.
+fn still_unmoved(home: &Home, planned: &TaskMeta, plan: &Plan) -> Option<Keep> {
+    let wt = planned.worktree.as_deref()?;
+    match plan {
+        Plan::ReleaseShared { with } => {
+            let other = match home.load(with) {
+                Ok(other) => other,
+                Err(e) => return Some(Keep::Unreadable(e.to_string())),
+            };
+            let same = other
+                .worktree
+                .is_some_and(|p| Places::default().same(&p, wt).unwrap_or(false));
+            (!same).then_some(Keep::Changed("the task that shares its worktree"))
+        }
+        Plan::Release { .. } => match present(wt) {
+            Ok(false) => None,
+            Ok(true) => Some(Keep::Changed("its worktree path")),
+            Err(keep) => Some(keep),
+        },
+        Plan::Keep(why) => Some(why.clone()),
+    }
+}
+
+/// The last look before an effect, under the house lock, with nothing slow
+/// after it: the record reread from its folder (same pane, not protected,
+/// still as judged), the worker observed again and still settled, no job,
+/// and for a removal: no other user, the worktree still the task's own
+/// checkout and still as proven.
 fn final_check(
     home: &Home,
     rex: &RexCli,
     planned: &TaskMeta,
+    plan: &Plan,
     removal: Option<&Removal>,
 ) -> Result<Option<Keep>> {
     let fresh = match home.load(&planned.id) {
@@ -1230,6 +1274,9 @@ fn final_check(
     }
     if fresh.extra_str("protected_at").is_some() {
         return Ok(Some(Keep::Protected));
+    }
+    if let Some(keep) = moved_on(planned, &fresh) {
+        return Ok(Some(keep));
     }
     if fresh.released_at.is_none() {
         let state = match observe(home, &fresh, rex) {
@@ -1244,7 +1291,7 @@ fn final_check(
         return Ok(Some(Keep::Job(why)));
     }
     let Some(r) = removal else {
-        return Ok(None);
+        return Ok(still_unmoved(home, planned, plan));
     };
     let (now, _) = Inventory::scan(home)?;
     if let Some(why) = now.unreadable.first() {
@@ -1434,6 +1481,19 @@ enum Outcome {
     Kept(Keep),
     /// Released; its worktree moved to this path, if it had one to move.
     Released(Option<PathBuf>),
+    /// Another pass released it since it was judged, at this time.
+    ReleasedMeanwhile(String),
+}
+
+/// When another pass released `planned` since it was judged, if one did.
+/// Asked only before this pass did anything to it: that, not what this pass
+/// then finds in its place, is what to say. A record that cannot be read
+/// says no such thing, and the task is kept.
+fn released_meanwhile(home: &Home, planned: &TaskMeta) -> Option<String> {
+    let now = home.load(&planned.id).ok()?;
+    let news = planned.released_at.is_none()
+        || now.extra_str("trash_path") != planned.extra_str("trash_path");
+    now.released_at.filter(|_| news)
 }
 
 /// Whether a worker's pane positively says it is settled: an interactive
@@ -1550,14 +1610,15 @@ fn undo_trash(home: &Home, id: &TaskId, name: &str) {
     }
 }
 
-/// Releases a task as planned, under the house lock the caller holds. The
-/// slow work first: proving the worktree again from origin, git-cow for a
-/// cook's build output when `cow`, copying the worker's files aside (never
-/// for a task already released: its copy stays). Then [`final_check`], and
-/// right after it the effects: the copy moved into place, HEAD pinned, then
-/// [`effects`]. Every failure keeps the task: one before the move takes
-/// back the manifest, the record's trash fields and the pin; the caller goes
-/// on with the next task.
+/// Releases a task as planned; the caller does not hold the house lock. The
+/// slow work first, with no lock: proving the worktree again from origin,
+/// git-cow for a cook's build output when `cow`, copying the worker's files
+/// aside (never for a task already released: its copy stays). Then, under
+/// the house lock until this returns, [`final_check`], and right after it
+/// the effects: the copy moved into place, HEAD pinned, then [`effects`].
+/// Every failure keeps the task: one before the move takes back the
+/// manifest, the record's trash fields and the pin; the caller goes on with
+/// the next task.
 fn release(
     home: &Home,
     rex: &RexCli,
@@ -1567,6 +1628,12 @@ fn release(
 ) -> Result<Outcome> {
     let unknown =
         |what: &str, e: &dyn fmt::Display| Ok(Outcome::Kept(Keep::Unknown(format!("{what}: {e}"))));
+    // Before any effect: another pass may have released it meanwhile.
+    let kept =
+        |why: Keep| {
+            Ok(released_meanwhile(home, planned)
+                .map_or(Outcome::Kept(why), Outcome::ReleasedMeanwhile))
+        };
     let id = &planned.id;
     let removal = match plan {
         Plan::Release { remove: Some(r) } => {
@@ -1576,12 +1643,8 @@ fn release(
             };
             match prove(&r.worktree, change.as_ref(), &Reads::Anew) {
                 Ok(now) if now == *r => Some(now),
-                Ok(_) => {
-                    return Ok(Outcome::Kept(Keep::Changed(
-                        "its HEAD or the refs that contain it",
-                    )));
-                }
-                Err(keep) => return Ok(Outcome::Kept(keep)),
+                Ok(_) => return kept(Keep::Changed("its HEAD or the refs that contain it")),
+                Err(keep) => return kept(keep),
             }
         }
         Plan::Release { remove: None } | Plan::ReleaseShared { .. } | Plan::Keep(_) => None,
@@ -1596,21 +1659,30 @@ fn release(
     let staged = if planned.released_at.is_none() {
         match stage(home, planned) {
             Ok(staged) => Some(staged),
-            Err(e) => return unknown("copying its files", &e),
+            Err(e) => return kept(Keep::Unknown(format!("copying its files: {e}"))),
         }
     } else {
         None
     };
-    // From the last look to the release: no line is typed into its pane.
+    // From the last look to the end of the release: no record changes, so no
+    // worker starts, no protection is set and no other pass acts on it.
+    let _house = match home.lock() {
+        Ok(held) => held,
+        Err(e) => return unknown("taking the house lock", &e),
+    };
+    // Nor is a line typed into its pane.
     let _lines = match LineLock::try_take(home, id) {
         Ok(Some(lines)) => lines,
-        Ok(None) => return Ok(Outcome::Kept(Keep::Typing)),
+        Ok(None) => return kept(Keep::Typing),
         Err(e) => return unknown("holding its lines", &format!("{e:#}")),
     };
-    match final_check(home, rex, planned, removal.as_ref()) {
+    match final_check(home, rex, planned, plan, removal.as_ref()) {
         Ok(None) => {}
-        Ok(Some(keep)) => return Ok(Outcome::Kept(keep)),
+        Ok(Some(keep)) => return kept(keep),
         Err(e) => return unknown("checking it", &e),
+    }
+    if staged.as_ref().is_some_and(|s| !s.is_current(planned)) {
+        return kept(Keep::Changed("its report or plan"));
     }
     let meta = match home
         .load(id)
@@ -1936,6 +2008,14 @@ impl Washed {
         }
     }
 
+    /// A task a confirmed run keeps for `why`, unless another released it.
+    fn staying(home: &Home, meta: TaskMeta, why: Keep) -> Self {
+        match released_meanwhile(home, &meta) {
+            Some(at) => Self::Skipped { meta, at },
+            None => Self::Kept { meta, why },
+        }
+    }
+
     /// The line dishwash's tests read: what was decided, by task id.
     #[cfg(test)]
     fn ledger(&self) -> String {
@@ -2147,6 +2227,11 @@ fn look_at(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Look {
     Look::Judge(meta, state)
 }
 
+/// How long a confirmed run leaves the house lock free between two tasks. A
+/// process that takes a file lock again at once can win over one that waits
+/// for it, and a task with nothing slow to read would leave no gap.
+const GIVE_WAY: Duration = Duration::from_millis(20);
+
 /// [`run`] with its home, Rex and each task's code host given: what it decided, or did, for each
 /// task.
 fn run_in(
@@ -2168,7 +2253,6 @@ fn run_in(
         Reads::Once(Arc::default())
     };
     let changes = changes_of(home, ids, host_of, &reads)?;
-    let _lock = if confirm { Some(home.lock()?) } else { None };
     let (tasks, mut inventory) = select(home, ids)?;
     inventory.changes = changes;
     inventory.reads = reads;
@@ -2189,6 +2273,9 @@ fn run_in(
     let all: Vec<TaskMeta> = tasks.into_iter().chain(inspections).collect();
     for look in side_by_side(&all, SIDE_BY_SIDE, |meta| look_at(home, rex, meta)) {
         match look {
+            Look::Decided(Washed::Kept { meta, why }) if confirm => {
+                washed.push(Washed::staying(home, meta, why));
+            }
             Look::Decided(w) => washed.push(w),
             Look::Judge(meta, state) => judged.push((meta, state)),
         }
@@ -2209,7 +2296,11 @@ fn run_in(
             continue;
         }
         if let Plan::Keep(why) = plan {
-            washed.push(Washed::Kept { meta, why });
+            washed.push(if confirm {
+                Washed::staying(home, meta, why)
+            } else {
+                Washed::Kept { meta, why }
+            });
             continue;
         }
         if !confirm {
@@ -2218,8 +2309,11 @@ fn run_in(
         }
         let outcome = release(home, rex, &meta, &plan, cow)
             .unwrap_or_else(|e| Outcome::Kept(Keep::Unknown(format!("{e:#}"))));
+        // An answer that waited for the lock goes before the next task.
+        std::thread::sleep(GIVE_WAY);
         match outcome {
             Outcome::Kept(why) => washed.push(Washed::Kept { meta, why }),
+            Outcome::ReleasedMeanwhile(at) => washed.push(Washed::Skipped { meta, at }),
             Outcome::Released(trash) => {
                 if meta.role == Role::Cook {
                     refresh_next(&meta.root);
@@ -4669,27 +4763,257 @@ mod tests {
         assert!(out.contains("released r-c1"), "{out}");
     }
 
+    /// A line for a fake program's script: appends to `log` whether another
+    /// process holds `home`'s lock now, after `what`.
+    /// Asked as a shared lock, so two probes at once do not see each other.
+    fn probe(home: &Home, what: &str, log: &Path) -> String {
+        format!(
+            "perl -e 'use Fcntl qw(:flock); open(F, \">>\", $ARGV[0]) or die; print flock(F, LOCK_SH|LOCK_NB) ? \"{what} free\\n\" : \"{what} held\\n\"' '{}' >> '{}'",
+            home.root().join("house.lock").display(),
+            log.display()
+        )
+    }
+
+    /// A Rex under which every worker is idle, that runs `close` (shell) as
+    /// a pane closes.
+    fn closing_rex(dir: &Path, close: &str) -> RexCli {
+        crate::test_rex::script(
+            dir,
+            &format!(
+                "  'session list') exit 0 ;;\n  *program_status*) printf '{{\"records\":[{{\"state\":\"idle\"}}]}}'; exit 0 ;;\n  'block close'*) {close}; exit 0 ;;"
+            ),
+        )
+    }
+
     #[test]
-    fn confirm_waits_for_the_house_lock() {
-        let k = kitchen();
+    fn origin_is_asked_with_no_house_lock_and_each_pane_closes_under_it() {
+        let k = three_cooks("");
+        let log = k.dir.join("locks");
+        let pack = k.dir.join("upload-pack");
+        let asks = probe(&k.home, "ask", &log);
+        crate::test_exe::write(
+            &pack,
+            &format!("#!/bin/sh\n{asks}\nexec git-upload-pack \"$@\"\n"),
+        );
+        let rex = closing_rex(&k.dir, &probe(&k.home, "close", &log));
+        let out = run_out(&k, &rex, true, &[]).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(out, "released r-c1\nreleased r-c2\nreleased r-c3\n");
+        // Twice each to judge them, then one by one: asked again, released.
+        let seen = fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            seen,
+            "ask free\n".repeat(3 * 2) + &"ask free\nclose held\n".repeat(3)
+        );
+    }
+
+    /// A shell line that stops origin's answer number `n` (as [`three_cooks`]
+    /// counts them) until the test lets it go, and both ends of that.
+    fn stop_at(dir: &Path, n: usize) -> (String, Stop) {
+        let (reached, go) = (dir.join("reached"), dir.join("go"));
+        for fifo in [&reached, &go] {
+            let made = Command::new("mkfifo").arg(fifo).status();
+            assert!(made.is_ok_and(|s| s.success()));
+        }
+        let hook = format!(
+            "if [ $(wc -l < '{}') -eq {n} ]; then echo at > '{}'; read go < '{}'; fi",
+            dir.join("asked").display(),
+            reached.display(),
+            go.display()
+        );
+        // Open both ways, so letting go never waits for a reader.
+        let go = fs::OpenOptions::new().read(true).write(true).open(&go);
+        let go = go.unwrap_or_else(|e| unreachable!("{e}"));
+        let stop = Stop { reached, go };
+        (hook, stop)
+    }
+
+    /// Where [`stop_at`] stops a pass.
+    struct Stop {
+        reached: PathBuf,
+        go: fs::File,
+    }
+
+    impl Stop {
+        fn wait(&self) {
+            let at = fs::read_to_string(&self.reached).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(at, "at\n");
+        }
+
+        fn go(&self) {
+            (&self.go)
+                .write_all(b"go\n")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+    }
+
+    #[test]
+    fn a_pass_between_two_tasks_lets_records_change_and_keeps_what_changed() {
+        let k = three_cooks("");
+        // Six answers judge the three cooks, one releases the first: the pass
+        // stops as it asks for the second.
+        let (hook, stop) = stop_at(&k.dir, 8);
+        crate::test_exe::write(
+            &k.dir.join("upload-pack"),
+            &format!(
+                "#!/bin/sh\necho asked >> '{}'\n{hook}\nexec git-upload-pack \"$@\"\n",
+                k.dir.join("asked").display()
+            ),
+        );
         let rex = fake_rex(&k.dir, 0, 0);
-        let held = k.home.lock().unwrap_or_else(|e| unreachable!("{e}"));
-        std::thread::scope(|s| {
-            let worker = s.spawn(|| run_out(&k, &rex, true, &["r-c1"]));
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            assert!(k.wt.is_dir(), "nothing removed while the lock is held");
-            // What a launcher does under the lock: it now uses the worktree.
-            let insp = meta("r-c1-inspect-1", Role::Inspector, &k.root, Some(&k.wt));
-            k.home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        let (free, out) = std::thread::scope(|s| {
+            let pass = s.spawn(|| run_out(&k, &rex, true, &[]));
+            stop.wait();
+            // What an answer, `kitchn protect` and `kitchn reopen` do.
+            let held = k.home.try_lock(Duration::ZERO);
+            let free = matches!(held, Ok(Some(_)));
+            assert!(k.load("r-c1").released_at.is_some());
+            let mut second = k.load("r-c2");
+            second
+                .extra
+                .insert("protected_at".into(), "2026-12-26T00:00:00Z".into());
+            let mut third = k.load("r-c3");
+            third.block = BlockId::new("block:9").ok();
+            for m in [&second, &third] {
+                k.home.save(m).unwrap_or_else(|e| unreachable!("{e}"));
+            }
             drop(held);
-            let out = worker
+            stop.go();
+            let out = pass
                 .join()
                 .unwrap_or_else(|_| unreachable!("dishwash panicked"))
-                .unwrap_or_else(|e| unreachable!("{e}"));
-            // The cook goes; the worktree stays for the new inspection.
-            assert_eq!(out, "released r-c1\n");
+                .unwrap_or_else(|e| unreachable!("{e:#}"));
+            (free, out)
         });
+        assert!(free, "the pass held the house lock while it asked origin");
+        assert_eq!(
+            out,
+            "released r-c1\nkeep    r-c2: protected until you decide on it\nkeep    r-c3: its pane changed since it was judged\n"
+        );
+        for wt in ["wt2", "wt3"] {
+            assert!(k.dir.join(wt).is_dir(), "{wt}");
+        }
+        assert_eq!(entries(&k.home).map_or(0, |e| e.len()), 1);
+    }
+
+    #[test]
+    fn a_second_pass_releases_a_task_once_and_the_first_says_so() {
+        let k = kitchen();
+        // The first pass stops as it asks origin once more, to release it.
+        let (hook, stop) = stop_at(&k.dir, 3);
+        let asked = k.dir.join("asked");
+        hooked_origin(&k, &format!("echo asked >> '{}'\n{hook}", asked.display()));
+        let rex = fake_rex(&k.dir, 0, 0);
+        let (first, second) = std::thread::scope(|s| {
+            let first = s.spawn(|| run_out(&k, &rex, true, &["r-c1"]));
+            stop.wait();
+            let second = run_out(&k, &rex, true, &["r-c1"]);
+            stop.go();
+            (
+                first
+                    .join()
+                    .unwrap_or_else(|_| unreachable!("dishwash panicked")),
+                second,
+            )
+        });
+        assert_eq!(second.ok().as_deref(), Some("released r-c1\n"));
+        let at = k.load("r-c1").released_at.unwrap_or_default();
+        assert_eq!(
+            first.ok(),
+            Some(format!("skip    r-c1: released at {at}\n"))
+        );
+        assert_eq!(entries(&k.home).map_or(0, |e| e.len()), 1);
+        assert_eq!(pins(&k).len(), 1);
+        assert_eq!(calls(&k.dir).matches("block close").count(), 1);
+    }
+
+    #[test]
+    fn the_last_check_keeps_a_task_whose_record_moved_on() {
+        type Change = fn(&mut TaskMeta);
+        let changes: [(&str, Change); 4] = [
+            ("released", |m| {
+                m.released_at = Some("2026-12-26T00:00:00Z".into());
+            }),
+            ("another worktree", |m| m.worktree = None),
+            ("another branch", |m| m.branch = Some("other".into())),
+            ("in the trash", |m| {
+                m.extra.insert("trash_path".into(), "/trash/x".into());
+            }),
+        ];
+        for (what, change) in changes {
+            let k = kitchen();
+            let rex = fake_rex(&k.dir, 0, 0);
+            let (planned, plan) = k.plan("r-c1");
+            let Plan::Release { remove } = &plan else {
+                unreachable!("{plan:?}")
+            };
+            let check = || {
+                final_check(&k.home, &rex, &planned, &plan, remove.as_ref())
+                    .unwrap_or_else(|e| unreachable!("{e:#}"))
+            };
+            assert_eq!(check(), None, "{what}");
+            let mut m = k.load("r-c1");
+            change(&mut m);
+            k.home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(check(), Some(Keep::Changed("its record")), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_release_that_moves_nothing_is_kept_once_its_worktree_changed() {
+        // Its worktree was gone when it was judged, and is back.
+        let k = kitchen();
+        let rex = fake_rex(&k.dir, 0, 0);
+        let cook = k.load("r-c1");
+        let gone = Plan::Release { remove: None };
+        let kept = release(&k.home, &rex, &cook, &gone, false).ok();
+        assert_eq!(
+            kept,
+            Some(Outcome::Kept(Keep::Changed("its worktree path")))
+        );
+        // The task it was left to works elsewhere now.
+        let insp = k.inspection();
+        let shared = Plan::ReleaseShared {
+            with: insp.id.clone(),
+        };
+        let mut moved = insp;
+        moved.worktree = Some(k.root.clone());
+        k.home.save(&moved).unwrap_or_else(|e| unreachable!("{e}"));
+        let kept = release(&k.home, &rex, &cook, &shared, false).ok();
+        assert_eq!(
+            kept,
+            Some(Outcome::Kept(Keep::Changed(
+                "the task that shares its worktree"
+            )))
+        );
+        assert!(!calls(&k.dir).contains("block close"));
+        assert!(k.load("r-c1").released_at.is_none());
+    }
+
+    #[test]
+    fn a_report_written_after_it_was_copied_keeps_the_task() {
+        let k = kitchen();
+        // The worker writes it anew as the last check asks about its pane.
+        let report = k.wt.join(".kr-report.md");
+        let rex = crate::test_rex::script(
+            &k.dir,
+            &format!(
+                "  *program_status*) echo 'Outcome: partial' > '{}'; printf '{{\"records\":[{{\"state\":\"idle\"}}]}}'; exit 0 ;;\n  'block close'*) exit 0 ;;",
+                report.display()
+            ),
+        );
+        let (planned, plan) = k.plan("r-c1");
+        let kept = release(&k.home, &rex, &planned, &plan, false).ok();
+        assert_eq!(
+            kept,
+            Some(Outcome::Kept(Keep::Changed("its report or plan")))
+        );
         assert!(k.wt.is_dir());
+        assert!(!k.home.task_dir(&planned.id).join("report.md").exists());
+        // Its next run takes the new one with it.
+        let done = release(&k.home, &rex, &planned, &plan, false).ok();
+        assert!(matches!(done, Some(Outcome::Released(Some(_)))), "{done:?}");
+        let kept = fs::read_to_string(k.home.task_dir(&planned.id).join("report.md"));
+        assert_eq!(kept.ok().as_deref(), Some("Outcome: partial\n"));
     }
 
     #[test]

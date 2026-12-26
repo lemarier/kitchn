@@ -2986,15 +2986,22 @@ fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
 
 /// Runs `kitchn answer --by owner --q N`, and says how it went: `Ok` only
 /// when it printed its success line (a warning it gave is said too);
-/// `Err` when it did not, and the question is then not delivered.
-fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
+/// `Err` when it did not, and the question is then not delivered. What it
+/// waits for meanwhile, as it says on its stderr, goes to `waits`.
+fn send_answer(
+    task: &str,
+    n: u32,
+    text: &str,
+    waits: &sending::Waits<'_>,
+) -> std::result::Result<String, String> {
     use crate::steps::{self, Step};
     use std::os::unix::process::CommandExt as _;
     let question = steps::question(task, Some(n));
     steps::note(Step::BoardKey, 0, &question);
     let began = std::time::Instant::now();
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
-    let ran = Command::new(exe)
+    let mut answer = Command::new(exe);
+    answer
         .args(answer_args(task, n, text))
         .env(crate::ask::ON_BOARD, "1")
         // The board is its pane's own program: when it quits, the terminal
@@ -3002,17 +3009,60 @@ fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, St
         // It does once `kitchn answer` has traced the board as its parent:
         // when the board quits before that, the answer is refused unseen and
         // its question stays open.
-        .process_group(0)
-        .output();
+        .process_group(0);
+    let ran = run_heard(&mut answer, waits);
     steps::note(Step::BoardSent, steps::millis(began), &question);
     match ran {
-        Ok(out) => answer_outcome(
-            out.status.success(),
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
+        Ok((ok, stdout, stderr)) => answer_outcome(ok, &stdout, &stderr),
         Err(e) => Err(format!("not sent: {e}")),
     }
+}
+
+/// Runs `answer` to its end: whether it succeeded, its stdout and its
+/// stderr. A line there that says what it waits for ([`crate::steps`]) goes
+/// to `waits` as it comes, and is left out of what is returned.
+fn run_heard(
+    answer: &mut Command,
+    waits: &sending::Waits<'_>,
+) -> std::io::Result<(bool, String, String)> {
+    use crate::steps::{WAIT_OVER, WAITING_FOR};
+    use std::io::{BufRead as _, Read as _};
+    use std::process::Stdio;
+    let mut child = answer
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let (stdout, stderr) = std::thread::scope(|s| {
+        // Both read at once: neither pipe fills while the other is read.
+        let stdout = s.spawn(move || {
+            let mut all = Vec::new();
+            out.map_or(Ok(0), |mut out| out.read_to_end(&mut all))
+                .map(|_| all)
+        });
+        let mut rest = String::new();
+        let mut line = Vec::new();
+        if let Some(err) = err {
+            let mut err = std::io::BufReader::new(err);
+            while err.read_until(b'\n', &mut line)? > 0 {
+                let said = String::from_utf8_lossy(&line);
+                if let Some(why) = said.trim_end().strip_prefix(WAITING_FOR) {
+                    waits(Some(why));
+                } else if said.trim_end() == WAIT_OVER {
+                    waits(None);
+                } else {
+                    rest.push_str(&said);
+                }
+                line.clear();
+            }
+        }
+        let stdout = stdout
+            .join()
+            .map_err(|_| std::io::Error::other("reading its output failed"))??;
+        std::io::Result::Ok((String::from_utf8_lossy(&stdout).into_owned(), rest))
+    })?;
+    Ok((child.wait()?.success(), stdout, stderr))
 }
 
 /// `kitchn answer`'s arguments: the task and the answer after `--`, so an
@@ -3860,7 +3910,7 @@ mod tests {
         app.demo = None;
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = std::sync::Arc::clone(&calls);
-        app.answerer = std::sync::Arc::new(move |_, _, _| {
+        app.answerer = std::sync::Arc::new(move |_, _, _, _| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok("sent".into())
         });
@@ -3880,6 +3930,72 @@ mod tests {
         crate::util::freeze_clock(None);
     }
 
+    #[test]
+    fn another_message_does_not_hide_what_a_slow_answer_waits_for() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        let (go, wait) = mpsc::channel::<()>();
+        let (said, heard) = mpsc::channel::<()>();
+        let ends = std::sync::Mutex::new((wait, said));
+        app.answerer = std::sync::Arc::new(move |_, _, _, waits| {
+            let ends = ends.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            waits(Some("another kitchn command to finish"));
+            let _ = ends.1.send(());
+            let _ = ends.0.recv();
+            Ok("sent: answered Q3".into())
+        });
+        press(&mut app, KeyCode::Enter);
+        screen(&app, 120, 36);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(heard.recv(), Ok(()));
+        let (refresh, _) = mpsc::channel();
+        app.receive_answers(&refresh);
+        app.message = "cook started: acme-c9".into();
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("cook started: acme-c9"), "{text}");
+        assert!(
+            text.contains("Q3 waits for another kitchn command to finish"),
+            "{text}"
+        );
+        let _ = go.send(());
+        answered(&mut app);
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(!text.contains("waits for"), "{text}");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn what_a_slow_answer_waits_for_is_heard_as_it_comes_and_kept_out_of_its_errors() {
+        let heard = std::cell::RefCell::new(Vec::new());
+        let waits = |why: Option<&str>| heard.borrow_mut().push(why.map(str::to_owned));
+        let mut answer = Command::new("sh");
+        let script = format!(
+            "echo '{}a cleanup' >&2; echo '{}' >&2; echo 'warning: odd' >&2; echo 'answered Q3'",
+            crate::steps::WAITING_FOR,
+            crate::steps::WAIT_OVER
+        );
+        let (ok, stdout, stderr) =
+            run_heard(answer.args(["-c", &script]), &waits).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(*heard.borrow(), [Some("a cleanup".to_owned()), None]);
+        assert_eq!(
+            answer_outcome(ok, &stdout, &stderr),
+            Ok("sent: answered Q3 (but odd)".into())
+        );
+        // One that fails after its wait still says why.
+        let script = format!(
+            "echo '{}a cleanup' >&2; echo 'kitchn: no' >&2; exit 1",
+            crate::steps::WAITING_FOR
+        );
+        let mut answer = Command::new("sh");
+        let (ok, stdout, stderr) =
+            run_heard(answer.args(["-c", &script]), &waits).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            answer_outcome(ok, &stdout, &stderr),
+            Err("not sent: no".into())
+        );
+        assert!(run_heard(&mut Command::new("/no/such/program"), &waits).is_err());
+    }
+
     /// A live board, what releases its answer, and what it answered.
     type SlowBoard = (
         Rc<demo::Demo>,
@@ -3897,7 +4013,7 @@ mod tests {
         let wait = std::sync::Mutex::new(wait);
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&calls);
-        app.answerer = std::sync::Arc::new(move |_, n, _| {
+        app.answerer = std::sync::Arc::new(move |_, n, _, _| {
             seen.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(n);

@@ -1042,3 +1042,104 @@ fn naming_an_unknown_entry_is_refused() {
     assert!(empty_in(&h.home, None, &["nope".into()]).is_err());
     assert!(trim_in(&h.home, &h.cargo, None, &["nope".into()]).is_err());
 }
+
+/// A program that notes in `log` whether another process holds the house
+/// lock as it runs, then runs `then`.
+fn lock_probe(h: &House, name: &str, log: &Path, then: &str) -> PathBuf {
+    fake(
+        &h.dir,
+        name,
+        &format!(
+            "perl -e 'use Fcntl qw(:flock); open(F, \">>\", $ARGV[0]) or die; print flock(F, LOCK_SH|LOCK_NB) ? \"free\\n\" : \"held\\n\"' '{}' >> '{}'\n{then}",
+            s(&h.home.root().join("house.lock")),
+            s(log)
+        ),
+    )
+}
+
+/// The runs of `free` and `held` in `log`, one word each.
+fn turns(log: &Path) -> Vec<String> {
+    let mut all: Vec<String> = fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    all.dedup();
+    all
+}
+
+/// A second cook, `r-c2`, with its own worktree of merged work and build
+/// output, moved to the trash beside the first.
+fn two_trashed(h: &House) {
+    h.trashed();
+    let wt = h.dir.join("wt2");
+    sh(&h.root, &["worktree", "add", "-qb", "cook2", s(&wt)]);
+    write(&wt.join("target/debug/acme"), "x\n");
+    write(&wt.join(".kr-report.md"), "Outcome: done\n");
+    let mut m = h.load("r-c1");
+    m.id = task_id("r-c2");
+    m.worktree = Some(wt);
+    m.branch = Some("cook2".into());
+    m.released_at = None;
+    m.extra.clear();
+    h.save(&m);
+    let washed = super::super::run_in(
+        &h.home,
+        &rex(&h.dir),
+        true,
+        &["r-c2".into()],
+        false,
+        &|_| crate::code_host::CodeHost::Local { name: "app".into() },
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(
+        matches!(washed.as_slice(), [super::super::Washed::Released { .. }]),
+        "{washed:?}"
+    );
+}
+
+#[test]
+fn emptying_holds_the_house_lock_for_one_entry_at_a_time() {
+    let h = House::new(false);
+    two_trashed(&h);
+    let (_, token) = h.preview_with_token();
+    // Git runs this program each time it reads a worktree's status.
+    let log = h.dir.join("locks");
+    let hook = lock_probe(&h, "fsmonitor", &log, "exit 1");
+    sh(&h.root, &["config", "core.fsmonitor", s(&hook)]);
+    let (rows, _) = empty_in(&h.home, Some(&token), &[]).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(
+        rows.iter()
+            .all(|r| r.outcome == Outcome::Done(Action::Empty)),
+        "{}",
+        ledger(&rows)
+    );
+    assert_eq!(rows.len(), 2);
+    // Judged and measured free, removed held, for each entry in turn.
+    assert_eq!(turns(&log), ["free", "held", "free", "held"]);
+}
+
+#[test]
+fn trimming_holds_the_house_lock_for_one_worktree_at_a_time() {
+    let h = House::new(false);
+    two_trashed(&h);
+    let log = h.dir.join("locks");
+    let cargo = lock_probe(
+        &h,
+        "probing-cargo",
+        &log,
+        &format!("exec '{}' \"$@\"", s(&h.cargo)),
+    );
+    let (_, token) = trim_in(&h.home, &cargo, None, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+    let _ = fs::remove_file(&log);
+    let (rows, _) =
+        trim_in(&h.home, &cargo, Some(&token), &[]).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.outcome == Outcome::Done(Action::Trim)),
+        "{}",
+        ledger(&rows)
+    );
+    assert_eq!(turns(&log), ["free", "held", "free", "held"]);
+}

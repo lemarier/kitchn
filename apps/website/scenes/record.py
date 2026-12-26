@@ -563,7 +563,16 @@ def paced(
         p: thin(retime(kept, played), min_gap, [at for at, tab in switched if tab == tab_of[p]])
         for p, kept in frames.items()
     }
-    return frames, switched, max(kept[-1][0] for kept in frames.values() if kept)
+    last = max(kept[-1][0] for kept in frames.values() if kept)
+    return frames, switched, scene_end(last, switched, float(pace["maxGap"]))
+
+
+def scene_end(last: float, switched: list[list], hold: float) -> float:
+    """The scene's length: `last`, or `hold` seconds past the last tab
+    switch when that comes at `last` or later, so its tab is seen before
+    the scene loops."""
+    at = max((at for at, _ in switched), default=0.0)
+    return round(at + hold, 2) if switched and at >= last else last
 
 
 def sessions(rex: Rex) -> list[str]:
@@ -794,6 +803,8 @@ def record(kitchn: str, name: str) -> Path:
         if pace:
             tab_of = {p["pane"]: tab for tab, row in enumerate(views_of(spec)) for p in row}
             frames, switched, seconds = paced(frames, switched, pace, tab_of)
+        else:
+            seconds = scene_end(seconds, switched, SETTLE)
 
         frames = {p: from_zero(kept) for p, kept in frames.items()}
         out = {k: spec[k] for k in SHOWN if k in spec}

@@ -28,6 +28,7 @@ from record import (
     printable,
     problems,
     retime,
+    scene_end,
     scene_env,
     screen_unless_closed,
     shown_spans,
@@ -346,10 +347,28 @@ class Paced(unittest.TestCase):
         shown = trim_hidden(frames["cook"], shown_spans([[0.0, 0], *switched], 1, seconds))
         self.assertEqual(shown, [[0.0, "asked"], [3.0, "done"]])
 
+    def test_a_switch_after_the_last_frame_plays_before_the_loop(self):
+        frames = {"board": [[0.0, "a"], [2.0, "b"]], "cook": [[0.0, "x"]]}
+        _, switched, seconds = paced(frames, [[6.0, 1]], self.PACE, {"board": 0, "cook": 1})
+        self.assertEqual((switched, seconds), ([[3.0, 1]], 6.0))
+        self.assertEqual(shown_spans([[0.0, 0], *switched], 1, seconds), [(3.0, 6.0)])
+
     def test_a_switch_to_another_tab_keeps_no_extra_frame(self):
         board = [[0.0, "a"], [2.0, "b"], [2.4, "c"], [6.0, "d"]]
         frames, _, _ = paced({"board": board}, [[3.0, 1]], self.PACE, {"board": 0})
         self.assertEqual(frames["board"], [[0.0, "a"], [1.0, "b"], [3.0, "d"]])
+
+
+class SceneEnd(unittest.TestCase):
+    def test_a_switch_before_the_end_leaves_the_length(self):
+        self.assertEqual(scene_end(18.14, [[3.0, 1], [16.24, 0]], 1.0), 18.14)
+
+    def test_no_switch_leaves_the_length(self):
+        self.assertEqual(scene_end(0.0, [], 1.0), 0.0)
+
+    def test_a_switch_at_the_end_or_later_is_held(self):
+        self.assertEqual(scene_end(10.0, [[10.0, 1]], 1.0), 11.0)
+        self.assertEqual(scene_end(10.0, [[4.0, 0], [12.5, 1]], 1.0), 13.5)
 
 
 class ClosedRex:

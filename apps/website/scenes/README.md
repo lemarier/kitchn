@@ -95,7 +95,9 @@ A window scene can switch tabs, as Rex does: `layout.tabs` in place of
   poster).
 
 Every pane of a scene plays on one clock, paced or not, and loops
-together, so what one pane shows stays in step with the others.
+together, so what one pane shows stays in step with the others. A switch
+after the last frame is held for `maxGap` seconds (one second without a
+`pace`) before the scene loops.
 
 ### Real agents
 

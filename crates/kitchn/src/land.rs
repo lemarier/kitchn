@@ -35,6 +35,7 @@ mod identity;
 mod reading;
 mod sign;
 
+pub(crate) use batch::{Pushed, push};
 use identity::Signatures;
 pub use sign::run as run_fold;
 
@@ -294,9 +295,9 @@ pub fn made_from(cook: &TaskMeta, wt: &Path, reported: &str, head: &str) -> bool
 }
 
 /// The git environment for pushes and fetches: the project's account.
-type Env = [(String, String)];
+pub(crate) type Env = [(String, String)];
 
-fn git(wt: &Path, env: &Env, args: &[&str]) -> Result<String> {
+pub(crate) fn git(wt: &Path, env: &Env, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(wt)
@@ -339,7 +340,7 @@ fn git_remote(wt: &Path, env: &Env, until: Instant, args: &[&str]) -> Result<Str
 }
 
 /// Whether `a` is an ancestor of `b` (or the same commit).
-fn is_ancestor(wt: &Path, a: &str, b: &str) -> Result<bool> {
+pub(crate) fn is_ancestor(wt: &Path, a: &str, b: &str) -> Result<bool> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(wt)
@@ -353,12 +354,12 @@ fn is_ancestor(wt: &Path, a: &str, b: &str) -> Result<bool> {
     }
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
 /// The full hash `rev` names in `wt`, as a commit.
-fn commit_of(wt: &Path, rev: &str) -> Result<String> {
+pub(crate) fn commit_of(wt: &Path, rev: &str) -> Result<String> {
     let sha = git(
         wt,
         &[],
@@ -373,21 +374,21 @@ fn commit_of(wt: &Path, rev: &str) -> Result<String> {
     Ok(sha.trim().to_owned())
 }
 
-fn tree_of(wt: &Path, sha: &str) -> Result<String> {
+pub(crate) fn tree_of(wt: &Path, sha: &str) -> Result<String> {
     Ok(git(wt, &[], &["rev-parse", &format!("{sha}^{{tree}}")])?
         .trim()
         .to_owned())
 }
 
 /// The branch a cook lands on by default: its base, without `origin/`.
-fn default_onto(cook: &TaskMeta) -> Option<String> {
+pub(crate) fn default_onto(cook: &TaskMeta) -> Option<String> {
     cook.extra_str("base")?
         .strip_prefix("origin/")
         .map(str::to_owned)
 }
 
 /// The heads origin serves for these branches, by branch (absent: none).
-fn remote_heads(
+pub(crate) fn remote_heads(
     wt: &Path,
     env: &Env,
     until: Instant,
@@ -410,7 +411,7 @@ fn remote_heads(
 }
 
 /// Fetches these branches of origin into their remote-tracking refs.
-fn fetch<'a>(
+pub(crate) fn fetch<'a>(
     wt: &Path,
     env: &Env,
     until: Instant,
@@ -1301,7 +1302,7 @@ fn fixed_checks(
 }
 
 /// `cook`'s worktree and branch.
-fn checkout_of(cook: &TaskMeta) -> Result<(PathBuf, String)> {
+pub(crate) fn checkout_of(cook: &TaskMeta) -> Result<(PathBuf, String)> {
     let wt = cook
         .worktree
         .clone()
@@ -1810,7 +1811,11 @@ fn read_again(home: &Home, cooks: &[TaskMeta], onto: Option<&str>) -> Result<Vec
 /// # Errors
 /// When it pushes to GitHub and the account is not named, or not signed in
 /// as itself.
-fn push_env(gh: &crate::account::Gh, repo: &str, pushes: bool) -> Result<Vec<(String, String)>> {
+pub(crate) fn push_env(
+    gh: &crate::account::Gh,
+    repo: &str,
+    pushes: bool,
+) -> Result<Vec<(String, String)>> {
     let github = crate::github_status::on_github(repo);
     if github && pushes {
         gh.check_write()?;

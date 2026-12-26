@@ -13,6 +13,8 @@
 //! twice. A free-text answer is never an approval: the worker revises and
 //! asks again, which makes a new question for a new list.
 
+pub mod exact;
+
 use std::fs;
 use std::path::PathBuf;
 

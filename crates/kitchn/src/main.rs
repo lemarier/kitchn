@@ -74,6 +74,7 @@ mod notify;
 mod ops;
 mod orders;
 mod outbox;
+mod outward;
 mod own_commands;
 mod own_waits;
 mod palette;
@@ -436,6 +437,17 @@ enum Command {
         /// The queued command's id.
         #[arg(value_name = "QUEUED-ID")]
         id: String,
+    },
+    /// Push a cook's branch to GitHub as the project's account, once the
+    /// owner approved exactly that head. Never forced, never to the branch
+    /// the work lands on (kitchn land does that). The owner and the
+    /// sous-chef only.
+    Push {
+        /// The cook.
+        task: String,
+        /// Ask the owner, on the board, to approve it instead.
+        #[arg(long)]
+        ask: bool,
     },
     /// The points of the review on a cook's pull request, from people and
     /// bots: list them, record what became of each, ask to post the replies.
@@ -2006,6 +2018,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             Some(ConfigAction::Set { key, value }) => config_key::run_set(&key, &value),
         },
         Command::Fix { args, .. } => fix::run_fix(&args, kitchn_core::FixTaker::Fresh),
+        Command::Push { task, ask } => outward::push::run(&task, ask),
         Command::Review { task, action } => review::command::run(task.as_deref(), action),
         Command::Rebase { task, stack } => {
             let stacking = if stack {

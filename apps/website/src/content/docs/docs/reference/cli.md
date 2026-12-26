@@ -641,6 +641,26 @@ have no outcome yet: the ones an approval can still reach. They are under
 `plans`; `unknown` says which others it could not tell of, and why. When it
 can offer none and some are unknown, it fails.
 
+### `kitchn push`
+
+Push a cook's branch to GitHub as the project's account, once you approved
+exactly that head. For the sous-chef and you.
+
+```sh
+kitchn push [--ask] <task>
+```
+
+`--ask` puts the push on the board: the repository, the branch, the account,
+the commits and the head. "push it" approves that head for that branch, once.
+The same command without `--ask` then pushes it. When the head, its files, the
+branch on GitHub, the repository or the account changed since, it is refused
+and nothing goes out. A head that is there already is not pushed again.
+
+It never forces, and never pushes the branch the work lands on: `kitchn land`
+does that. When GitHub's answer is lost, kitchn says it does not know, keeps
+the record, and looks on GitHub before it does anything else. GitLab, Azure
+DevOps and an adopted request from a fork are refused: push those yourself.
+
 ### `kitchn issue`
 
 Create an issue on the repository's code host, or draft one with an agent

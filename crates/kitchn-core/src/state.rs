@@ -253,7 +253,7 @@ pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
             Role::Cook => {
                 let report = wt.join(COOK_REPORT);
                 if non_empty(&report) {
-                    let dst = staged.dir.join("report.md");
+                    let dst = staged.dir.join(STAGED_REPORT);
                     crate::private::copy(&report, &dst)
                         .map_err(|source| Error::Write { path: dst, source })?;
                 }
@@ -261,7 +261,7 @@ pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
             Role::Gardener => {
                 let plan = wt.join(PLAN_DIR);
                 if plan.is_dir() {
-                    copy_dir(&plan, &staged.dir.join("plan"))?;
+                    copy_dir(&plan, &staged.dir.join(STAGED_PLAN))?;
                 }
             }
             Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => {}
@@ -270,7 +270,62 @@ pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
     Ok(staged)
 }
 
+/// A cook's report in a [`Staged`] folder.
+const STAGED_REPORT: &str = "report.md";
+
+/// A plan in a [`Staged`] folder.
+const STAGED_PLAN: &str = "plan";
+
+/// Whether `a` and `b` hold the same files with the same bytes. What cannot
+/// be read, and a link, is not the same.
+fn same_files(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if ma.is_file() && mb.is_file() {
+        return ma.len() == mb.len()
+            && matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y);
+    }
+    if !ma.is_dir() || !mb.is_dir() {
+        return false;
+    }
+    let names = |dir: &Path| {
+        fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()
+    };
+    matches!((names(a), names(b)), (Ok(x), Ok(y))
+        if x == y && x.iter().all(|n| same_files(&a.join(n), &b.join(n))))
+}
+
 impl Staged {
+    /// Whether `meta`'s worker still has the files that were copied: false
+    /// when it wrote, added or removed one since, or one cannot be read.
+    #[must_use]
+    pub fn is_current(&self, meta: &TaskMeta) -> bool {
+        let Some(wt) = &meta.worktree else {
+            return true;
+        };
+        let (now, there, copy) = match meta.role {
+            Role::Cook => {
+                let report = wt.join(COOK_REPORT);
+                let there = non_empty(&report);
+                (report, there, self.dir.join(STAGED_REPORT))
+            }
+            Role::Gardener => {
+                let plan = wt.join(PLAN_DIR);
+                let there = plan.is_dir();
+                (plan, there, self.dir.join(STAGED_PLAN))
+            }
+            Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => return true,
+        };
+        if there {
+            same_files(&now, &copy)
+        } else {
+            matches!(copy.try_exists(), Ok(false))
+        }
+    }
+
     /// Moves the staged files into the task's folder (replacing files of the
     /// same name, keeping others) and records a Codex task that ran with
     /// Claude. Returns the record as it is now.
@@ -1885,6 +1940,42 @@ mod tests {
             fs::read_to_string(dir.join("plan/plan.md")).ok().as_deref(),
             Some("plan\n")
         );
+    }
+
+    #[test]
+    fn a_staged_copy_is_current_until_the_worker_writes_again() {
+        let ok = |r: std::io::Result<()>| r.unwrap_or_else(|e| unreachable!("{e}"));
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let staged = |m: &TaskMeta| stage(&home, m).unwrap_or_else(|e| unreachable!("{e}"));
+        // A report written, changed at the same length, then removed.
+        let report = wt.join(COOK_REPORT);
+        let none = staged(&m);
+        assert!(none.is_current(&m));
+        ok(fs::write(&report, "Outcome: done\n"));
+        assert!(!none.is_current(&m));
+        let one = staged(&m);
+        assert!(one.is_current(&m));
+        ok(fs::write(&report, "Outcome: gone\n"));
+        assert!(!one.is_current(&m));
+        ok(fs::remove_file(&report));
+        assert!(!one.is_current(&m));
+        // A plan's folder, with a file added below it, then a link.
+        m.role = Role::Gardener;
+        let plan = wt.join(PLAN_DIR);
+        ok(fs::create_dir_all(plan.join("notes")));
+        ok(fs::write(plan.join("notes/a.md"), "a"));
+        let copy = staged(&m);
+        assert!(copy.is_current(&m));
+        ok(fs::write(plan.join("notes/b.md"), "b"));
+        assert!(!copy.is_current(&m));
+        ok(fs::remove_file(plan.join("notes/b.md")));
+        ok(fs::remove_file(plan.join("notes/a.md")));
+        ok(std::os::unix::fs::symlink(&report, plan.join("notes/a.md")));
+        assert!(!copy.is_current(&m));
+        // A role that leaves nothing in its worktree has nothing to change.
+        m.role = Role::Inspector;
+        assert!(staged(&m).is_current(&m));
     }
 
     #[test]

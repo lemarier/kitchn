@@ -20,9 +20,11 @@ Usage (from the repository root, after `cargo build -p kitchn`):
 from __future__ import annotations
 
 import bisect
+import contextlib
 import json
 import re
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -40,6 +42,8 @@ SHOWN = ("frame", "scheme", "title", "tabs", "activeTab", "layout", "caption", "
 TYPE_CHUNK = 3
 # A pane's output settles for this long before the last sample.
 SETTLE = 1.0
+# How long the scratch Rex server may take to open its socket, in seconds.
+START = 15.0
 
 
 class Rex:
@@ -174,6 +178,21 @@ def login_unlinked(root: Path) -> bool:
     return auth.exists() and not auth.is_symlink()
 
 
+def unlinked_message(root: Path, own: Path) -> str:
+    """What to do with the login file Codex left in `root`, when the
+    recorder's `own` may have been renewed since by another sign-in."""
+    left = root / ".codex" / "auth.json"
+    listed = shlex.join(["ls", "-lLt", str(left), str(own)])
+    return (
+        f"Codex replaced the login link {left} with a file: nothing written, and {root} is kept. "
+        f"Either that file or your own {own} may be your current login. "
+        f"See which is newer, listed first by: {listed}\n"
+        f"If yours is missing, put {left} in its place. "
+        f"If {left} is newer, keep a copy of yours first, then put {left} in its place. "
+        f"If yours is newer, you signed in again since: leave it as it is. Then remove {root}."
+    )
+
+
 def needs_codex_login(plan: dict, root: Path) -> bool:
     """Whether the scene starts Codex with no login in its own home."""
     stations = plan.get("config", {}).get("stations", {}).values()
@@ -181,35 +200,51 @@ def needs_codex_login(plan: dict, root: Path) -> bool:
     return uses and not (root / ".codex" / "auth.json").exists()
 
 
-def start_server(root: Path) -> tuple[subprocess.Popen, str]:
+@contextlib.contextmanager
+def stops_held():
+    """Holds TERM and Ctrl-C while its block runs, and lets the first one
+    that came act after it: a stop must not land between starting a process
+    and knowing it, nor cut short the cleanup."""
+    came: list[int] = []
+    before = {s: signal.signal(s, lambda n, _: came.append(n)) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+    if came:
+        signal.raise_signal(came[0])
+
+
+def start_server(root: Path, server: str) -> subprocess.Popen:
     rex_program = shutil.which("rex")
     if rex_program is None:
         sys.exit("no rex on PATH")
-    sock = root / "rex.sock"
-    server = f"unix://{sock}"
+    sock = Path(server.removeprefix("unix://"))
     log = open(root / "rex.log", "w")  # noqa: SIM115: closed with the process
-    proc = subprocess.Popen(
-        [
-            rex_program, "server", "run",
-            "--listen", server,
-            "--state-dir", str(root / "rex-state"),
-            "--restore=false",
-            "--config", os.devnull,
-        ],
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        # Blocks kitchn opens inherit the server's environment.
-        env={**scene_env(root), "REX_SERVER": server},
-        stdin=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 15
+    with stops_held():
+        proc = subprocess.Popen(
+            [
+                rex_program, "server", "run",
+                "--listen", server,
+                "--state-dir", str(root / "rex-state"),
+                "--restore=false",
+                "--config", os.devnull,
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            # Blocks kitchn opens inherit the server's environment.
+            env={**scene_env(root), "REX_SERVER": server},
+            stdin=subprocess.DEVNULL,
+        )
+    deadline = time.monotonic() + START
     while not sock.exists():
         if proc.poll() is not None or time.monotonic() > deadline:
             proc.kill()
             said = (root / "rex.log").read_text(encoding="utf-8", errors="replace")[-2000:]
             sys.exit(f"the scratch Rex server did not start:\n{printable(said, private_words())}")
         time.sleep(0.1)
-    return proc, server
+    return proc
 
 
 def block_of(rex: Rex, session: str, label: str) -> str:
@@ -508,11 +543,7 @@ def trim_hidden(frames: list[list], spans: list[tuple[float, float]]) -> list[li
     def seen(at: float) -> bool:
         return any(start <= at < stop for start, stop in spans)
 
-    opens = set()
-    for start, _ in spans:
-        before = [i for i, (at, _) in enumerate(frames) if at <= start]
-        if before:
-            opens.add(before[-1])
+    opens = opening(frames, [start for start, _ in spans])
     last = len(frames) - 1
     return from_zero([f for i, f in enumerate(frames) if seen(f[0]) or i in opens or i == last])
 
@@ -524,19 +555,59 @@ def from_zero(frames: list[list]) -> list[list]:
     return [[0.0, frames[0][1]], *frames[1:]] if frames else []
 
 
-def thin(frames: list[list], min_gap: float) -> list[list]:
+def opening(frames: list[list], starts: list[float]) -> set[int]:
+    """Which of `frames` a tab opens on when it comes to the front at each
+    of `starts`: the last one at or before it."""
+    before = ([i for i, (at, _) in enumerate(frames) if at <= start] for start in starts)
+    return {shown[-1] for shown in before if shown}
+
+
+def thin(frames: list[list], min_gap: float, starts: list[float]) -> list[list]:
     """`frames` without those shown less than `min_gap` seconds after the
-    last one kept; the final frame always stays."""
+    last one kept. The final frame always stays, and so does the one the
+    pane's tab opens on at each of `starts`."""
     out: list[list] = []
+    opens = opening(frames, starts)
+    replaceable = False
     for i, frame in enumerate(frames):
         last = i == len(frames) - 1
-        if not out or frame[0] - out[-1][0] >= min_gap:
+        if not out or i in opens or frame[0] - out[-1][0] >= min_gap:
             out.append(frame)
-        elif last and len(out) > 1:
+            replaceable = len(out) > 1 and i not in opens
+        elif last and replaceable:
             out[-1] = frame
         elif last:
             out.append(frame)
     return out
+
+
+def paced(
+    frames: dict[str, list[list]], switched: list[list], pace: dict, tab_of: dict[str, int]
+) -> tuple[dict[str, list[list]], list[list], float]:
+    """The recorded `frames` of each pane and the tab switches at the
+    seconds they play, by the scene's `pace`, and the scene's length.
+    `tab_of` is the tab each pane is in."""
+    played = pacer(
+        [at for kept in frames.values() for at, _ in kept] + [at for at, _ in switched],
+        float(pace["speed"]),
+        float(pace["maxGap"]),
+    )
+    switched = [[played(at), tab] for at, tab in switched]
+    min_gap = float(pace.get("minGap", 0))
+    frames = {
+        p: thin(retime(kept, played), min_gap, [at for at, tab in switched if tab == tab_of[p]])
+        for p, kept in frames.items()
+    }
+    last = max(kept[-1][0] for kept in frames.values() if kept)
+    return frames, switched, scene_end(last, switched, float(pace["maxGap"]))
+
+
+def scene_end(last: float, switched: list[list], hold: float) -> float:
+    """The scene's length: `last`, or `hold` seconds past the last tab
+    switch when that comes at `last` or later, so its tab is seen before
+    the scene loops."""
+    at = max((at for at, _ in switched), default=0.0)
+    return round(at + hold, 2) if switched and at >= last else last
 
 
 def sessions(rex: Rex) -> list[str]:
@@ -603,24 +674,38 @@ def stop_processes(root: Path) -> None:
         time.sleep(1)
 
 
-def prepare(root: Path, kitchn: str, plan: dict, name: str) -> tuple[subprocess.Popen, str]:
-    """Makes the scene's root and starts its Rex server. When any of it
-    fails the root is removed, so the next recording can start."""
-    root.mkdir(parents=True)
+def prepare(root: Path, kitchn: str, plan: dict, name: str, server: str) -> subprocess.Popen:
+    """Fills the scene's new root and starts its Rex server. The caller
+    cleans up, also when this fails half way."""
+    # kitchn runs from the root: briefs and hooks name this copy, not the
+    # build in someone's checkout. The agents run from its bin too, as
+    # links: ~/bin/codex, never a path in the recorder's home. So does rex,
+    # which kitchn runs and the scene's PATH does not otherwise reach.
+    programs = {a: p for a in ("rex", "codex", "claude") if (p := shutil.which(a))}
+    make_home(root, programs, recorders_codex_login())
+    shutil.copy2(kitchn, root / "bin" / "kitchn")
+    if needs_codex_login(plan, root):
+        sys.exit(f"{name}: the scene's Codex has no login in {root}/.codex: nothing recorded")
+    return start_server(root, server)
+
+
+def clean_up(root: Path, rex: Rex, proc: subprocess.Popen | None, name: str) -> None:
+    """Stops all the scene started and removes its root. `proc` is None when
+    the recording ended before its server was known to run; a server that
+    was still starting is then found by the root in its command line."""
     try:
-        # kitchn runs from the root: briefs and hooks name this copy, not the
-        # build in someone's checkout. The agents run from its bin too, as
-        # links: ~/bin/codex, never a path in the recorder's home. So does rex,
-        # which kitchn runs and the scene's PATH does not otherwise reach.
-        programs = {a: p for a in ("rex", "codex", "claude") if (p := shutil.which(a))}
-        make_home(root, programs, recorders_codex_login())
-        shutil.copy2(kitchn, root / "bin" / "kitchn")
-        if needs_codex_login(plan, root):
-            sys.exit(f"{name}: the scene's Codex has no login in {root}/.codex: nothing recorded")
-        return start_server(root)
-    except BaseException:
-        shutil.rmtree(root, ignore_errors=True)
-        raise
+        for label in sessions_or_none(rex):
+            rex.run("kill", label, check=False)
+        rex.run("server", "stop", check=False)
+        if proc is not None:
+            proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            proc.kill()
+    stop_processes(root)
+    if login_unlinked(root):
+        sys.exit(f"{name}: {unlinked_message(root, recorders_codex_login())}")
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def record(kitchn: str, name: str) -> Path:
@@ -631,12 +716,15 @@ def record(kitchn: str, name: str) -> Path:
     root = ROOT
     if root.exists():
         sys.exit(f"{root} exists: another recording runs, or one was stopped; remove it once none runs")
-    proc, server = prepare(root, kitchn, plan, name)
-    kitchn = str(root / "bin" / "kitchn")
-    repo = root / "acme-storefront"
+    server = f"unix://{root / 'rex.sock'}"
     rex = Rex(server)
     prompts = Prompts(rex, plan.get("prompts", []))
+    proc = None
+    root.mkdir(parents=True)
     try:
+        proc = prepare(root, kitchn, plan, name, server)
+        kitchn = str(root / "bin" / "kitchn")
+        repo = root / "acme-storefront"
         env = env_for(root, server)
         if "config" in plan:
             (root / "kr-home").mkdir()
@@ -756,6 +844,9 @@ def record(kitchn: str, name: str) -> Path:
         time.sleep(SETTLE)
         sample(seconds)
 
+        if empty := [pane for pane, kept in frames.items() if not kept]:
+            sys.exit(f"{name}: no screen of pane {', '.join(empty)} before it closed or the recording ended: nothing written")
+
         private = private_words()
         for pane, kept in frames.items():
             for at, text in kept:
@@ -765,14 +856,10 @@ def record(kitchn: str, name: str) -> Path:
 
         pace = plan.get("pace")
         if pace:
-            played = pacer(
-                [at for kept in frames.values() for at, _ in kept] + [at for at, _ in switched],
-                float(pace["speed"]),
-                float(pace["maxGap"]),
-            )
-            frames = {p: thin(retime(kept, played), float(pace.get("minGap", 0))) for p, kept in frames.items()}
-            switched = [[played(at), tab] for at, tab in switched]
-            seconds = max(kept[-1][0] for kept in frames.values() if kept)
+            tab_of = {p["pane"]: tab for tab, row in enumerate(views_of(spec)) for p in row}
+            frames, switched, seconds = paced(frames, switched, pace, tab_of)
+        else:
+            seconds = scene_end(seconds, switched, SETTLE)
 
         frames = {p: from_zero(kept) for p, kept in frames.items()}
         out = {k: spec[k] for k in SHOWN if k in spec}
@@ -788,26 +875,27 @@ def record(kitchn: str, name: str) -> Path:
             pane: {"cols": how["cols"], "rows": how["rows"], "frames": frames[pane]}
             for pane, how in panes.items()
         }
-        OUT.mkdir(parents=True, exist_ok=True)
-        path = OUT / f"{name}.json"
-        path.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        return path
     finally:
-        prompts.stop.set()
-        for label in sessions_or_none(rex):
-            rex.run("kill", label, check=False)
-        rex.run("server", "stop", check=False)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        stop_processes(root)
-        if login_unlinked(root):
-            sys.exit(
-                f"{name}: Codex replaced the login link in {root}/.codex with a file; "
-                f"{root} is kept: put that file back in place of your own auth.json, then remove {root}"
-            )
-        shutil.rmtree(root, ignore_errors=True)
+        with stops_held():
+            prompts.stop.set()
+            clean_up(root, rex, proc, name)
+    # Only now: a recording that failed or was stopped, also while its
+    # processes were stopped, leaves the scene as it was.
+    OUT.mkdir(parents=True, exist_ok=True)
+    path = OUT / f"{name}.json"
+    write_scene(path, json.dumps(out, ensure_ascii=False, indent=1) + "\n")
+    return path
+
+
+def write_scene(path: Path, text: str) -> None:
+    """Puts `text` at `path` in one step: a stop or a full disk half way
+    leaves the scene that was there."""
+    staged = path.with_name(f".{path.name}.new")
+    try:
+        staged.write_text(text, encoding="utf-8")
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def sessions_or_none(rex: Rex) -> list[str]:
@@ -827,7 +915,7 @@ def main() -> None:
         sys.exit("rex is not on PATH")
     # Stopped (kitchn job stop sends TERM), a recording still stops its
     # server and agents and removes its root.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped: nothing written"))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped: an unfinished recording writes nothing"))
     for name in sys.argv[2:]:
         if not (HERE / f"{name}.json").is_file():
             known = sorted(p.stem for p in HERE.glob("*.json"))

@@ -6,8 +6,6 @@
 //! sweep closes one left behind by a cook's pane that is gone (its tab
 //! closed by hand).
 
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use kitchn_core::{
     ActivityKind, BlockId, Home, HouseLock, Launch, Place, RexCli, Role, SplitDirection, TaskMeta,
@@ -20,10 +18,6 @@ const JOBS_BLOCK: &str = "jobs_block";
 
 /// The share of the tab the jobs pane takes, in percent.
 const SHARE: u8 = 35;
-
-/// How long the cook's new pane is given to be laid out: a pane split
-/// before that is split evenly.
-const LAID_OUT_WAIT: Duration = Duration::from_secs(5);
 
 /// The jobs pane `meta` records, if any.
 fn recorded(meta: &TaskMeta) -> Result<Option<BlockId>> {
@@ -70,7 +64,6 @@ fn try_open(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<()> {
     let (Some(cook), Some(window)) = (&meta.block, &meta.window) else {
         return Ok(());
     };
-    rex.wait_laid_out(cook, LAID_OUT_WAIT)?;
     let lock = home.lock()?;
     let now = home.load(&meta.id)?;
     let here = now.block.as_ref() == Some(cook) && now.is_open();
@@ -189,9 +182,6 @@ mod tests {
     use crate::test_rex;
     use std::path::Path;
 
-    const SIZE: &str =
-        r#"  *size) echo '{"rows":40,"cols":120,"desired":[{"rows":40}]}'; exit 0 ;;"#;
-
     fn cook(home: &Home, extra: &serde_json::Value) -> TaskMeta {
         let mut meta = serde_json::json!({
             "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/src/shop",
@@ -223,9 +213,7 @@ mod tests {
         let home = Home::new(tmp.path().join("kr"));
         let rex = test_rex::script(
             tmp.path(),
-            &format!(
-                "{SIZE}\n  'block inspect'*) exit 0 ;;\n  split*) echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  'block ls'*) echo '{{\"blocks\":[]}}'; exit 0 ;;\n  'block close'*) exit 0 ;;"
-            ),
+            "  'block inspect'*) exit 0 ;;\n  split*) echo '{\"block_ids\":[\"block:3\"]}'; exit 0 ;;\n  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;\n  'block close'*) exit 0 ;;",
         );
         let meta = cook(
             &home,
@@ -252,6 +240,8 @@ mod tests {
         );
         assert!(line_of(tmp.path(), "block close -s block:2") < line_of(tmp.path(), "split"));
         assert_eq!(jobs_block(&home, &meta).as_deref(), Some("block:3"));
+        // A cook's tab opens in the background, where no pane is sized.
+        assert!(!calls.contains(" size"), "{calls}");
     }
 
     #[test]
@@ -260,9 +250,7 @@ mod tests {
         let home = Home::new(tmp.path().join("kr"));
         let rex = test_rex::script(
             tmp.path(),
-            &format!(
-                "{SIZE}\n  'block inspect'*) exit 0 ;;\n  'block ls'*) echo '{{\"blocks\":[]}}'; exit 0 ;;"
-            ),
+            "  'block inspect'*) exit 0 ;;\n  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;",
         );
         let meta = cook(&home, &serde_json::json!({}));
         open(&home, &rex, &meta);
@@ -285,7 +273,7 @@ mod tests {
         ] {
             let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
             let home = Home::new(tmp.path().join("kr"));
-            let rex = test_rex::script(tmp.path(), SIZE);
+            let rex = test_rex::script(tmp.path(), "");
             let before = cook(&home, &serde_json::json!({}));
             cook(&home, &changed);
             open(&home, &rex, &before);
@@ -294,10 +282,7 @@ mod tests {
         // Its own pane gone, as a pause leaves it: none, and no failure.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("kr"));
-        let rex = test_rex::script(
-            tmp.path(),
-            &format!("{SIZE}\n  'block inspect'*) exit 3 ;;"),
-        );
+        let rex = test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
         let meta = cook(&home, &serde_json::json!({}));
         open(&home, &rex, &meta);
         assert_eq!(line_of(tmp.path(), "split"), None);

@@ -265,12 +265,16 @@ fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
     k.agents(&json!([{"when": TASK, "do": [
         {"status": "working"},
         {"stop": "Reading the shop first."},
+        {"await": "looked-at"},
         {"commit": "basket.txt"},
         {"report": "done"},
         {"await": "renamed"},
         {"stop": "Done."},
     ]}]));
     let (id, _, wt) = k.cook(TASK);
+    // The first turn's look ends before there is work to find ready.
+    results(&k, &id, 1);
+    signal(&k, "looked-at");
     let head = reported(&k, &wt);
     // The project's identity is another than the commit's.
     let repo = k.repo.clone();

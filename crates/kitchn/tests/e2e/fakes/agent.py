@@ -462,8 +462,10 @@ def main():
         subprocess.Popen([os.path.join(HERE, "rex"), "fake-serve"], cwd=HERE,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
-    # Idle until its pane closes, as a process named like the agent.
-    os.execv(shutil.which("sleep"), [NAME, "86400"])
+    # Idle until its pane closes, as a process named like the agent. By its
+    # path: macOS hides the environment of its own programs, and the clean-up
+    # finds the kitchen's processes by its folder.
+    os.execv(shutil.which("sleep"), [os.path.join(HERE, NAME), "86400"])
 
 
 def ended(code):

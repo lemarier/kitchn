@@ -17,6 +17,7 @@ const REX: &str = include_str!("fakes/rex.py");
 const AGENT: &str = include_str!("fakes/agent.py");
 const GH: &str = include_str!("fakes/gh.py");
 const BOARD: &str = include_str!("fakes/board.py");
+const GUARD: &str = include_str!("fakes/guard.py");
 
 /// The project every scenario works on (the checkout's folder name).
 pub const PROJECT: &str = "shop";
@@ -216,7 +217,7 @@ pub fn processes_of(root: &Path) -> Vec<Process> {
 /// watch.pid is not enough to find the watcher by: it names nothing until
 /// the watcher claims it, and a kitchn still running in the background may
 /// start one later.
-fn kill_processes_of(root: &Path) -> bool {
+pub fn kill_processes_of(root: &Path) -> bool {
     let own = i64::from(std::process::id());
     let mut clear = 0;
     let root = root.display().to_string();
@@ -243,6 +244,43 @@ fn kill_processes_of(root: &Path) -> bool {
         (clear == 2).then_some(())
     })
     .is_some()
+}
+
+/// Starts, once, the process that ends what this one leaves running should
+/// it be killed (`fakes/guard.py`); it waits in the background once this
+/// returns.
+///
+/// It learns that this process is gone by the end of a FIFO that this one
+/// holds open until then. A file is opened closed-on-exec in one step, so no
+/// child started meanwhile on another thread inherits it; a pipe is not on
+/// macOS.
+fn guard() {
+    static HELD: OnceLock<fs::File> = OnceLock::new();
+    HELD.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let fifo = dir.path().join("tests-run");
+        let made = Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo failed");
+        // Read too: opening it to write only would wait for a reader.
+        let held = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let started = Command::new(which("python3"))
+            .args(["-c", GUARD])
+            .arg(&fifo)
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        assert!(
+            started.is_ok_and(|s| s.success()),
+            "the guard did not start"
+        );
+        held
+    });
 }
 
 /// A scratch kitchen; dropping it stops every process it started, its panes
@@ -371,7 +409,7 @@ pub fn wait_for<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
 
 /// Polls `check` until it gives a value, for up to [`patience`]; `None`
 /// past it.
-fn poll<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
+pub fn poll<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let start = Instant::now();
     let mut bound = Bound::default();
     let mut pause = Duration::from_millis(1);
@@ -459,7 +497,12 @@ impl Kitchen {
 
     fn build(github: bool) -> Self {
         let slot = Slot::take();
-        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        guard();
+        // The guard knows a kitchen's programs by this name.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("e2e-{}-", std::process::id()))
+            .tempdir()
+            .unwrap_or_else(|e| unreachable!("{e}"));
         // Resolved: macOS's /var is a link, and kitchn compares real paths.
         let root = fs::canonicalize(dir.path()).unwrap_or_else(|e| unreachable!("{e}"));
         for d in ["home", "kr", "fakes", "src"] {

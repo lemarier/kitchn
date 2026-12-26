@@ -234,11 +234,25 @@ pub fn wait_with<T>(
     let mut pause = FIRST_PAUSE;
     let mut closed = false;
     loop {
+        // Read before the looks below, so that the last of them comes after
+        // the deadline: what ended or closed by then counts, even when this
+        // is the first look.
+        let left = deadline.saturating_duration_since(Instant::now());
+        while !closed {
+            match rx.try_recv() {
+                Ok(read) => got(read),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    // The child ends right after its output.
+                    pause = FIRST_PAUSE;
+                }
+            }
+        }
         let status = child.try_wait()?;
         if closed && status.is_some() {
             return Ok(status);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(None);
         }
@@ -250,11 +264,8 @@ pub fn wait_with<T>(
         }
         match rx.recv_timeout(now) {
             Ok(read) => got(read),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                closed = true;
-                pause = FIRST_PAUSE;
-            }
+            // The next look notices a disconnect.
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
         }
     }
 }
@@ -398,6 +409,64 @@ mod tests {
         .map(|e| e.kind());
         assert_eq!(err, Some(io::ErrorKind::TimedOut));
         assert!(!alive(&read_pid(&pid)), "it runs on");
+    }
+
+    /// `script` run by a shell, and what reads its output to the end.
+    fn started(script: &str) -> (Child, thread::JoinHandle<Vec<u8>>) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let pipe = child.stdout.take();
+        let read = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                p.read_to_end(&mut buf)
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+            }
+            buf
+        });
+        (child, read)
+    }
+
+    #[test]
+    fn an_ended_child_first_looked_at_past_the_deadline_gives_its_status() {
+        let (mut child, read) = started("exit 3");
+        assert!(read.join().is_ok());
+        child.wait().unwrap_or_else(|e| unreachable!("{e}"));
+        let status = wait_until(&mut child, Instant::now()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
+    }
+
+    #[test]
+    fn output_delivered_before_a_past_deadline_is_taken_with_the_status() {
+        let (mut child, read) = started("echo out; exit 3");
+        let out = read.join().unwrap_or_else(|_| unreachable!("panicked"));
+        child.wait().unwrap_or_else(|e| unreachable!("{e}"));
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(out).is_ok());
+        let mut got = Vec::new();
+        let mut look = |rx: &mpsc::Receiver<Vec<u8>>| {
+            wait_with(&mut child, rx, Instant::now(), |b| got.extend(b))
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .and_then(|s| s.code())
+        };
+        // Ended, but something still holds its output open.
+        assert_eq!(look(&rx), None);
+        drop(tx);
+        assert_eq!(look(&rx), Some(3));
+        assert_eq!(got, b"out\n");
+    }
+
+    #[test]
+    fn a_child_that_runs_past_the_deadline_gives_no_status() {
+        let (mut child, read) = started("exec sleep 30");
+        let status = wait_until(&mut child, Instant::now());
+        child.kill().unwrap_or_else(|e| unreachable!("{e}"));
+        child.wait().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(read.join().is_ok());
+        assert!(matches!(status, Ok(None)), "{status:?}");
     }
 
     #[test]

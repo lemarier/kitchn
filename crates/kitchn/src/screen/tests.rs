@@ -445,6 +445,110 @@ fn a_draft_edited_or_unreadable_after_the_enter_is_not_a_delivery() {
     assert_eq!(e.downcast_ref::<NotSent>(), Some(&NotSent::Unseen), "{e:#}");
 }
 
+/// [`PROMPT`] with a draft of `rows` rows between its rules, and the
+/// draft's text.
+fn long_draft(rows: usize) -> (String, String) {
+    let words: Vec<String> = (0..rows).map(|n| format!("word{n}")).collect();
+    let screen = PROMPT.replace("❯\u{a0}", &format!("❯\u{a0}{}", words.join("\n  ")));
+    assert_ne!(screen, PROMPT);
+    (screen, words.join(" "))
+}
+
+/// The rows of [`PROMPT`] from its bottom rule down.
+const UNDER: usize = 3;
+
+#[test]
+fn a_draft_between_rules_however_long_is_never_sent_nor_typed_into() {
+    for (rows, end) in [
+        (BOX_LINES, NotSent::Held { enters: ENTERS }),
+        (BOX_LINES + 1, NotSent::Held { enters: ENTERS }),
+        // Its top rule in the first row read; above it; its mark above too.
+        (LINES - UNDER - 1, NotSent::Held { enters: ENTERS }),
+        (LINES - UNDER, NotSent::Held { enters: ENTERS }),
+        (LINES - UNDER + 1, NotSent::Changed),
+    ] {
+        let (draft, text) = long_draft(rows);
+        let tmp = ok(tempfile::tempdir());
+        let home = house(tmp.path());
+        let d = tmp.path().display().to_string();
+        ok(std::fs::write(tmp.path().join("draft"), draft));
+        let keys = format!("  'send -s'*) cp '{d}/draft' '{d}/screen'; exit 0 ;;");
+        let rex = rex(tmp.path(), PROMPT, &keys);
+        let Err(e) = type_line(&home, &rex, &block(), &text) else {
+            unreachable!("{rows} rows: still in the prompt");
+        };
+        assert_eq!(e.downcast_ref::<NotSent>(), Some(&end), "{rows}: {e:#}");
+        // As a draft the owner left there: nothing is typed into it, and
+        // plain text settles it in one look.
+        let before = sent(tmp.path());
+        let looks = || {
+            crate::test_rex::calls(tmp.path())
+                .matches("capture")
+                .count()
+        };
+        let looked = looks();
+        assert_eq!(
+            ok(type_line(&home, &rex, &block(), "next")),
+            Typed::Busy(Busy::Draft),
+            "{rows}"
+        );
+        assert_eq!(sent(tmp.path()), before, "{rows}");
+        assert_eq!(looks(), looked + 1, "{rows}");
+    }
+}
+
+#[test]
+fn a_long_box_with_only_blank_rows_is_not_empty() {
+    // Its mark read, and above the rows read.
+    for rows in [BOX_LINES + 1, LINES] {
+        let blank = PROMPT.replace("❯\u{a0}", &format!("❯\u{a0}{}", "\n".repeat(rows - 1)));
+        let last: Vec<&str> = blank.lines().collect();
+        let read = last[last.len().saturating_sub(LINES)..].join("\n");
+        assert_eq!(classify(&read), Showing::Draft(String::new()), "{rows}");
+    }
+}
+
+#[test]
+fn much_output_around_rules_is_no_prompt() {
+    let rule = "─".repeat(80);
+    let status = "  Est. usage: $0.01";
+    let indented = "  text\n".repeat(LINES);
+    let flush = "text\n".repeat(BOX_LINES);
+    let cut = |above: &str, below: &str| {
+        let screen = format!("{above}{rule}\n{below}");
+        let rows: Vec<&str> = screen.lines().collect();
+        rows[rows.len().saturating_sub(LINES)..].join("\n")
+    };
+    for screen in [
+        // Between two rules: no mark, or a shell's with its output under it.
+        format!("{rule}\n{indented}{rule}\n{status}"),
+        format!("{rule}\n❯ npm test\n{flush}{rule}\n{status}"),
+        // Over one: marked by the agent, or fewer rows than are read.
+        cut(&format!("{indented}⏺ Done.\n  text\n"), status),
+        cut(&"  text\n".repeat(LINES - 3), status),
+        // Something at the pane's edge below it: another prompt, or output.
+        cut(
+            &indented,
+            "\n› Ask Codex to do anything\n\n  GPT-6-Sol high",
+        ),
+        cut(&indented, "• Done."),
+    ] {
+        assert_eq!(classify(&screen), Showing::Unknown, "{screen}");
+    }
+    // A dialog's keys under it: the dialog.
+    let asked = cut(&indented, "  Enter to confirm · Esc to cancel");
+    assert!(matches!(classify(&asked), Showing::Dialog(_)), "{asked}");
+}
+
+#[test]
+fn a_shaded_prompt_under_long_output_and_a_rule_is_still_free() {
+    // Read with its styles, which plain text does not settle.
+    let tmp = ok(tempfile::tempdir());
+    let above = format!("{}{}\n", "  text\n".repeat(LINES), "─".repeat(80));
+    let rex = shaded::idle_under(tmp.path(), &above);
+    assert_eq!(ok(showing(&rex, &block())), Some(Showing::Prompt));
+}
+
 #[test]
 fn a_pane_that_closes_after_its_enter_is_not_a_delivery() {
     let tmp = ok(tempfile::tempdir());

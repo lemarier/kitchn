@@ -63,6 +63,12 @@ fn shows(dir: &Path, vt: &str, keys: &str) -> RexCli {
     )
 }
 
+/// A fake `rex` that shows an empty shaded prompt under `above`.
+pub(super) fn idle_under(dir: &Path, above: &str) -> RexCli {
+    let prompt = band(BAND, &["", EMPTY, ""]);
+    shows(dir, &format!("{above}{prompt}{STATUS}\n"), "")
+}
+
 /// The shell command that puts the screen `name` on the fake pane.
 fn show(dir: &Path, name: &str) -> String {
     let d = dir.display();

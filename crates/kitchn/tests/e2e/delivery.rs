@@ -133,6 +133,13 @@ fn an_answer_and_an_order_reach_a_cook_whose_prompt_is_shaded() {
     k.start();
     k.agents(&json!([{"when": TASK, "shaded": true, "do": [asks_cents()]}]));
     let (id, block, _) = k.cook_with(&["--agent", "codex"], TASK);
+    // Idle is reported last, once Q1 was asked and the prompt drawn again
+    // under it: before that, an answer would come too early.
+    wait_for("the cook to wait for its answer at its prompt", || {
+        let asked = k.questions(&id).len() == 1;
+        let status = k.kitchn(&["status", &id]).ok("kitchn status").stdout;
+        (asked && status.contains("blocked:question")).then_some(())
+    });
     shows(&k, &block, "48;2;65;69;76");
 
     let answered = k

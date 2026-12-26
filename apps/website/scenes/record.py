@@ -34,7 +34,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "src" / "data" / "scenes"
 # What the scene file may say about how it is shown; copied to the output.
-SHOWN = ("frame", "title", "tabs", "activeTab", "layout", "caption", "alt", "touches")
+SHOWN = ("frame", "scheme", "title", "tabs", "activeTab", "layout", "caption", "alt", "touches")
 # Typed text goes in this many characters a write: each write is a rex
 # call, slow enough that the chunks read as typing.
 TYPE_CHUNK = 3
@@ -262,6 +262,8 @@ def problems(spec: dict) -> list[str]:
     found = []
     if spec.get("frame") not in ("window", "phone"):
         found.append("frame must be window or phone")
+    if spec.get("scheme", "dark") != "dark":
+        found.append("scheme is dark, or left out to follow the reader's")
     plan = spec.get("record", {})
     panes = plan.get("panes", {})
     if not panes:

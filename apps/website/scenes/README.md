@@ -58,6 +58,10 @@ Write `scenes/<name>.json`, record it, and place it on the page with
 ```
 
 - `frame`: `window` (title bar, tabs, panes side by side) or `phone`.
+- `scheme`: `dark` keeps the scene dark for every reader. Leave it out and
+  the scene follows the reader's light or dark. Codex needs it: it paints its
+  bands for the dark terminal it was recorded in, and light mode's dark text
+  cannot be read on them.
 - `layout.row`: the panes left to right; each is as wide as its columns.
 - `type` is typed a few characters at a time; `keys` is sent at once (arrows,
   Tab, Enter, Esc).

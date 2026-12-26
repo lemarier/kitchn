@@ -35,14 +35,19 @@ function draw(term: Terminal, screen: string): void {
  * Mounts `rec` in `host`, scaled to fill its width, and plays it in a loop
  * (only its last frame when the reader prefers reduced motion). The loop
  * lasts the scene's `seconds`, so every pane of a scene starts again
- * together. Returns false when no WebGL context is available: the poster
+ * together. A `scheme` keeps its colours whatever the reader's. Returns false when no WebGL context is available: the poster
  * stays.
  */
 export function play(
   host: HTMLElement,
   rec: Recording,
-  { seconds = 0, fontSize = 14 }: { seconds?: number; fontSize?: number } = {},
+  {
+    seconds = 0,
+    fontSize = 14,
+    scheme,
+  }: { seconds?: number; fontSize?: number; scheme?: "dark" | undefined } = {},
 ): boolean {
+  const theme = () => themes[scheme ?? (dark.matches ? "dark" : "light")];
   const term = new Terminal({
     cols: rec.cols,
     rows: rec.rows,
@@ -55,7 +60,7 @@ export function play(
     cursorInactiveStyle: "none",
     scrollback: 0,
     allowTransparency: false,
-    theme: themes[dark.matches ? "dark" : "light"],
+    theme: theme(),
   });
   const holder = document.createElement("div");
   holder.className = "term-live";
@@ -81,7 +86,7 @@ export function play(
   };
   new ResizeObserver(fit).observe(host);
   dark.addEventListener("change", () => {
-    term.options.theme = themes[dark.matches ? "dark" : "light"];
+    term.options.theme = theme();
   });
 
   const frames = rec.frames;

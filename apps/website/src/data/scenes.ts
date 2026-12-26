@@ -6,6 +6,8 @@ import type { Recording } from "../scripts/terminal";
 export type SceneData = {
   name: string;
   frame: "window" | "phone";
+  /** Set when the scene stays dark for every reader. */
+  scheme?: "dark";
   title: string;
   tabs?: string[];
   /** The tab in front before the scene plays (and, by tabs, its view). */

@@ -36,8 +36,8 @@ const posters = import.meta.glob<{ default: ImageMetadata }>("../assets/scenes/*
 async function poster(pane: string, cols: number, totalCols: number) {
   const file = (scheme: string) =>
     posters[`../assets/scenes/${name}-${pane}-${scheme}.png`]?.default;
-  const light = file("light");
-  const dark = file("dark") ?? light;
+  const dark = file("dark") ?? file("light");
+  const light = file("light") ?? dark;
   if (!light || !dark) return undefined;
   const drawn = Math.round((width * cols) / totalCols);
   const set = async (src: ImageMetadata) => {
@@ -72,9 +72,10 @@ const drawn = await Promise.all(
 ---
 
 <figure
-  class:list={["scene", "not-content", `scene-${data.frame}`, className]}
+  class:list={["scene", "not-content", `scene-${data.frame}`, { "scene-dark": data.scheme === "dark" }, className]}
   data-scene-url={url}
   data-seconds={data.seconds}
+  data-scheme={data.scheme}
   data-switches={tabbed && data.switches ? JSON.stringify(data.switches) : undefined}
   role="img"
   aria-label={data.alt}
@@ -206,9 +207,10 @@ const drawn = await Promise.all(
       fetch(url).then((r) => r.json() as Promise<Scene>),
     ]);
     const seconds = Number(figure.dataset.seconds) || 0;
+    const scheme = figure.dataset.scheme === "dark" ? "dark" : undefined;
     for (const host of figure.querySelectorAll<HTMLElement>("[data-pane]")) {
       const rec = scene.panes[host.dataset.pane ?? ""];
-      if (rec && play(host, rec, { seconds })) taps(host);
+      if (rec && play(host, rec, { seconds, scheme })) taps(host);
     }
     if (figure.dataset.switches) {
       switches(figure, JSON.parse(figure.dataset.switches) as [number, number][]);
@@ -325,6 +327,17 @@ const drawn = await Promise.all(
   }
 }
 
+/* Dark for every reader: a scene whose agent painted for a dark terminal. */
+.scene-dark {
+  --term-bg: #1c1a17;
+  --chrome: #2a2622;
+  --chrome-ink: #a39b91;
+}
+
+.scene-dark .win-tab.active {
+  color: #f4eee4;
+}
+
 .scene-window {
   border-radius: 0.7rem;
   border: 1px solid color-mix(in srgb, var(--ink, var(--sl-color-white, #1d1b18)) 14%, transparent);
@@ -377,9 +390,11 @@ const drawn = await Promise.all(
 }
 
 /* A scene's views, one per tab, stacked in one place: the window keeps its
-   size as they switch. */
+   size as they switch. The column stays the window's width: a live
+   terminal's own width would stretch it. */
 .scene-views {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .scene-body {
@@ -387,7 +402,6 @@ const drawn = await Promise.all(
   display: flex;
   align-items: flex-start;
   gap: 1px;
-  background: color-mix(in srgb, var(--chrome-ink) 30%, var(--term-bg));
 }
 
 .scene-body.is-behind {
@@ -401,6 +415,12 @@ const drawn = await Promise.all(
   background: var(--term-bg);
   /* Breathing room inside the frame, as a terminal's own padding. */
   border: 0.6rem solid var(--term-bg);
+}
+
+/* The line between panes. The view itself has no colour of its own, as panes
+   of different widths round to heights a few pixels apart. */
+.pane + .pane {
+  box-shadow: -1px 0 0 color-mix(in srgb, var(--chrome-ink) 30%, var(--term-bg));
 }
 
 /* A fingertip on a phone's screen, as a screen recording shows touches. */

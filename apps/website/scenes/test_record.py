@@ -97,6 +97,10 @@ class Problems(unittest.TestCase):
     def test_refuses_an_unknown_frame(self):
         self.assertIn("frame must be window or phone", problems(scene(frame="tablet")))
 
+    def test_a_scene_may_stay_dark_but_names_no_other_scheme(self):
+        self.assertEqual(problems(scene(scheme="dark")), [])
+        self.assertEqual(problems(scene(scheme="light")), ["scheme is dark, or left out to follow the reader's"])
+
     def test_refuses_a_layout_that_names_an_unrecorded_pane(self):
         found = problems(scene(layout={"row": [{"pane": "board"}, {"pane": "cook"}]}))
         self.assertIn("layout names cook, which is not recorded", found)

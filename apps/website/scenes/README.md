@@ -116,8 +116,9 @@ are linked into its `bin`, and the scene's `.codex/auth.json` is a link to your
 Codex login (`$CODEX_HOME` or `~/.codex`): the one thing taken from it, never
 copied, so a token refresh reaches your own file. With no login there, a scene
 with Codex stations stops before it starts, recording nothing. Should Codex
-put a file of its own in place of the link, the recorder keeps the root and
-says so: that file may hold your only current login.
+put a file of its own in place of the link, the recorder writes no scene,
+keeps the root and says so: that file may hold your only current login, or be
+older than your own if you signed in again since. The message says how to tell.
 Rex still puts its own install folder on each block's `PATH`.
 
 The fields they use:

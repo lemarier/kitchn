@@ -24,6 +24,7 @@ import contextlib
 import json
 import re
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -175,6 +176,21 @@ def login_unlinked(root: Path) -> bool:
     with the root."""
     auth = root / ".codex" / "auth.json"
     return auth.exists() and not auth.is_symlink()
+
+
+def unlinked_message(root: Path, own: Path) -> str:
+    """What to do with the login file Codex left in `root`, when the
+    recorder's `own` may have been renewed since by another sign-in."""
+    left = root / ".codex" / "auth.json"
+    listed = shlex.join(["ls", "-lLt", str(left), str(own)])
+    return (
+        f"Codex replaced the login link {left} with a file: nothing written, and {root} is kept. "
+        f"Either that file or your own {own} may be your current login. "
+        f"See which is newer, listed first by: {listed}\n"
+        f"If yours is missing, put {left} in its place. "
+        f"If {left} is newer, keep a copy of yours first, then put {left} in its place. "
+        f"If yours is newer, you signed in again since: leave it as it is. Then remove {root}."
+    )
 
 
 def needs_codex_login(plan: dict, root: Path) -> bool:
@@ -688,10 +704,7 @@ def clean_up(root: Path, rex: Rex, proc: subprocess.Popen | None, name: str) -> 
             proc.kill()
     stop_processes(root)
     if login_unlinked(root):
-        sys.exit(
-            f"{name}: Codex replaced the login link in {root}/.codex with a file; "
-            f"{root} is kept: put that file back in place of your own auth.json, then remove {root}"
-        )
+        sys.exit(f"{name}: {unlinked_message(root, recorders_codex_login())}")
     shutil.rmtree(root, ignore_errors=True)
 
 

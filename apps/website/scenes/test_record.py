@@ -39,6 +39,7 @@ from record import (
     stops_held,
     thin,
     trim_hidden,
+    unlinked_message,
     write_scene,
 )
 
@@ -237,6 +238,23 @@ class MakeHome(unittest.TestCase):
         make_home(self.root, {})
         (self.root / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
         self.assertTrue(login_unlinked(self.root))
+
+    def test_the_login_message_tells_which_file_is_newer(self):
+        root, own = self.root / "scene root", self.root / "own" / "auth.json"
+        left = root / ".codex" / "auth.json"
+        for path in (left, own):
+            path.parent.mkdir(parents=True)
+            path.write_text("{}", encoding="utf-8")
+        said = unlinked_message(root, own)
+        command = said.split("listed first by: ")[1].splitlines()[0]
+        for newer, older in ((left, own), (own, left)):
+            os.utime(older, (1_000_000, 1_000_000))
+            os.utime(newer, (2_000_000, 2_000_000))
+            listed = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
+            self.assertTrue(listed.splitlines()[0].endswith(str(newer)), listed)
+        self.assertIn(f"If yours is missing, put {left} in its place.", said)
+        self.assertIn(f"If {left} is newer, keep a copy of yours first, then", said)
+        self.assertIn("If yours is newer, you signed in again since: leave it as it is.", said)
 
     def test_agents_work_in_their_workspace_without_asking(self):
         text = codex_config(Path("/tmp/ks-test"))
@@ -612,6 +630,7 @@ class Recording(unittest.TestCase):
         done = self.record(screen="ready", on={"new": "replace login"})
         self.assertEqual(done.returncode, 1)
         self.assertIn("Codex replaced the login link", done.stderr)
+        self.assertIn(f"your own {self.login} may be", done.stderr)
         self.assert_nothing_left()
         self.assertTrue((self.root / ".codex" / "auth.json").is_file())
 

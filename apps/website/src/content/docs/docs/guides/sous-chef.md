@@ -152,9 +152,10 @@ instead.
 ## Send it out
 
 When the work is ready, the sous-chef asks you on the board, one action per
-question: push the branch, then open the pull request. For a push or a pull
-request, the board shows the commits and files that would go out. A yes covers
-that action only.
+question. On GitHub, one yes to `kitchn pr open` covers the pull request and
+the push of its branch; a later commit goes out with `kitchn push`, with a new
+yes. The board shows the commits and the text that would go out, and a yes
+covers exactly those.
 
 Before asking to push, the sous-chef checks that the commits are Conventional
 Commits and has the cook reword unpushed ones that are not. If you open a pull
@@ -176,7 +177,8 @@ nothing it reads can move:
   writes the plan and has it inspected. `kitchn plan issues <task> --create`
   creates its issues and a tracking issue, only after you approve.
 - `kitchn issue draft "<title>"` opens a tab that drafts an issue with you;
-  `kitchn issue new` creates one you approved.
+  `kitchn issue new` creates one at once from your terminal, and from the
+  sous-chef once you approved it.
 
 On GitHub, `kitchn next` (and the board's Issues view) ranks open issues:
 ready ones first, then those that can stack on an unmerged branch, and why the

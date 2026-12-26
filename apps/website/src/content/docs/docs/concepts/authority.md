@@ -21,6 +21,13 @@ You can answer on the board's Questions view or in the sous-chef's tab;
 either way the answer is recorded, and a question is answered once. See
 [Questions](/docs/guides/questions/).
 
+On GitHub, `kitchn push`, `kitchn pr open`, `kitchn comment` and the
+sous-chef's `kitchn issue new` ask with their own `--ask`. Your yes is then
+tied to that exact change: the project, account, repository, task, branch,
+commit and text. kitchn refuses anything else, uses it once, and says so when
+it cannot tell whether the change went out. See
+[`kitchn push`](/docs/reference/cli/#kitchn-push).
+
 ## What each station may do
 
 | Station | On its own | Only with your yes | Never |

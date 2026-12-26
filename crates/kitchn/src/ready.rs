@@ -433,12 +433,12 @@ impl fmt::Display for Pull {
             return match below.last() {
                 Some(top) => write!(
                     f,
-                    "It is stacked on #{top}: push {branch}, open its pull request with --base {base}, then gh stack link {} {branch}",
+                    "It is stacked on #{top}: open the pull request of {branch} with kitchn pr open --base {base}, then gh stack link {} {branch}",
                     numbers.join(" ")
                 ),
                 None => write!(
                     f,
-                    "It is stacked on {base}, which has no open pull request kitchn knows: open that one first, then this one with --base {base}, and gh stack link {base} {branch}"
+                    "It is stacked on {base}, which has no open pull request kitchn knows: open that one first, then this one with kitchn pr open --base {base}, and gh stack link {base} {branch}"
                 ),
             };
         }
@@ -1705,11 +1705,11 @@ mod tests {
         };
         assert_eq!(
             on(&[5, 7]),
-            "It is stacked on #7: push dana/upper, open its pull request with --base dana/lower, then gh stack link 5 7 dana/upper"
+            "It is stacked on #7: open the pull request of dana/upper with kitchn pr open --base dana/lower, then gh stack link 5 7 dana/upper"
         );
         assert_eq!(
             on(&[]),
-            "It is stacked on dana/lower, which has no open pull request kitchn knows: open that one first, then this one with --base dana/lower, and gh stack link dana/lower dana/upper"
+            "It is stacked on dana/lower, which has no open pull request kitchn knows: open that one first, then this one with kitchn pr open --base dana/lower, and gh stack link dana/lower dana/upper"
         );
     }
 

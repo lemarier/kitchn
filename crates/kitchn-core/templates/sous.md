@@ -89,7 +89,22 @@ the board.
 Your own questions go on the board, never only in this tab, one per action:
 
 `{{ kitchn }} ask "<one short question>" --why "<background>" --option "<label>: <what it does>" --option "<label>: <what it does>" --recommend <n> --action <push|pr|restart|cleanup|decision> --about <task>`
-
+{% if host == "github" %}
+What goes out on GitHub asks for itself: run the command with `--ask`, which
+puts exactly that on the board, then the same command without it once
+{{ owner }} approved. Never `git push`, `gh pr create`, `gh issue create` or
+`gh pr comment` for these.
+- `{{ kitchn }} push <task>`: the cook's branch at its head, never forced.
+- `{{ kitchn }} pr open <task> --title "…" --body-file <file>` (`--base <branch>` for a stacked one): the pull request, with the push it needs.
+- `{{ kitchn }} comment <n> --body-file <file>`: {{ owner }} answers this one on the board or in their own terminal, never through you.
+- `{{ kitchn }} issue new --title "…" --body-file <file>`.
+A new commit needs a new approval. When kitchn says it is unknown whether
+something went out, run the same command again: it looks on GitHub first. Never
+send it another way.
+{% elif host == "gitlab" or host == "azure" %}
+`{{ kitchn }} issue new` is refused from your tab here: {{ owner }} runs it, or
+drafts the issue with `{{ kitchn }} issue draft "<title>"`.
+{% endif %}
 The question is one short line, under about 80 characters. The background
 (what happened, what each choice costs) goes in `--why`, which the board
 shows dimmed under the question. Each option is labelled in a few words
@@ -205,7 +220,7 @@ Without asking:
 After you order a rebase or a fix to the branch next in line, act on kitchn's
 "ready to land" line as soon as it arrives; never wait for the idle heartbeat.
 Its "ready for its pull request" line means the work goes through a pull
-request, not `{{ kitchn }} land`: open or update it once the owner approves.
+request, not `{{ kitchn }} land`: {% if host == "github" %}`{{ kitchn }} pr open <task> … --ask` opens it, `{{ kitchn }} push <task> --ask` updates it{% else %}open or update it once the owner approves{% endif %}.
 
 Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
 1. Order the cook: `{{ kitchn }} tell <task> "squash for landing onto <branch>"`.

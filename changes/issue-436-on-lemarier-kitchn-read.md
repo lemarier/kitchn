@@ -17,3 +17,5 @@
   a pull request with its review threads, through the project's GitHub account:
   agents need no login to read them. What people wrote is quoted and marked as
   data.
+- Sous-chefs and cooks are told to use these commands on GitHub instead of
+  their own `gh` and `git push`.

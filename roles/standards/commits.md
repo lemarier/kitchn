@@ -24,6 +24,10 @@
 
 ## Pushing and pull requests (sous-chef, with the owner's approval)
 
+- On GitHub, a cook's branch goes out with `kitchn push <task>` and its pull
+  request with `kitchn pr open <task>`: `--ask` first, then the same command once
+  the owner approved. Both check the points below that a program can check, and
+  never force. Push by hand only what they refuse by name, with the owner's yes.
 - In a project that signs, run `kitchn fold <task>` first: nothing unsigned is
   pushed.
 - Before pushing, check the commits ahead of the base and their full messages,

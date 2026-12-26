@@ -18,8 +18,9 @@ use kitchn_core::TaskState;
 
 use crate::board_detail::Detail;
 
-/// The width of a detail row's label.
-const LABEL: usize = 10;
+/// The columns before a detail row's value: its label, then a space. The
+/// longest label, `checkpoint`, fills them.
+const LABEL: usize = 11;
 
 /// Draws the board. On a phone every key shows, on as many rows as it
 /// takes (the view above shrinks); elsewhere the least important go to keep one
@@ -1194,7 +1195,11 @@ fn row(
     tail: Vec<Span<'static>>,
     room: usize,
 ) -> Line<'static> {
-    let mut left = vec![Span::styled(format!("{label:<LABEL$}"), quiet())];
+    // The space is apart from the padding: a label of any length keeps it.
+    let mut left = vec![Span::styled(
+        format!("{label:<width$} ", width = LABEL - 1),
+        quiet(),
+    )];
     left.extend(value);
     spread(left, tail, room)
 }
@@ -1719,6 +1724,67 @@ fn empty(app: &App, snap: &Snapshot, frame: &mut Frame, body: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wide pane's detail and a phone's.
+    const ROOMS: [usize; 2] = [120, 44];
+
+    /// The rows of each demo task's detail below its title and pipeline,
+    /// blank ones left out, with its latest activity a checkpoint.
+    fn detail_rows(room: usize) -> Vec<Line<'static>> {
+        let house = super::super::demo::house();
+        let mut rows = Vec::new();
+        for r in &house.snap.tasks {
+            let mut read = house
+                .detail(&r.id)
+                .unwrap_or_else(|| unreachable!("the demo has {}", r.id));
+            if let Some(last) = read.feed.last_mut() {
+                last.head = Some("2831b96".into());
+            }
+            let lines = task_lines(r, Some(&read), &house.snap, "2026-12-18T15:00:00Z", room);
+            rows.extend(lines.into_iter().skip(3).filter(|l| l.width() > 0));
+        }
+        rows
+    }
+
+    #[test]
+    fn a_space_parts_the_checkpoint_label_from_its_value() {
+        for room in ROOMS {
+            let rows = detail_rows(room);
+            let shown: Vec<String> = rows
+                .iter()
+                .map(|l| l.to_string().trim_end().to_owned())
+                .filter(|l| l.starts_with("checkpoint"))
+                .collect();
+            assert!(!shown.is_empty(), "no checkpoint row at {room}");
+            for line in shown {
+                assert_eq!(line, "checkpoint 2831b96", "at {room}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_value_of_a_detail_starts_in_one_column_after_a_space() {
+        for room in ROOMS {
+            let mut labels = std::collections::BTreeSet::new();
+            for line in detail_rows(room) {
+                let label = line.spans.first().map_or("", |s| s.content.as_ref());
+                assert_eq!(label.chars().count(), 11, "{line} at {room}");
+                assert!(label.ends_with(' '), "{line} at {room}");
+                assert!(line.width() <= room, "{line} at {room}");
+                labels.insert(label.trim_end().to_owned());
+            }
+            // The longest labels are among them, and a row with none.
+            for label in ["", "answered", "checkpoint", "inspected"] {
+                assert!(labels.contains(label), "no {label:?} row at {room}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_wider_than_its_column_still_keeps_a_space() {
+        let line = row("a longer label", vec![Span::from("value")], Vec::new(), 44);
+        assert_eq!(line.to_string().trim_end(), "a longer label value");
+    }
 
     #[test]
     fn the_branch_rows_say_what_a_cook_is_stacked_on() {

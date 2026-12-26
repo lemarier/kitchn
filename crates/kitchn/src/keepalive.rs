@@ -281,7 +281,7 @@ fn board_needs_work(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &SousMeta,
                 sous.name(),
                 meta.board_block.as_ref(),
                 meta.board_nonce.as_deref(),
-            ) || meta.share_looks > 0
+            ) || meta.share_check.is_some()
                 || relaunches.clone().seen_running(now) != relaunches
         }
         Running::Unknown => relaunches.clone().seen_not_running() != relaunches,

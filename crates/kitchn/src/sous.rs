@@ -67,6 +67,15 @@ pub enum Ensured {
     FreshNoSession,
 }
 
+/// The looks left at the share of a board opened lately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareCheck {
+    /// The percent of its tab the board was opened with.
+    pub share: u8,
+    /// How many passes still look ([`SHARE_LOOKS`] when it opens).
+    pub left: u8,
+}
+
 /// A sous-chef's record.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SousMeta {
@@ -96,10 +105,10 @@ pub struct SousMeta {
     /// The nonce its board was launched with, which the board reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_nonce: Option<String>,
-    /// How many more keep-alive passes look at that board's share of its
-    /// tab ([`SHARE_LOOKS`] when it opens); at 0 the share is the owner's.
-    #[serde(default)]
-    pub share_looks: u8,
+    /// The looks later keep-alive passes still take at that board's share of
+    /// its tab; none: the share is the owner's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_check: Option<ShareCheck>,
     /// The GitHub account it runs as, which every way back into it takes
     /// from here; none: not on GitHub, or not started since accounts are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,18 +695,13 @@ fn open_board(
         meta.board_nonce = None;
         sous.save(meta)?;
     }
-    let share = board_share(home);
+    let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
     let root = meta.root.clone();
     let nonce = uuid::Uuid::new_v4().to_string();
     let pane = rex.open(&board_launch(
         home, sous, &root, block, window, share, &nonce,
     )?)?;
-    record_board(rex, sous, meta, &pane.block, &nonce)
-}
-
-/// The percent of its tab a board gets.
-fn board_share(home: &Home) -> u8 {
-    kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90))
+    record_board(rex, sous, meta, &pane.block, &nonce, share)
 }
 
 /// How many keep-alive passes look at a new board's share. The watcher runs
@@ -709,11 +713,13 @@ const SHARE_LOOKS: u8 = 3;
 
 /// Looks at the share of the running board above `agent`, while its record
 /// has looks left. Rex keeps the share asked for, but an app showing the tab
-/// may even the split out (its Autobalance setting) some time later. A wrong
-/// share is put right in place, once: that, or a look that fails, is the
-/// last, so the owner's own move of the border is undone at most once and
-/// the feed gets at most one line. Recorded before anything is changed: a
-/// run stopped halfway does not touch the share again.
+/// may even the split out (its Autobalance setting) some time later. It is
+/// judged by the share the board was opened with, not by the settings, which
+/// may have changed since or not read. A wrong share is put right in place,
+/// once: that, or a look that fails, is the last, so the owner's own move of
+/// the border is undone at most once and the feed gets at most one line.
+/// Recorded before anything is changed: a run stopped halfway does not touch
+/// the share again.
 fn look_at_share(
     rex: &RexCli,
     home: &Home,
@@ -721,14 +727,17 @@ fn look_at_share(
     meta: &mut SousMeta,
     agent: &BlockId,
 ) -> Result<()> {
-    let (Some(left), Some(board)) = (meta.share_looks.checked_sub(1), meta.board_block.clone())
+    let (Some(ShareCheck { share, left }), Some(board)) =
+        (meta.share_check, meta.board_block.clone())
     else {
         return Ok(());
     };
-    let share = board_share(home);
     let seen = rex.split_share(&board);
     let right = seen.as_ref().is_ok_and(|got| in_share(*got, share));
-    meta.share_looks = if right { left } else { 0 };
+    meta.share_check = (right && left > 1).then(|| ShareCheck {
+        share,
+        left: left.saturating_sub(1),
+    });
     sous.save(meta)?;
     let fault = match seen {
         Ok(_) if right => None,
@@ -788,20 +797,24 @@ fn board_launch(
     })
 }
 
-/// Records the board just opened in `block` with `nonce`, before anything
-/// else is asked of Rex: a run stopped from there finds this board, not a
-/// missing one. A pane that cannot be recorded is closed (that pane only),
-/// so no split is left behind unused.
+/// Records the board just opened in `block` with `nonce` at `share` percent,
+/// before anything else is asked of Rex: a run stopped from there finds this
+/// board, not a missing one. A pane that cannot be recorded is closed (that
+/// pane only), so no split is left behind unused.
 fn record_board(
     rex: &RexCli,
     sous: &Sous<'_>,
     meta: &mut SousMeta,
     block: &BlockId,
     nonce: &str,
+    share: u8,
 ) -> Result<()> {
     meta.board_block = Some(block.clone());
     meta.board_nonce = Some(nonce.to_owned());
-    meta.share_looks = SHARE_LOOKS;
+    meta.share_check = Some(ShareCheck {
+        share,
+        left: SHARE_LOOKS,
+    });
     if let Err(e) = sous.save(meta) {
         let _ = rex.close_block(block);
         meta.board_block = None;
@@ -3168,7 +3181,13 @@ mod tests {
         );
         let saved = Sous::new(&home, "eu").meta().unwrap_or_default();
         assert_eq!(saved.board_block, BlockId::new("block:3").ok());
-        assert_eq!(saved.share_looks, SHARE_LOOKS);
+        assert_eq!(
+            saved.share_check,
+            Some(ShareCheck {
+                share: 80,
+                left: SHARE_LOOKS
+            })
+        );
     }
 
     #[test]
@@ -3224,6 +3243,36 @@ mod tests {
     }
 
     #[test]
+    fn a_later_look_goes_by_the_share_the_board_opened_with_not_the_settings() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let settings = kitchn_core::Config::path(&home);
+        let set = |text: &str| fs::write(&settings, text).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        set(r#"{"boardShare":30}"#);
+        let resize = format!("echo '{}' > \"$tab\"; exit 0", in_tab(0.3));
+        let (home, rex) = opened_board(tmp.path(), &resize);
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(calls.contains("--ratio 30"), "{calls}");
+        set("not json");
+        assert!(kitchn_core::Config::load(&home).is_err());
+        shows(tmp.path(), &in_tab(0.3));
+        pass(&home, &rex);
+        assert_eq!(share_calls(tmp.path()), (1, 0), "right as opened");
+        shows(tmp.path(), &in_tab(0.5));
+        pass(&home, &rex);
+        assert_eq!(share_calls(tmp.path()), (3, 1), "put back");
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with(RESIZE) && l.contains(r#""ratio":0.3"#)),
+            "{calls}"
+        );
+        assert_eq!(board_notes(&home), [] as [String; 0]);
+    }
+
+    #[test]
     fn a_board_recorded_without_looks_is_never_looked_at() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, rex) = opened_board(tmp.path(), &sets_it());
@@ -3232,7 +3281,7 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
         let mut record: serde_json::Value =
             serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
-        let had = record.as_object_mut().and_then(|m| m.remove("share_looks"));
+        let had = record.as_object_mut().and_then(|m| m.remove("share_check"));
         assert!(had.is_some());
         fs::write(&path, record.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
         shows(tmp.path(), &in_tab(0.5));

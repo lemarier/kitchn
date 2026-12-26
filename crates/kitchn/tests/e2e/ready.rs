@@ -18,7 +18,7 @@ fn signing_kitchen() -> Kitchen {
 }
 
 /// `k`, its commits signed by its identity and its sous-chef open.
-fn signing(k: Kitchen) -> Kitchen {
+pub fn signing(k: Kitchen) -> Kitchen {
     let key = k.root().join("key");
     k.shell(&format!(
         "ssh-keygen -q -t ed25519 -N '' -C test -f '{}'",

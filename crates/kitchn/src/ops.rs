@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskState, output_path, state_of};
+use kitchn_core::{
+    Home, ReportOutcome, Rex, RexCli, Role, TaskId, TaskState, output_path, state_of,
+};
 
 use crate::orders::{Given, Line, Weight};
 use crate::pane_lock::LineLock;
@@ -27,6 +30,14 @@ const OWN_GRACE: Duration = Duration::from_secs(90);
 /// still types: an older one was read with `kitchn wait` before kitchn
 /// marked what it showed, and the cook has moved on.
 const OWN_STALE: Duration = Duration::from_mins(30);
+
+/// The inspection's record: when its cook's own `kitchn wait` last told it
+/// the verdict and the result's file, to the nanosecond.
+const SHOWN_AT: &str = "shown_at";
+
+/// The inspection's record: when its result reached its cook, typed into its
+/// tab, kept for it, or shown by its own `kitchn wait`.
+const DELIVERED_AT: &str = "delivered_at";
 
 /// What one look at the waited-on tasks found.
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +110,11 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
                     },
                     &names,
                 )?;
+                if let Ok(caller) = std::env::var("KR_TASK")
+                    && let Err(e) = tell_verdicts(&home, &caller, &ids, &mut std::io::stdout())
+                {
+                    eprintln!("kitchn: {e:#}");
+                }
                 return if failed { Err(Exit(11).into()) } else { Ok(()) };
             }
             Poll::Working => {}
@@ -160,16 +176,15 @@ fn shown_to(home: &Home, caller: &str, ids: &[TaskId], patience: Option<Duration
             && insp.subject.as_ref().is_some_and(|s| s.as_str() == caller)
             && insp.extra_str("requested_by").as_deref() == Some(caller)
             && crate::pipeline::checks_job(&insp).is_none()
-            && insp.extra_str("delivered_at").is_none();
+            && insp.extra_str(DELIVERED_AT).is_none();
         if own {
             let at = now_utc();
             let saved = home.update_held(&lock, id, |m| {
-                m.extra.insert("delivered_at".into(), at.into());
+                m.extra.insert(DELIVERED_AT.into(), at.into());
             });
             if let Err(e) = saved {
                 for id in marked {
-                    if let Err(e) = home.update_held(&lock, id, |m| m.extra.remove("delivered_at"))
-                    {
+                    if let Err(e) = home.update_held(&lock, id, |m| m.extra.remove(DELIVERED_AT)) {
                         eprintln!("kitchn: {id} stays marked as read, though not shown: {e}");
                     }
                 }
@@ -179,6 +194,33 @@ fn shown_to(home: &Home, caller: &str, ids: &[TaskId], patience: Option<Duration
         }
     }
     Ok(true)
+}
+
+/// Tells `caller` on `out` the verdict and the file of each inspection of
+/// its own work in `ids`, then records that it did ([`SHOWN_AT`]): what
+/// kitchn's line in its tab would say. One without a verdict is not told,
+/// one that could not be written not recorded.
+///
+/// # Errors
+/// When `out` refuses a line or a record cannot be saved: a line then goes
+/// into the cook's tab as well.
+fn tell_verdicts(home: &Home, caller: &str, ids: &[TaskId], out: &mut impl Write) -> Result<()> {
+    for id in ids {
+        let insp = home.load(id)?;
+        let own = insp.role == Role::Inspector
+            && insp.subject.as_ref().is_some_and(|s| s.as_str() == caller);
+        let path = output_path(home, &insp);
+        let Some(said) = verdict(&path).filter(|_| own) else {
+            continue;
+        };
+        writeln!(out, "{id}: verdict {said}. Read {}", path.display())
+            .and_then(|()| out.flush())
+            .with_context(|| format!("telling the verdict of {id}"))?;
+        let at = kitchn_core::now_utc_precise();
+        home.update(id, |m| m.extra.insert(SHOWN_AT.into(), at.into()))
+            .with_context(|| format!("recording that {id} was shown"))?;
+    }
+    Ok(())
 }
 
 /// Why a finished inspection its cook asked for itself is not typed into
@@ -195,6 +237,69 @@ fn own_result_waits(written: Option<SystemTime>, now: SystemTime) -> Option<&'st
     } else {
         None
     }
+}
+
+/// Whether `cook` has finished with `inspection`, so a line about it would
+/// only put it back to work: its own `kitchn wait` told it the verdict and
+/// the file of the result as it is now, and its report, no draft, was saved after that, after the last
+/// work it was given and, for a pipelined inspection, after it was told how
+/// its checks ended. Each is a record kitchn or the file system keeps; one
+/// that is missing or cannot be read decides nothing, and the line goes. Ask
+/// right before the line would be typed, under the cook's [`LineLock`].
+pub(crate) fn finished_with(home: &Home, cook: &TaskId, inspection: &TaskId) -> bool {
+    finished_since(home, cook, inspection).unwrap_or(false)
+}
+
+/// [`finished_with`]; `None` when a record does not tell.
+fn finished_since(home: &Home, cook: &TaskId, inspection: &TaskId) -> Option<bool> {
+    let insp = home.load(inspection).ok()?;
+    let cook = home.load(cook).ok()?;
+    let shown = kitchn_core::unix_nanos_from_utc(&insp.extra_str(SHOWN_AT)?)?;
+    let result = kitchn_core::modified_nanos(&output_path(home, &insp))?;
+    let checks = match crate::pipeline::checks_job(&insp) {
+        None => None,
+        Some(n) => {
+            let told = crate::jobs::load(home, n).ok()?.owner_told?;
+            Some(kitchn_core::unix_nanos_from_utc(&told)?)
+        }
+    };
+    // Only the one in its worktree: a collected copy has the copy's time.
+    let report = cook.worktree.as_ref()?.join(kitchn_core::COOK_REPORT);
+    // The time first: a report made a draft meanwhile reads as one.
+    let saved = kitchn_core::modified_nanos(&report)?;
+    let last = match kitchn_core::Report::read(&report).ok()??.outcome()? {
+        ReportOutcome::Draft => false,
+        ReportOutcome::Done
+        | ReportOutcome::Partial
+        | ReportOutcome::Blocked
+        | ReportOutcome::Other => true,
+    };
+    let mut before = vec![shown];
+    before.extend(checks);
+    for key in [kitchn_core::ORDER_AT, kitchn_core::RESUMED_AT] {
+        if let Some(at) = cook.extra.get(key) {
+            before.push(kitchn_core::unix_nanos_from_utc(at.as_str()?)?);
+        }
+    }
+    Some(last && result <= shown && before.iter().all(|at| saved > *at))
+}
+
+/// Says in `cook`'s feed that the line about `inspection` is not typed, and
+/// why ([`finished_with`]).
+pub(crate) fn note_not_typed(home: &Home, cook: &kitchn_core::TaskMeta, inspection: &TaskId) {
+    let said = home
+        .load(inspection)
+        .ok()
+        .and_then(|i| verdict(&output_path(home, &i)))
+        .unwrap_or_else(|| "?".into());
+    crate::activity::note(
+        home,
+        cook,
+        kitchn_core::ActivityKind::Event,
+        &format!(
+            "inspection {inspection} ({said}) is not typed: kitchn wait told the cook its verdict before the final report was saved"
+        ),
+    );
 }
 
 /// The first `Verdict:` of an inspection or review.
@@ -219,6 +324,8 @@ enum Delivery {
     Sent(String),
     /// Kept, with this verdict, until the cook's prompt is empty.
     Queued(String, Busy),
+    /// Not typed, with this verdict: its cook has finished with it.
+    Read(String),
     /// Its cook is held: it waits.
     Held(Box<kitchn_core::TaskMeta>),
     /// Not for delivery, and why.
@@ -233,10 +340,16 @@ pub fn deliver(id: &str) -> Result<()> {
     match deliver_in(&home, &RexCli::from_env(), &TaskId::new(id)?)? {
         Delivery::Sent(v) => say(&format!("Sent the {v} inspection {id}")),
         Delivery::Queued(v, busy) => say(&format!("Queued the {v} inspection {id}: {busy}")),
+        Delivery::Read(v) => say(&read_line(&v, id)),
         Delivery::Held(cook) => tell_held(&home, &cook, id)?,
         Delivery::Skipped(why) => eprintln!("{why}"),
     }
     Ok(())
+}
+
+/// What is printed of an inspection that is [`Delivery::Read`].
+fn read_line(verdict: &str, id: &str) -> String {
+    format!("Did not type the {verdict} inspection {id}: its cook read it and has finished")
 }
 
 /// Tells a held cook's sous-chef, once per inspection, that it waits for
@@ -296,7 +409,7 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
         )));
     }
     let pipelined = crate::pipeline::checks_job(&insp);
-    if let Some(at) = insp.extra_str("delivered_at") {
+    if let Some(at) = insp.extra_str(DELIVERED_AT) {
         return Ok(Delivery::Skipped(format!("{id} was delivered at {at}")));
     }
     // One the cook asked for itself goes to its tab too, unless its own
@@ -334,10 +447,6 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
     if subject.extra_str(HELD_AT).is_some() {
         return Ok(Delivery::Held(Box::new(subject)));
     }
-    let block = subject
-        .block
-        .clone()
-        .with_context(|| format!("{subject_id} has no pane"))?;
     let out = output_path(home, &insp);
     let v = verdict(&out).unwrap_or_else(|| "?".into());
     let report = subject
@@ -355,18 +464,36 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
         out.display(),
         report.display()
     );
-    if !rex.pane_exists(&block)? {
+    let tab_open = match &subject.block {
+        Some(block) => rex.pane_exists(block)?,
+        None => false,
+    };
+    drop(lock);
+    let settle = || {
+        let at = now_utc();
+        home.update(id, |m| {
+            m.extra.insert(DELIVERED_AT.into(), at.into());
+        })
+    };
+    // With other lines waiting for the cook it has not finished: this one
+    // goes behind them, and is asked again if it has to wait.
+    if !crate::orders::any_waits(home, &subject_id)? && finished_with(home, &subject_id, id) {
+        settle()?;
+        note_not_typed(home, &subject, id);
+        return Ok(Delivery::Read(v));
+    }
+    if !tab_open {
         bail!("{subject_id}'s tab is gone; run kitchn fix {subject_id} instead");
     }
-    drop(lock);
     // New work for the cook, as `kitchn tell` gives it: tidy keeps its tab
     // and it reads working until it reports again.
-    let given = crate::orders::give(home, rex, &lines, &subject, Line::new(Weight::Order, msg))
+    let line = Line {
+        inspection: Some(id.clone()),
+        ..Line::new(Weight::Order, msg)
+    };
+    let given = crate::orders::give(home, rex, &lines, &subject, line)
         .with_context(|| format!("{id} was not typed into {subject_id}'s tab"))?;
-    let at = now_utc();
-    home.update(id, |m| {
-        m.extra.insert("delivered_at".into(), at.clone().into());
-    })?;
+    settle()?;
     Ok(match given {
         Given::Typed { .. } => Delivery::Sent(v),
         Given::Queued(busy) => Delivery::Queued(v, busy),
@@ -423,6 +550,7 @@ pub fn deliver_pending() -> Result<()> {
             Ok(Delivery::Queued(v, busy)) => {
                 say(&format!("Queued the {v} inspection {id}: {busy}"));
             }
+            Ok(Delivery::Read(v)) => say(&read_line(&v, id.as_str())),
             Ok(Delivery::Held(cook)) => tell_held(&home, &cook, id.as_str())?,
             Ok(Delivery::Skipped(_)) => {}
             Err(e) => eprintln!("kitchn: {id} not delivered: {e:#}"),
@@ -444,7 +572,7 @@ fn deliver_pending_in(home: &Home, rex: &RexCli) -> Result<Vec<(TaskId, Result<D
                     || m.subject.as_ref().is_some_and(|s| {
                         m.extra_str("requested_by").as_deref() == Some(s.as_str())
                     }))
-                && m.extra_str("delivered_at").is_none()
+                && m.extra_str(DELIVERED_AT).is_none()
                 && matches!(state_of(home, m, rex), Ok(TaskState::Done))
         })
         .map(|m| {
@@ -468,6 +596,7 @@ pub fn hold(off: bool, task: &str) -> Result<()> {
         match done {
             Ok(Delivery::Sent(v)) => println!("delivered {insp} ({v})"),
             Ok(Delivery::Queued(v, busy)) => println!("queued {insp} ({v}): {busy}"),
+            Ok(Delivery::Read(v)) => println!("{}", read_line(&v, insp.as_str())),
             Ok(Delivery::Held(_)) => println!("{insp} waits: {task} is held again"),
             Ok(Delivery::Skipped(why)) => println!("{why}"),
             Err(e) => {
@@ -526,7 +655,7 @@ fn hold_in(
         .into_iter()
         .filter(|i| {
             i.is_open()
-                && i.extra_str("delivered_at").is_none()
+                && i.extra_str(DELIVERED_AT).is_none()
                 && i.extra_str("requested_by").as_deref() != Some(task.as_str())
         })
         .filter_map(|i| {
@@ -1183,6 +1312,281 @@ mod tests {
         result_written(&home, &insp, OWN_GRACE + Duration::from_secs(10));
         assert!(deliver_pending_in(&home, &rex).is_ok_and(|p| p.is_empty()));
         assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
+
+    /// Dates the file at `path` `secs` after 1970.
+    fn written_at(path: &Path, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// `secs` after 1970, as a record keeps it.
+    fn stamp(secs: u64) -> serde_json::Value {
+        kitchn_core::utc_from_unix(secs).into()
+    }
+
+    /// [`cook_and_inspection`] with the inspection's result written at 100
+    /// s, shown to the cook at 200 s, and the cook's report, done, saved at
+    /// 300 s; the report's path last.
+    fn finished_cook(home: &Home, dir: &Path) -> (TaskId, TaskId, PathBuf) {
+        let (cook, insp) = cook_and_inspection(home);
+        let wt = dir.join("wt");
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        let report = wt.join(kitchn_core::COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        written_at(&report, 300);
+        home.update(&cook, |m| m.worktree = Some(wt))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let (meta, ()) = home
+            .update(&insp, |m| {
+                m.extra.insert(SHOWN_AT.into(), stamp(200));
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        written_at(&output_path(home, &meta), 100);
+        (cook, insp, report)
+    }
+
+    #[test]
+    fn a_cook_has_finished_with_an_inspection_only_when_every_record_says_so() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp, report) = finished_cook(&home, tmp.path());
+        let finished = || finished_with(&home, &cook, &insp);
+        let set = |id: &TaskId, key: &str, at: Option<serde_json::Value>| {
+            home.update(id, |m| match at {
+                Some(at) => m.extra.insert(key.into(), at),
+                None => m.extra.remove(key),
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        assert!(finished());
+
+        // Saved before it was shown, or at that very moment: not known.
+        for (saved, want) in [(150, false), (200, false), (201, true)] {
+            written_at(&report, saved);
+            assert_eq!(finished(), want, "saved at {saved}");
+        }
+        // Never shown, or at a time that does not read.
+        for at in [None, Some("yesterday".into())] {
+            set(&insp, SHOWN_AT, at);
+            assert!(!finished());
+        }
+        set(&insp, SHOWN_AT, Some(stamp(200)));
+        // A result written since it was shown is another one.
+        let out = home
+            .load(&insp)
+            .map_or_else(|e| unreachable!("{e}"), |m| output_path(&home, &m));
+        written_at(&out, 201);
+        assert!(!finished());
+        written_at(&out, 200);
+        assert!(finished());
+
+        // An order or a reopening after the report is another round; one
+        // before it is answered by the report.
+        for key in [kitchn_core::ORDER_AT, kitchn_core::RESUMED_AT] {
+            set(&cook, key, Some(stamp(202)));
+            assert!(!finished(), "{key}");
+            set(&cook, key, Some(stamp(199)));
+            assert!(finished(), "{key}");
+            for odd in [serde_json::Value::from("yesterday"), 5.into()] {
+                set(&cook, key, Some(odd));
+                assert!(!finished(), "{key} does not read");
+            }
+            set(&cook, key, None);
+        }
+
+        for (text, want) in [
+            ("Outcome: draft\n", false),
+            ("no outcome\n", false),
+            ("Outcome: partial\n", true),
+            ("Outcome: blocked\n", true),
+        ] {
+            fs::write(&report, text).unwrap_or_else(|e| unreachable!("{e}"));
+            written_at(&report, 300);
+            assert_eq!(finished(), want, "{text}");
+        }
+        fs::remove_file(&report).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!finished(), "no report");
+    }
+
+    #[test]
+    fn a_pipelined_inspection_is_finished_with_once_its_checks_were_told_too() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp, _) = finished_cook(&home, tmp.path());
+        let (mut job, mut child) = checks_job(&home, tmp.path(), "exit 1");
+        let _ = child.wait();
+        home.update(&insp, |m| {
+            m.extra
+                .insert(crate::pipeline::CHECKS_JOB.into(), job.id.get().into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let path = home.root().join(format!("jobs/{}.json", job.id));
+        // Not told, told after the report, told before it.
+        for (told, want) in [(None, false), (Some(301), false), (Some(250), true)] {
+            job.owner_told = told.map(kitchn_core::utc_from_unix);
+            let text = serde_json::to_string(&job).unwrap_or_else(|e| unreachable!("{e}"));
+            fs::write(&path, text).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(finished_with(&home, &cook, &insp), want, "{told:?}");
+        }
+        fs::remove_file(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!finished_with(&home, &cook, &insp), "no record of them");
+    }
+
+    #[test]
+    fn a_line_about_an_inspection_its_cook_finished_with_is_dropped_and_said() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (cook, insp, _) = finished_cook(&home, tmp.path());
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Read(v)) if v == "revise"
+        ));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+        let stamped = |id| {
+            home.load(id)
+                .is_ok_and(|m| m.extra_str(kitchn_core::ORDER_AT).is_some())
+        };
+        assert!(delivered(&home, &insp) && !stamped(&cook));
+        let feed =
+            fs::read_to_string(home.task_dir(&cook).join("activity.jsonl")).unwrap_or_default();
+        assert_eq!(
+            feed.matches("inspection r-c1-inspect-1 (revise) is not typed")
+                .count(),
+            1,
+            "{feed}"
+        );
+        // Settled: not looked at again.
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Skipped(_))
+        ));
+    }
+
+    #[test]
+    fn a_revise_its_cook_never_saw_is_typed_though_its_report_is_newer() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (_, insp, _) = finished_cook(&home, tmp.path());
+        home.update(&insp, |m| m.extra.remove(SHOWN_AT))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Sent(v)) if v == "revise"
+        ));
+        assert!(crate::test_rex::calls(tmp.path()).contains("verdict revise."));
+    }
+
+    #[test]
+    fn a_line_kept_for_a_busy_cook_is_dropped_once_it_has_finished() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp, report) = finished_cook(&home, tmp.path());
+        let save = |outcome: &str| {
+            fs::write(&report, format!("Outcome: {outcome}\n"))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        save("draft");
+        let card = include_str!("../tests/fixtures/screens/claude-announcement.txt");
+        let screen = tmp.path().join("screen");
+        fs::write(&screen, card).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            &format!(
+                "  capture*) cat '{}'; exit 0 ;;\n  *) exit 0 ;;",
+                screen.display()
+            ),
+        );
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Queued(..))
+        ));
+        fs::write(&screen, crate::test_rex::PROMPT).unwrap_or_else(|e| unreachable!("{e}"));
+        let ordered = || {
+            home.load(&cook).map_or_else(
+                |e| unreachable!("{e}"),
+                |m| m.extra_str(kitchn_core::ORDER_AT),
+            )
+        };
+        let before = ordered();
+        // Its report comes while the line waits.
+        save("done");
+        let lines = LineLock::take(&home, &cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let meta = home.load(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let done = crate::orders::drain(&home, &rex, &lines, &meta)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(done.typed, 0);
+        assert!(crate::orders::any_waits(&home, &cook).is_ok_and(|waits| !waits));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+        assert_eq!(ordered(), before, "no new work");
+        let feed =
+            fs::read_to_string(home.task_dir(&cook).join("activity.jsonl")).unwrap_or_default();
+        assert_eq!(feed.matches("is not typed").count(), 1, "{feed}");
+    }
+
+    /// Output that takes nothing.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cook_s_wait_records_as_shown_only_a_verdict_it_told_the_cook() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp) = cook_and_inspection(&home);
+        let load = || home.load(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        let shown = || load().extra_str(SHOWN_AT).is_some();
+        let ids = std::slice::from_ref(&insp);
+        let tell = |caller: &str| {
+            let mut out = Vec::new();
+            tell_verdicts(&home, caller, ids, &mut out).unwrap_or_else(|e| unreachable!("{e:#}"));
+            String::from_utf8(out).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        assert_eq!((tell("r-c2").as_str(), shown()), ("", false), "not its own");
+        assert!(tell_verdicts(&home, cook.as_str(), ids, &mut Closed).is_err());
+        assert!(!shown(), "nobody was told");
+        let out = output_path(&home, &load());
+        fs::write(&out, "half a result\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((tell(cook.as_str()).as_str(), shown()), ("", false));
+        fs::write(&out, "Verdict: revise\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            tell(cook.as_str()),
+            format!("r-c1-inspect-1: verdict revise. Read {}\n", out.display())
+        );
+        assert!(shown() && !delivered(&home, &insp));
+    }
+
+    #[test]
+    fn a_closed_tab_settles_only_an_inspection_its_cook_finished_with() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (cook, insp, report) = finished_cook(&home, tmp.path());
+        home.update(&cook, |m| m.block = None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        written_at(&report, 150);
+        assert!(
+            deliver_in(&home, &rex, &insp).is_err_and(|e| e.to_string().contains("tab is gone"))
+        );
+        assert!(!delivered(&home, &insp));
+        written_at(&report, 300);
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Read(_))
+        ));
+        assert!(delivered(&home, &insp));
     }
 
     #[test]

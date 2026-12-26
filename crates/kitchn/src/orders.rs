@@ -66,6 +66,10 @@ pub struct Line {
     /// The number of the worker's question it answers, if one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<u32>,
+    /// The inspection it tells of, if one: dropped, not typed, once its cook
+    /// has finished with it ([`crate::ops::finished_with`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<TaskId>,
 }
 
 impl Line {
@@ -76,6 +80,7 @@ impl Line {
             weight,
             message: None,
             answers: None,
+            inspection: None,
         }
     }
 }
@@ -326,7 +331,9 @@ pub struct Drained {
     pub busy: Option<Busy>,
 }
 
-/// Types what waits for `meta`, oldest first, while its prompt is empty.
+/// Types what waits for `meta`, oldest first, while its prompt is empty. A
+/// line about an inspection its cook has finished with by then is dropped,
+/// and its feed says so.
 ///
 /// # Errors
 /// When the queue cannot be read or written, or Rex refuses a line: it
@@ -350,6 +357,15 @@ pub fn drain(home: &Home, rex: &RexCli, _lines: &LineLock, meta: &TaskMeta) -> R
             }
             lines.remove(0);
             save(home, &meta.id, &lines)?;
+            continue;
+        }
+        if let Some(inspection) = &next.line.inspection
+            && crate::ops::finished_with(home, &meta.id, inspection)
+        {
+            // Saved first: a drop that is tried again is said once.
+            lines.remove(0);
+            save(home, &meta.id, &lines)?;
+            crate::ops::note_not_typed(home, meta, inspection);
             continue;
         }
         let Some(block) = &meta.block else {

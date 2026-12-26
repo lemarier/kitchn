@@ -638,12 +638,12 @@ fn watched(open: &[TaskMeta], state: impl Fn(&TaskMeta) -> Option<TaskState>) ->
 /// Shells wait on what they run: the watchdog names what they run instead.
 const SHELLS: &[&str] = &["bash", "dash", "fish", "ksh", "sh", "zsh"];
 
-fn is_shell(p: &Proc) -> bool {
+pub(crate) fn is_shell(p: &Proc) -> bool {
     SHELLS.contains(&p.program().trim_start_matches('-'))
 }
 
 /// `p` and its ancestors among `mine`, nearest first.
-fn lineage<'a>(p: &'a Proc, mine: &'a [Proc]) -> Vec<&'a Proc> {
+pub(crate) fn lineage<'a>(p: &'a Proc, mine: &'a [Proc]) -> Vec<&'a Proc> {
     let mut chain = vec![p];
     let mut seen = BTreeSet::from([p.pid]);
     let mut cur = p;

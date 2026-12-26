@@ -74,6 +74,7 @@ mod notify;
 mod ops;
 mod orders;
 mod outbox;
+mod own_commands;
 mod own_waits;
 mod palette;
 mod pane_lock;

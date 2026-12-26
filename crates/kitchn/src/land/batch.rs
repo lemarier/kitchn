@@ -258,7 +258,7 @@ pub(super) fn look(
     let asked: Vec<&str> = std::iter::once(onto)
         .chain(branches.iter().copied())
         .collect();
-    let mut heads = remote_heads(wt, env, until, &asked)?.into_iter();
+    let mut heads = remote_heads(wt, env, until, super::ORIGIN, &asked)?.into_iter();
     let target = heads.next().flatten();
     let pushed: BTreeMap<String, String> = branches
         .iter()
@@ -267,7 +267,7 @@ pub(super) fn look(
         .collect();
     if target.is_some() {
         let names = std::iter::once(onto).chain(pushed.keys().map(String::as_str));
-        super::fetch(wt, env, until, names)?;
+        super::fetch(wt, env, until, super::ORIGIN, names)?;
     }
     Ok(Origin {
         onto: onto.to_owned(),
@@ -677,8 +677,8 @@ fn send(
         &last.checked.wt,
         b.env,
         b.policy.until,
-        &end.head,
-        &end.onto,
+        super::ORIGIN,
+        (&end.head, &end.onto),
     );
     Ok(landings
         .iter()
@@ -719,22 +719,37 @@ pub(crate) enum Pushed {
 /// moved since it was read refuses it, and asks origin what it serves now:
 /// the push's own answer can be lost. One cut short by the deadline may
 /// still arrive after origin was asked, so its outcome is unknown.
-pub(crate) fn push(wt: &Path, env: &Env, until: Instant, head: &str, onto: &str) -> Pushed {
+pub(crate) fn push(
+    wt: &Path,
+    env: &Env,
+    until: Instant,
+    remote: &str,
+    (head, onto): (&str, &str),
+) -> Pushed {
     let sent = git_remote(
         wt,
         env,
         until,
-        &["push", "-q", "origin", &format!("{head}:refs/heads/{onto}")],
+        // The branch and nothing else, whatever git is set to add: no tag
+        // on its commits, no submodule's branch.
+        &[
+            "push",
+            "-q",
+            "--no-follow-tags",
+            "--recurse-submodules=check",
+            remote,
+            &format!("{head}:refs/heads/{onto}"),
+        ],
     );
     let until = until.max(Instant::now() + CONFIRM);
     let serves = || -> Result<bool> {
-        let heads = remote_heads(wt, env, until, &[onto])?;
+        let heads = remote_heads(wt, env, until, remote, &[onto])?;
         match heads.first().cloned().flatten() {
             None => Ok(false),
             Some(s) if s == head => Ok(true),
             // Someone may have pushed on top of it already.
             Some(s) => {
-                super::fetch(wt, env, until, std::iter::once(onto))?;
+                super::fetch(wt, env, until, remote, std::iter::once(onto))?;
                 is_ancestor(wt, head, &s)
             }
         }
@@ -877,7 +892,7 @@ mod tests {
     use std::fs;
 
     use super::super::tests::{Kit, policy, sh};
-    use super::super::{LANDED, record_reviewed};
+    use super::super::{LANDED, ORIGIN, record_reviewed};
     use super::*;
 
     const WHY: &str = "\n\nShoppers asked for it.";
@@ -1024,9 +1039,74 @@ mod tests {
             "#!/bin/sh\nmkfifo \"$(git rev-parse --git-dir)/never\"\nread -r _ < \"$(git rev-parse --git-dir)/never\"\n",
         );
         let until = Instant::now() + Duration::from_secs(2);
-        let pushed = push(&k.wt, &[], until, &head, "main");
+        // In a group of its own, which the deadline ends whole: the hook too.
+        let pushed = kitchn_core::child::Scope::new(Duration::from_secs(60))
+            .enter(|| push(&k.wt, &[], until, ORIGIN, (&head, "main")));
         assert!(matches!(pushed, Pushed::Unknown(_)), "{pushed:?}");
         assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn a_push_sends_the_branch_and_no_tag_or_submodule() {
+        let k = Kit::new();
+        let git = |dir: &Path, args: &[&str]| sh(dir, args);
+        // A submodule with a commit its own origin does not have.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let shelf = tmp.path().join("shelf.git");
+        let shelf = shelf.display().to_string();
+        git(&k.wt, &["init", "-q", "--bare", &shelf]);
+        let until = || Instant::now() + Duration::from_secs(60);
+        let head = k.commit("lamp.txt", "a lamp\n", "feat: add a lamp");
+        git(&k.wt, &["tag", "-a", "v9", "-m", "not yet", &head]);
+        git(&k.wt, &["config", "push.followTags", "true"]);
+        git(&k.wt, &["config", "push.recurseSubmodules", "on-demand"]);
+        let pushed = push(&k.wt, &[], until(), ORIGIN, (&head, "main"));
+        assert_eq!(pushed, Pushed::Served);
+        assert_eq!(git(&k.wt, &["ls-remote", "--tags", ORIGIN]), "");
+
+        let sub = k.wt.join("shelf");
+        let path = sub.display().to_string();
+        git(&k.wt, &["init", "-q", &path]);
+        for (key, value) in [
+            ("user.name", "Dana"),
+            ("user.email", "dana@acme.test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&sub, &["config", key, value]);
+        }
+        git(&sub, &["remote", "add", ORIGIN, &shelf]);
+        git(
+            &sub,
+            &["commit", "-q", "--allow-empty", "-m", "feat: a shelf"],
+        );
+        git(&sub, &["push", "-q", ORIGIN, "HEAD:refs/heads/main"]);
+        git(&sub, &["fetch", "-q", ORIGIN]);
+        git(
+            &sub,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "feat: a second shelf",
+            ],
+        );
+        git(&sub, &["checkout", "-q", "-B", "main"]);
+        std::fs::write(
+            k.wt.join(".gitmodules"),
+            format!("[submodule \"shelf\"]\n\tpath = shelf\n\turl = {shelf}\n"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        git(&k.wt, &["add", ".gitmodules", "shelf"]);
+        git(&k.wt, &["commit", "-q", "-m", "feat: add the shelf"]);
+        let before = git(&sub, &["ls-remote", ORIGIN]);
+        let head = git(&k.wt, &["rev-parse", "HEAD"]);
+        // Given an address, git would push the submodule by its own settings.
+        git(&sub, &["config", "push.default", "current"]);
+        let address = git(&k.wt, &["remote", "get-url", ORIGIN]);
+        let pushed = push(&k.wt, &[], until(), &address, (&head, "main"));
+        assert!(matches!(pushed, Pushed::Not(_)), "{pushed:?}");
+        assert_eq!(git(&sub, &["ls-remote", ORIGIN]), before);
     }
 
     #[test]

@@ -2,11 +2,11 @@
 //!
 //! It moves the branch forward to the exact head the owner approved, never
 //! with force, and never the branch the work lands on: `kitchn land` does
-//! that. It goes to `origin`, once git says that `origin` is the task's
-//! repository on GitHub over HTTPS, where the account's login decides who
-//! pushes.
+//! that. It goes to the address of `origin`, once git says that this is the
+//! task's repository on GitHub over HTTPS, where the account's login decides
+//! who pushes ([`Way`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -62,6 +62,66 @@ pub(super) fn cook(home: &Home, task: &str) -> Result<TaskMeta> {
     Ok(cook)
 }
 
+/// The way to the task's repository on GitHub, checked: git is given the
+/// address itself, so what a name leads to later changes nothing.
+#[derive(Debug)]
+pub(super) struct Way {
+    wt: PathBuf,
+    env: Vec<(String, String)>,
+    address: String,
+}
+
+impl Way {
+    /// The way from `wt` with git's settings `env`, to `slug`.
+    ///
+    /// # Errors
+    /// When `origin` leads elsewhere, or another login would be used.
+    pub(super) fn new(wt: PathBuf, env: Vec<(String, String)>, slug: &str) -> Result<Self> {
+        let address = goes_to(&wt, &env, slug)?;
+        let env = pinned(env, &address);
+        Ok(Self { wt, env, address })
+    }
+
+    /// The commit `branch` is at on GitHub.
+    pub(super) fn head(&self, until: Instant, branch: &str) -> Result<Option<String>> {
+        Ok(
+            land::remote_heads(&self.wt, &self.env, until, &self.address, &[branch])?
+                .into_iter()
+                .next()
+                .flatten(),
+        )
+    }
+
+    /// Fetches `branch`, as origin's.
+    fn fetch(&self, until: Instant, branch: &str) -> Result<()> {
+        let one = std::iter::once(branch);
+        land::fetch(&self.wt, &self.env, until, &self.address, one)
+    }
+}
+
+/// `env` with git's rewrites of `address` turned off: it is what they made
+/// of origin's already, and git would apply them to it again. The longest
+/// match wins, and none is longer than the whole address.
+fn pinned(mut env: Vec<(String, String)>, address: &str) -> Vec<(String, String)> {
+    const COUNT: &str = "GIT_CONFIG_COUNT";
+    let n: usize = env
+        .iter()
+        .find(|(k, _)| k == COUNT)
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    env.retain(|(k, _)| k != COUNT);
+    for (i, key) in ["insteadOf", "pushInsteadOf"].into_iter().enumerate() {
+        let i = n.saturating_add(i);
+        env.push((
+            format!("GIT_CONFIG_KEY_{i}"),
+            format!("url.{address}.{key}"),
+        ));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), address.to_owned()));
+    }
+    env.push((COUNT.to_owned(), n.saturating_add(2).to_string()));
+    env
+}
+
 /// What a push would send, as the branch and GitHub are now.
 #[derive(Debug)]
 pub(super) struct Going {
@@ -71,6 +131,8 @@ pub(super) struct Going {
     commits: Vec<String>,
     /// Git's one line on the files they change.
     files: String,
+    /// Whether GitHub has the head already, with other commits on top.
+    ahead: bool,
 }
 
 impl Going {
@@ -101,14 +163,15 @@ impl Going {
             .with_context(|| format!("{} is not pushed", cook.id))?;
         let head = land::commit_of(&wt, &format!("refs/heads/{local}"))?;
         let tree = land::tree_of(&wt, &head)?;
-        let env = out.git_env()?;
-        goes_to(&wt, &env, &out.slug)?;
+        let way = Way::new(wt.clone(), out.git_env()?, &out.slug)?;
         let until = Instant::now() + LIMIT;
-        let from = remote_head(&wt, &env, until, &branch)?;
+        let from = way.head(until, &branch)?;
+        let mut ahead = false;
         if let Some(from) = from.as_deref().filter(|f| *f != head) {
-            land::fetch(&wt, &env, until, std::iter::once(branch.as_str()))?;
+            way.fetch(until, &branch)?;
             // One that holds the head has the push already ([`served`]).
-            if !land::is_ancestor(&wt, from, &head)? && !land::is_ancestor(&wt, &head, from)? {
+            ahead = land::is_ancestor(&wt, &head, from)?;
+            if !ahead && !land::is_ancestor(&wt, from, &head)? {
                 bail!(
                     "{branch} on GitHub is at {}, which {} does not hold: kitchn push never rewrites what was pushed; nothing was sent",
                     short(from),
@@ -146,7 +209,18 @@ impl Going {
             },
             commits,
             files,
+            ahead,
         })
+    }
+
+    /// Refuses a branch that is ahead on GitHub: a pull request would open
+    /// with commits nobody approved.
+    pub(super) fn not_ahead(&self) -> Result<()> {
+        if self.ahead {
+            exactly(self.to.from.as_deref(), &self.to)
+                .map_err(|why| anyhow::anyhow!("{why}: nothing was sent"))?;
+        }
+        Ok(())
     }
 
     /// Whether the branch has yet to be pushed.
@@ -198,24 +272,27 @@ fn default_branch(wt: &Path) -> Option<String> {
     head.trim().strip_prefix("origin/").map(str::to_owned)
 }
 
-/// The commit `branch` is at on GitHub.
-pub(super) fn remote_head(
-    wt: &Path,
-    env: &land::Env,
-    until: Instant,
-    branch: &str,
-) -> Result<Option<String>> {
-    Ok(land::remote_heads(wt, env, until, &[branch])?
-        .into_iter()
-        .next()
-        .flatten())
+/// Refuses unless GitHub has the branch, `at` now, at the very head `to`
+/// names; why not.
+pub(super) fn exactly(at: Option<&str>, to: &BranchMove) -> std::result::Result<(), String> {
+    match at {
+        Some(at) if at == to.head => Ok(()),
+        Some(at) => Err(format!(
+            "{} on GitHub is at {}, not at {}: take in what was pushed there first",
+            to.branch,
+            short(at),
+            short(&to.head)
+        )),
+        None => Err(format!("{} is not on GitHub", to.branch)),
+    }
 }
 
-/// Refuses unless `origin`, with git's rewrites of addresses, is `slug` on
-/// GitHub over HTTPS for what is read and for every address a push goes to.
-/// Over SSH the key would decide who pushes, not the account, and so would a
-/// login in the address or a header git is set to send.
-fn goes_to(wt: &Path, env: &land::Env, slug: &str) -> Result<()> {
+/// The address `origin` leads to, with git's rewrites of addresses: refused
+/// unless what is read and every address a push goes to is `slug` on
+/// GitHub over HTTPS. Over SSH the key would decide who pushes, not the
+/// account, and so would a login in the address or a header git is set to
+/// send.
+fn goes_to(wt: &Path, env: &land::Env, slug: &str) -> Result<String> {
     let read = land::git(wt, env, &["remote", "get-url", "--all", "origin"])?;
     let push = land::git(wt, env, &["remote", "get-url", "--all", "--push", "origin"])?;
     let theirs = |url: &str| {
@@ -233,21 +310,40 @@ fn goes_to(wt: &Path, env: &land::Env, slug: &str) -> Result<()> {
             "origin's address holds a login of its own, which git would use instead of the project's account: take it out; nothing was sent"
         );
     }
-    let names = land::git(wt, env, &["config", "--list", "--name-only"])?;
-    let header = names.lines().map(str::to_lowercase).find(|n| {
-        n == "http.extraheader"
-            || (n.starts_with("http.") && n.ends_with(".extraheader") && n.contains(GITHUB_HOST))
-    });
-    if let Some(name) = header {
+    if let Some(url) = read.lines().chain(push.lines()).find(|u| !theirs(u)) {
         bail!(
-            "git's setting {name} may carry another login to GitHub: remove it; nothing was sent"
-        );
-    }
-    match read.lines().chain(push.lines()).find(|u| !theirs(u)) {
-        None => Ok(()),
-        Some(url) => bail!(
             "origin leads to {}, not to https://{GITHUB_HOST}/{slug}: nothing was sent",
             crate::code_host::redact_url(url)
+        );
+    }
+    for url in read.lines().chain(push.lines()) {
+        if sends_header(wt, env, url)? {
+            bail!(
+                "git's setting http.extraHeader for {url} may carry another login: remove it; nothing was sent"
+            );
+        }
+    }
+    let to = push.lines().next().context("origin has no address")?;
+    Ok(to.to_owned())
+}
+
+/// Whether git is set to send a header of its own to `url`. Git itself
+/// matches the setting's address, which may hold wildcards.
+fn sends_header(wt: &Path, env: &land::Env, url: &str) -> Result<bool> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(wt)
+        .args(["config", "--get-urlmatch", "http.extraheader", url])
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let out = kitchn_core::child::output(&mut cmd, crate::repo::RUN_LIMIT)
+        .context("reading git's extra headers")?;
+    match out.status.code() {
+        // An empty one takes back those before it.
+        Some(0) => Ok(!out.stdout.trim_ascii().is_empty()),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "reading git's extra headers: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
 }
@@ -259,14 +355,14 @@ pub(super) fn served(
     change: &Change,
     to: &BranchMove,
 ) -> Result<Option<String>> {
-    let (wt, env) = out.checkout(change)?;
+    let way = out.way(change)?;
     let until = Instant::now() + LIMIT;
-    let there = match remote_head(&wt, &env, until, &to.branch)? {
+    let there = match way.head(until, &to.branch)? {
         None => false,
         Some(at) if at == to.head => true,
         Some(at) => {
-            land::fetch(&wt, &env, until, std::iter::once(to.branch.as_str()))?;
-            land::is_ancestor(&wt, &to.head, &at)?
+            way.fetch(until, &to.branch)?;
+            land::is_ancestor(&way.wt, &to.head, &at)?
         }
     };
     Ok(there.then(|| page(out, to)))
@@ -279,15 +375,32 @@ fn page(out: &Outward<'_>, to: &BranchMove) -> String {
 
 /// Pushes the approved head.
 pub(super) fn send(out: &Outward<'_>, change: &Change, to: &BranchMove) -> Sent {
-    let (wt, env) = match out.checkout(change) {
-        Ok(checkout) => checkout,
+    let way = match out.way(change) {
+        Ok(way) => way,
         Err(e) => return Sent::Refused(format!("{e:#}")),
     };
-    match land::push(&wt, &env, Instant::now() + LIMIT, &to.head, &to.branch) {
-        Pushed::Served => Sent::Done(page(out, to)),
+    let until = Instant::now() + LIMIT;
+    let what = (to.head.as_str(), to.branch.as_str());
+    match land::push(&way.wt, &way.env, until, &way.address, what) {
+        Pushed::Served => {
+            // A push to an address leaves origin's branch here as it was.
+            if let Err(e) = way.fetch(Instant::now() + LIMIT, &to.branch) {
+                crate::human::warn(&format!(
+                    "{} was pushed, but origin/{} here is not up to date: {e:#}",
+                    to.branch, to.branch
+                ));
+            }
+            Sent::Done(page(out, to))
+        }
         Pushed::Not(why) => Sent::Refused(why),
         Pushed::Unknown(why) => Sent::Unknown(why),
     }
+}
+
+/// Whether GitHub has the branch at the very head `to` names, now.
+pub(super) fn at_head(out: &Outward<'_>, change: &Change, to: &BranchMove) -> Result<()> {
+    let at = out.way(change)?.head(Instant::now() + LIMIT, &to.branch)?;
+    exactly(at.as_deref(), to).map_err(|why| anyhow::anyhow!(why))
 }
 
 #[cfg(test)]
@@ -383,11 +496,16 @@ mod tests {
             );
         }
         git(wt, &["remote", "set-url", "origin", clean]);
-        for key in ["http.extraHeader", "http.https://github.com/.extraheader"] {
+        for key in [
+            "http.extraHeader",
+            "http.https://github.com/.extraheader",
+            "http.https://*.com/.extraheader",
+            "http.https://github.com/acme/.extraheader",
+        ] {
             git(wt, &["config", key, "Authorization: basic t0ken"]);
             let err = said().err().unwrap_or_default();
             assert!(
-                err.contains("another login") && !err.contains("t0ken"),
+                err.contains("may carry another login") && !err.contains("t0ken"),
                 "{key}: {err}"
             );
             git(wt, &["config", "--unset", key]);
@@ -396,7 +514,7 @@ mod tests {
             wt,
             &["config", "http.https://example.com/.extraheader", "X: y"],
         );
-        assert_eq!(said(), Ok(()));
+        assert_eq!(said(), Ok(clean.to_owned()));
     }
 
     #[test]
@@ -410,6 +528,7 @@ mod tests {
             },
             commits: (0..n).map(|i| format!("c{i} feat: part {i}")).collect(),
             files: "1 file changed".into(),
+            ahead: false,
         };
         assert_eq!(
             going(1, None).shown(),
@@ -425,5 +544,59 @@ mod tests {
             "{long}"
         );
         assert!(!long.contains("c30 "), "{long}");
+    }
+
+    #[test]
+    fn git_is_given_the_checked_address_and_rewrites_it_no_more() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let wt = tmp.path();
+        git(wt, &["init", "-q"]);
+        git(
+            wt,
+            &["remote", "add", "origin", "git@github.com:acme/shop.git"],
+        );
+        // As kitchn's own settings do, and as many people have it.
+        git(
+            wt,
+            &[
+                "config",
+                "url.https://github.com/.insteadOf",
+                "git@github.com:",
+            ],
+        );
+        git(
+            wt,
+            &[
+                "config",
+                "url.git@github.com:.pushInsteadOf",
+                "https://github.com/",
+            ],
+        );
+        let way =
+            Way::new(wt.to_owned(), alone(), "acme/shop").unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(way.address, "https://github.com/acme/shop.git");
+        // origin led elsewhere since: the address stays.
+        git(wt, &["remote", "set-url", "origin", &way.address]);
+        let to = |env: &land::Env| {
+            land::git(wt, env, &["remote", "get-url", "--push", "origin"]).unwrap_or_default()
+        };
+        assert_eq!(to(&alone()).trim(), "git@github.com:acme/shop.git");
+        assert_eq!(to(&way.env).trim(), way.address);
+    }
+
+    #[test]
+    fn only_the_very_head_will_do_for_a_pull_request() {
+        let to = BranchMove {
+            branch: "dana/euro".into(),
+            from: None,
+            head: "a".repeat(40),
+            tree: "b".repeat(40),
+        };
+        assert_eq!(exactly(Some(&to.head), &to), Ok(()));
+        assert!(exactly(None, &to).is_err_and(|e| e == "dana/euro is not on GitHub"));
+        assert!(
+            exactly(Some(&"c".repeat(40)), &to)
+                .is_err_and(|e| e.contains("is at cccccccccccc, not at aaaaaaaaaaaa"))
+        );
     }
 }

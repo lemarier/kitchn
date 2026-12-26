@@ -657,7 +657,10 @@ branch on GitHub, the repository or the account changed since, it is refused
 and nothing goes out. A head that is there already is not pushed again.
 
 It never forces, and never pushes the branch the work lands on: `kitchn land`
-does that. When GitHub's answer is lost, kitchn says it does not know, keeps
+does that. It sends the branch alone, no tags and no submodule's branch, to the
+address it checked. An address of origin that holds a login, or a header git is
+set to send to GitHub (`http.extraHeader`), is refused. The rest of your git
+settings and the repository's hooks apply as they do to `git push`. When GitHub's answer is lost, kitchn says it does not know, keeps
 the record, and looks on GitHub before it does anything else. GitLab, Azure
 DevOps and an adopted request from a fork are refused: push those yourself.
 
@@ -678,7 +681,8 @@ it and attaches its number to the cook.
 When the branch has an open pull request into that target already, no second
 one is opened. One that differs from what you ask for is named with what
 differs, and nothing is sent; when only its head is behind, `kitchn push`
-updates it. The limits of [`kitchn push`](#kitchn-push) hold here too.
+updates it. A branch that has more on GitHub than the approved head is refused
+too: its pull request would open with commits you did not see. The limits of [`kitchn push`](#kitchn-push) hold here too.
 
 ```sh
 kitchn pr view <number> [-C <dir>] [--all]
@@ -702,8 +706,8 @@ kitchn comment <number> --body-file <path> [-C <dir>] [--ask]
 `--ask` puts the whole comment on the board. "post it" approves that text on
 that number, once, and only from you: the sous-chef cannot hand on your
 answer. The same command without `--ask` then posts it. kitchn adds a
-hidden line that names the question, so that it can find the post again when
-GitHub's answer was lost. Text that
+hidden line with a random id, so that it can find the post again when GitHub's
+answer was lost. Text that
 holds invisible characters or looks like it holds a secret is refused.
 
 ### `kitchn issue`
@@ -727,7 +731,7 @@ it.
 An agent asks first: `--ask` asks you on the board's Questions tab to approve
 exactly this title, labels and body, and the same command without `--ask`
 creates the issue once. The sous-chef's is approved with "create it", on
-GitHub only. kitchn adds a hidden line naming the question to that one too. An issue drafter's is approved with "do all of it", and only in
+GitHub only. kitchn adds a hidden line with a random id to that one too. An issue drafter's is approved with "do all of it", and only in
 the drafter's own repository. Other workers create no issues.
 
 `issue view` prints an issue's text and its newest 100 comments, as

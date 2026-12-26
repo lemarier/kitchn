@@ -57,6 +57,7 @@ pub fn open(args: OpenArgs) -> Result<()> {
     let project = crate::workspace::project_of(&home, &cook.root);
     let out = Outward::open(&home, &project, &cook.repo, Operation::OpenPr)?;
     let going = Going::read(&out, &cook, AskAction::Pr)?;
+    going.not_ahead()?;
     let base = args
         .base
         .or_else(|| land::default_onto(&cook))
@@ -121,7 +122,8 @@ pub(super) fn one_title(title: &str) -> Result<String> {
 /// Refuses a target branch GitHub does not have.
 fn on_github(out: &Outward<'_>, wt: &Path, base: &str) -> Result<()> {
     let until = Instant::now() + LIMIT;
-    if push::remote_head(wt, &out.git_env()?, until, base)?.is_none() {
+    let way = push::Way::new(wt.to_owned(), out.git_env()?, &out.slug)?;
+    if way.head(until, base)?.is_none() {
         bail!(
             "{} has no branch {base}: push it first, or pass --base; nothing was sent",
             out.slug
@@ -268,9 +270,18 @@ pub(super) fn send(out: &Outward<'_>, change: &Change, to: &BranchMove, request:
             not @ (Sent::Refused(_) | Sent::Unknown(_)) => return not,
         }
     }
+    let note = if pushes {
+        " (its branch was pushed)"
+    } else {
+        ""
+    };
+    // A pull request holds whatever its branch is at: only what was approved.
+    if let Err(e) = push::at_head(out, change, to) {
+        return Sent::Refused(format!("{e:#}{note}"));
+    }
     match out.api.post(&format!("repos/{}/pulls", out.slug), request) {
-        Sent::Refused(why) if pushes => Sent::Refused(format!("{why} (its branch was pushed)")),
-        sent @ (Sent::Done(_) | Sent::Refused(_) | Sent::Unknown(_)) => sent,
+        Sent::Refused(why) => Sent::Refused(format!("{why}{note}")),
+        sent @ (Sent::Done(_) | Sent::Unknown(_)) => sent,
     }
 }
 

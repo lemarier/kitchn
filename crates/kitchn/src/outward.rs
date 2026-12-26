@@ -18,7 +18,6 @@ pub mod push;
 pub mod read;
 
 use std::fmt;
-use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::Home;
@@ -192,11 +191,11 @@ impl<'a> Outward<'a> {
         })
     }
 
-    /// The folder and git environment for the branch of `change`'s task.
-    fn checkout(&self, change: &Change) -> Result<(PathBuf, Vec<(String, String)>)> {
+    /// The way to GitHub from the folder of `change`'s task.
+    fn way(&self, change: &Change) -> Result<push::Way> {
         let cook = self.home.load(&change.task)?;
         let (wt, _) = crate::land::checkout_of(&cook)?;
-        Ok((wt, self.git_env()?))
+        push::Way::new(wt, self.git_env()?, &self.slug)
     }
 
     /// git's settings to reach GitHub as the account.

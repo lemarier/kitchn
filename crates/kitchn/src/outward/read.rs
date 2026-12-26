@@ -177,18 +177,24 @@ fn comments(api: &Api, slug: &str, number: u64) -> Result<String> {
         String::new()
     };
     let mut page = format!("\n## Comments ({}{left_out})\n", newest.len());
-    for c in &newest {
-        page.push_str(&said(c, "/created_at", ""));
+    for (n, c) in newest.iter().enumerate() {
+        let n = older.saturating_add(n).saturating_add(1);
+        page.push_str(&said(&format!("Comment {n}"), c, "/created_at"));
     }
     Ok(page)
 }
 
-/// One comment or review, under who wrote it and when.
-fn said(c: &Value, when: &str, state: &str) -> String {
-    format!(
-        "\n### {}, {}{state}\n\n{}\n",
+/// One comment or review under `heading`: who wrote it and when are quoted
+/// with its text, as all that GitHub gives.
+fn said(heading: &str, c: &Value, when: &str) -> String {
+    let by = format!(
+        "By: {}, {}",
         word(text(c, "/user/login")),
-        word(text(c, when)),
+        word(text(c, when))
+    );
+    format!(
+        "\n### {heading}\n\n{}\n>\n{}\n",
+        quote(&by),
         quoted(text(c, "/body"))
     )
 }
@@ -216,14 +222,20 @@ fn reviews(api: &Api, slug: &str, number: u64) -> Result<String> {
         found.len(),
         if more { ", newer ones not shown" } else { "" }
     );
-    for r in &found {
-        let state = format!(", {}", word(text(r, "/state")).to_lowercase());
-        page.push_str(&said(r, "/submitted_at", &state));
+    for (n, r) in found.iter().enumerate() {
+        let state = match text(r, "/state") {
+            "APPROVED" => ", approved",
+            "CHANGES_REQUESTED" => ", changes requested",
+            "DISMISSED" => ", dismissed",
+            _ => "",
+        };
+        let heading = format!("Review {}{state}", n.saturating_add(1));
+        page.push_str(&said(&heading, r, "/submitted_at"));
     }
     Ok(page)
 }
 
-/// The review threads `which` names: each under its file and line.
+/// The review threads `which` names, each with its file and line.
 fn threads(threads: &[Thread], which: Threads) -> String {
     let resolved = threads.iter().filter(|t| t.is_resolved).count();
     let open = threads.len() - resolved;
@@ -236,18 +248,29 @@ fn threads(threads: &[Thread], which: Threads) -> String {
     if threads.len() == 100 {
         page.push_str("\nThe first 100 only: there may be more.\n");
     }
-    for t in threads {
+    for (n, t) in threads.iter().enumerate() {
         let state = match (t.is_resolved, which) {
             (false, Threads::All | Threads::Unresolved) => "",
             (true, Threads::All) => ", resolved",
             (true, Threads::Unresolved) => continue,
         };
         let line = t.line.map_or_else(String::new, |l| format!(":{l}"));
-        let _ = writeln!(page, "\n### {}{line}{state}", word(&t.path));
-        for c in &t.comments.nodes {
+        let _ = writeln!(
+            page,
+            "\n### Thread {}{state}\n\n{}",
+            n.saturating_add(1),
+            quote(&format!("On: {}{line}", word(&t.path)))
+        );
+        for (n, c) in t.comments.nodes.iter().enumerate() {
             let who = c.author.as_ref().and_then(|a| a.login.as_deref());
             let who = word(who.unwrap_or("someone"));
-            let _ = writeln!(page, "\n{who}:\n\n{}", quoted(&c.body));
+            let _ = writeln!(
+                page,
+                "\n#### Comment {}\n\n{}\n>\n{}",
+                n.saturating_add(1),
+                quote(&format!("By: {who}")),
+                quoted(&c.body)
+            );
         }
         if t.comments.nodes.len() == 20 {
             page.push_str("\nThe first 20 comments only: there may be more.\n");
@@ -310,11 +333,13 @@ mod tests {
             "{open}"
         );
         assert!(
-            open.contains("### src/a.rs:12\n\ndana:\n\n> \\# Rename this\n"),
+            open.contains("### Thread 1\n\n> On: src/a.rs:12\n\n#### Comment 1\n\n> By: dana\n>\n> \\# Rename this\n"),
             "{open}"
         );
-        assert!(!open.contains("### src/a.rs, resolved"), "{open}");
-        assert!(threads(&found, Threads::All).contains("### src/a.rs, resolved\n"));
+        assert!(!open.contains("### Thread 2"), "{open}");
+        assert!(
+            threads(&found, Threads::All).contains("### Thread 2, resolved\n\n> On: src/a.rs\n")
+        );
         assert!(threads(&[], Threads::All).contains("(0 open, 0 resolved)"));
     }
 }

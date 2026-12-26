@@ -10,8 +10,8 @@ use crate::harness::{ACCOUNT, Kitchen, wait_for};
 use crate::test_exe;
 
 /// A git transport for `https://github.com/acme/shop.git` that reaches the
-/// kitchen's bare repository instead: `remote.origin.vcs` names it, so git
-/// still says the address is GitHub's. With a file `cut` beside it the
+/// kitchen's bare repository instead: `remote.<name>.vcs` names it, for
+/// origin and for the address itself, so git still says it is GitHub's. With a file `cut` beside it the
 /// push goes through and its answer is lost.
 const TRANSPORT: &str = r#"#!/bin/sh
 while read -r line; do
@@ -21,6 +21,7 @@ while read -r line; do
     "connect git-upload-pack") echo; exec git upload-pack 'BARE' ;;
     "connect git-receive-pack")
       echo
+      echo "$1" >> 'FAKES/pushed-to'
       if [ -e 'FAKES/cut' ]; then git receive-pack 'BARE'; touch 'FAKES/down'; exit 1; fi
       exec git receive-pack 'BARE' ;;
   esac
@@ -59,6 +60,16 @@ impl Shop {
             ],
         );
         k.git(&repo, &["config", "remote.origin.vcs", "bare"]);
+        let address = "remote.https://github.com/acme/shop.git";
+        k.git(
+            &repo,
+            &[
+                "config",
+                &format!("{address}.url"),
+                "https://github.com/acme/shop.git",
+            ],
+        );
+        k.git(&repo, &["config", &format!("{address}.vcs"), "bare"]);
         let config = json!({"projects": {"shop": {
             "ghUser": ACCOUNT,
             "commit": {"name": "E2E Cook", "email": "cook@example.com", "signing": {"sign": "off"}}
@@ -151,6 +162,14 @@ fn a_push_waits_for_the_owner_and_sends_exactly_the_approved_head_once() {
 
     s.sous(&["push", &s.id]).ok("the approved push");
     assert_eq!(s.on_origin(), head);
+    let tracked = format!("refs/remotes/origin/{}", s.branch);
+    assert_eq!(s.k.git(&s.wt, &["rev-parse", &tracked]), head);
+    // git was given the address that was checked, not origin's name.
+    let to = std::fs::read_to_string(s.k.fakes().join("pushed-to"));
+    assert_eq!(
+        to.ok().as_deref(),
+        Some("https://github.com/acme/shop.git\n")
+    );
     let again = s.sous(&["push", &s.id]).ok("the same push");
     has(&again.stdout, "is there already");
 
@@ -385,6 +404,56 @@ fn a_lost_pull_request_with_another_in_its_place_ends_and_frees_the_branch() {
     assert_eq!(s.k.gh_writes().len(), 1);
 }
 
+/// Pushes a commit on top of the branch on GitHub, as someone else would.
+fn on_top(s: &Shop) -> String {
+    let bare = s.k.root().join("remote/shop.git");
+    let branch = format!("refs/heads/{}", s.branch);
+    let tree = format!("{branch}^{{tree}}");
+    let args = ["commit-tree", "-p", &branch, "-m", "feat: theirs", &tree];
+    let theirs = s.k.git(&bare, &args);
+    s.k.git(&bare, &["update-ref", &branch, &theirs]);
+    theirs
+}
+
+#[test]
+fn no_pull_request_opens_on_a_branch_that_is_ahead_of_the_approved_head() {
+    let s = Shop::new();
+    let args = ["pr", "open", s.id.as_str(), "--title", "feat: show euros"];
+    let ask = [&args[..], &["--ask"]].concat();
+    s.k.kitchn(&ask).ok("the owner asks");
+    s.answer("1", "open it");
+    // Someone pushes on top the moment the branch is there.
+    let hook = s.k.root().join("remote/shop.git/hooks/post-receive");
+    std::fs::create_dir_all(hook.parent().unwrap_or(&hook)).unwrap_or_else(|e| unreachable!("{e}"));
+    test_exe::write(
+        &hook,
+        "#!/bin/sh\nread -r _ new ref\ngit update-ref \"$ref\" \"$(git -c user.name=Lee -c user.email=lee@acme.test commit-tree -p \"$new\" -m theirs \"$new^{tree}\")\"\n",
+    );
+    let said = s.refused(&args);
+    has(&said, &format!("{} on GitHub is at ", s.branch));
+    has(&said, "(its branch was pushed)");
+    assert_ne!(s.on_origin(), s.head());
+    assert_eq!(s.k.gh_writes().len(), 0);
+    // It is not even asked for.
+    has(&s.refused(&ask), "take in what was pushed there first");
+    assert_eq!(s.k.questions("shop-sous").len(), 1);
+}
+
+#[test]
+fn a_pushed_branch_is_looked_at_again_before_its_pull_request_opens() {
+    let s = Shop::new();
+    s.k.kitchn(&["push", &s.id, "--ask"]).ok("the owner asks");
+    s.answer("1", "push it");
+    s.k.kitchn(&["push", &s.id]).ok("the approved push");
+    let args = ["pr", "open", s.id.as_str(), "--title", "feat: show euros"];
+    s.k.kitchn(&[&args[..], &["--ask"]].concat())
+        .ok("the owner asks");
+    s.answer("2", "open it");
+    on_top(&s);
+    has(&s.refused(&args), "take in what was pushed there first");
+    assert_eq!(s.k.gh_writes().len(), 0);
+}
+
 #[test]
 fn a_pull_request_that_never_arrived_needs_a_new_yes_that_says_so() {
     let s = Shop::new();
@@ -433,7 +502,7 @@ fn a_comment_goes_out_once_word_for_word_after_the_owners_own_yes() {
     let said = q["text"].as_str().unwrap_or_default();
     has(said, "Comment on issue #7 in acme/shop as shop-bot?");
     has(said, "The comment:\n\nIt ships on Monday.");
-    has(said, "kitchn adds a hidden line that names this question");
+    has(said, "kitchn adds a hidden line with a random id");
     assert!(!said.contains('\u{1b}'), "{said}");
     let relayed = sous(&["answer", "--relayed", "--q", "1", "shop-sous", "post it"]);
     has(&relayed.stderr, "is never relayed");
@@ -460,11 +529,15 @@ fn a_comment_goes_out_once_word_for_word_after_the_owners_own_yes() {
     std::fs::write(&hosts, ACCOUNT).unwrap_or_else(|e| unreachable!("{e}"));
     sous(&args).ok("the approved comment");
     has(&sous(&args).stderr, "was used already");
+    let record = k.kr_home().join("tasks/shop-sous/writes/q1.json");
+    let record = crate::harness::read_json(&record);
+    let mark = record["mark"].as_str().unwrap_or_default();
+    assert!(!mark.is_empty() && !mark.contains("shop"), "{record}");
     let writes = k.gh_writes();
     assert_eq!(writes.len(), 1);
     assert_eq!(
         writes[0]["input"]["body"],
-        "It ships on Monday.\n\n<!-- kitchn-write shop-sous-q1 -->"
+        format!("It ships on Monday.\n\n<!-- kitchn-write {mark} -->")
     );
 }
 
@@ -616,7 +689,10 @@ fn an_agent_without_a_login_reads_an_issue_and_a_pull_requests_threads() {
     assert!(!issue.stdout.contains("> comment 30."), "{}", issue.stdout);
     let pull = read(&["pr", "view", "8", "-C", &dir]).ok("the pull request");
     has(&pull.stdout, "Pull request #8 in acme/shop: open");
-    has(&pull.stdout, "### euro.txt:3\n\ndana:\n\n> Round it.");
+    has(
+        &pull.stdout,
+        "### Thread 1\n\n> On: euro.txt:3\n\n#### Comment 1\n\n> By: dana\n>\n> Round it.",
+    );
     has(
         &read(&["issue", "view", "9", "-C", &dir]).stderr,
         "Not Found",

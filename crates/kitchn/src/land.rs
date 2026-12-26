@@ -387,14 +387,19 @@ pub(crate) fn default_onto(cook: &TaskMeta) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The heads origin serves for these branches, by branch (absent: none).
+/// The remote kitchn lands on.
+const ORIGIN: &str = "origin";
+
+/// The heads `remote`, a name or an address, serves for these branches, by
+/// branch (absent: none).
 pub(crate) fn remote_heads(
     wt: &Path,
     env: &Env,
     until: Instant,
+    remote: &str,
     branches: &[&str],
 ) -> Result<Vec<Option<String>>> {
-    let mut args = vec!["ls-remote".to_owned(), "origin".to_owned()];
+    let mut args = vec!["ls-remote".to_owned(), remote.to_owned()];
     args.extend(branches.iter().map(|b| format!("refs/heads/{b}")));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = git_remote(wt, env, until, &refs).context("asking origin for its branches")?;
@@ -410,14 +415,16 @@ pub(crate) fn remote_heads(
         .collect())
 }
 
-/// Fetches these branches of origin into their remote-tracking refs.
+/// Fetches these branches of `remote`, origin or its address, into origin's
+/// remote-tracking refs.
 pub(crate) fn fetch<'a>(
     wt: &Path,
     env: &Env,
     until: Instant,
+    remote: &str,
     branches: impl Iterator<Item = &'a str>,
 ) -> Result<()> {
-    let mut args = vec!["fetch".to_owned(), "-q".to_owned(), "origin".to_owned()];
+    let mut args = vec!["fetch".to_owned(), "-q".to_owned(), remote.to_owned()];
     args.extend(branches.map(|b| format!("+refs/heads/{b}:refs/remotes/origin/{b}")));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     git_remote(wt, env, until, &args).context("fetching from origin")?;

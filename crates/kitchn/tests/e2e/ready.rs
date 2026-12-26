@@ -576,7 +576,7 @@ fn a_cook_whose_lower_pull_request_closes_is_told_again_once() {
     };
     let ready = format!("{id} is ready ");
     let closed = "#7, which it is stacked on, was closed without merging";
-    let on_top = "with --base trolley";
+    let on_top = "with kitchn pr open --base trolley";
     assert_eq!((lines(&ready), lines(on_top), lines(closed)), (1, 1, 0));
 
     // The same head, twice: the new line once, nothing on top of #7.

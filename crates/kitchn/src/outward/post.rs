@@ -1,13 +1,13 @@
 //! `kitchn comment`, and the sous-chef's `kitchn issue new`: text that goes
 //! out on GitHub once the owner approved every word of it.
 //!
-//! What is posted carries a hidden marker naming its question, so that one
-//! whose answer was lost is found again.
+//! What is posted carries a hidden marker, the approval's random id, so that
+//! one whose answer was lost is found again.
 
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use kitchn_core::{Home, TaskId};
+use kitchn_core::Home;
 use serde_json::{Value, json};
 
 use super::api::{self, Api};
@@ -19,7 +19,7 @@ use crate::repo::Repo;
 
 /// What the question says of the marker ([`marker`]).
 const HIDDEN: &str =
-    "kitchn adds a hidden line that names this question, so that it can find the post again.";
+    "kitchn adds a hidden line with a random id, so that it can find the post again.";
 
 /// The most items GitHub lists on a page.
 const PAGE: usize = 100;
@@ -172,14 +172,15 @@ pub(super) fn list(
     }
 }
 
-/// The hidden line that names the approval a text went out with.
-fn marker(sous: &TaskId, question: u32) -> String {
-    format!("<!-- kitchn-write {sous}-q{question} -->")
+/// The hidden line that goes out with the text of `a`: anyone may read it,
+/// so it says nothing of the project.
+fn marker(a: &Approval) -> String {
+    format!("<!-- kitchn-write {} -->", a.mark)
 }
 
 /// `body` with the marker of `a`.
 fn marked(a: &Approval, body: &str) -> String {
-    let mark = marker(&a.change.task, a.question);
+    let mark = marker(a);
     if body.is_empty() {
         mark
     } else {
@@ -190,7 +191,7 @@ fn marked(a: &Approval, body: &str) -> String {
 /// The page of what the account posted with the marker of `a`, among
 /// `posted`.
 fn carrying(posted: &[Value], a: &Approval) -> Option<String> {
-    let mark = marker(&a.change.task, a.question);
+    let mark = marker(a);
     posted
         .iter()
         .find(|p| {
@@ -245,12 +246,15 @@ pub(super) fn send_issue(
 
 #[cfg(test)]
 mod tests {
+    use kitchn_core::TaskId;
+
     use super::*;
     use crate::approval::exact::Stage;
 
-    fn posted(question: u32) -> Approval {
+    fn posted(mark: &str) -> Approval {
         Approval {
-            question,
+            question: 3,
+            mark: mark.into(),
             text: String::new(),
             asked_at: String::new(),
             change: crate::approval::exact::Change {
@@ -272,16 +276,19 @@ mod tests {
 
     #[test]
     fn a_lost_post_is_known_by_its_own_marker_from_its_own_account() {
-        let a = posted(3);
+        let a = posted("1f0c");
         let of =
             |body: &str, by: &str| json!({"body": body, "user": {"login": by}, "html_url": "page"});
         let body = marked(&a, "Done.");
-        assert_eq!(body, "Done.\n\n<!-- kitchn-write shop-sous-q3 -->");
+        assert_eq!(body, "Done.\n\n<!-- kitchn-write 1f0c -->");
         let found = |p: Value| carrying(&[of("hello", "shop-bot"), p], &a);
         assert_eq!(found(of(&body, "Shop-Bot")).as_deref(), Some("page"));
         assert_eq!(found(of("Done.", "shop-bot")), None);
-        assert_eq!(found(of(&marked(&posted(31), "Done."), "shop-bot")), None);
+        assert_eq!(
+            found(of(&marked(&posted("1f0c7"), "Done."), "shop-bot")),
+            None
+        );
         assert_eq!(found(of(&body, "stranger")), None, "a stranger copied it");
-        assert_eq!(marked(&a, ""), "<!-- kitchn-write shop-sous-q3 -->");
+        assert_eq!(marked(&a, ""), "<!-- kitchn-write 1f0c -->");
     }
 }

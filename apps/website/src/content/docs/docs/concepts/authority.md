@@ -25,7 +25,8 @@ On GitHub, `kitchn push`, `kitchn pr open`, `kitchn comment` and the
 sous-chef's `kitchn issue new` ask with their own `--ask`. Your yes is then
 tied to that exact change: the project, account, repository, task, branch,
 commit and text. kitchn refuses anything else, uses it once, and says so when
-it cannot tell whether the change went out. See
+it cannot tell whether the change went out. A comment is approved only on the
+board or in your own terminal: the sous-chef cannot hand on that answer. See
 [`kitchn push`](/docs/reference/cli/#kitchn-push).
 
 ## What each station may do

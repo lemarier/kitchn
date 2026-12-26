@@ -178,7 +178,8 @@ nothing it reads can move:
   creates its issues and a tracking issue, only after you approve.
 - `kitchn issue draft "<title>"` opens a tab that drafts an issue with you;
   `kitchn issue new` creates one at once from your terminal, and from the
-  sous-chef once you approved it.
+  sous-chef once you approved it. The sous-chef's works on GitHub only:
+  elsewhere, run the command yourself or draft the issue.
 
 On GitHub, `kitchn next` (and the board's Issues view) ranks open issues:
 ready ones first, then those that can stack on an unmerged branch, and why the

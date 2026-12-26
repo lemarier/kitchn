@@ -295,6 +295,11 @@ impl Change {
         }
     }
 
+    /// Whether it is made in the repository and as the account `other` is.
+    fn same_place(&self, other: &Self) -> bool {
+        self.repo == other.repo && self.account == other.account
+    }
+
     /// How `now` differs from this, the approved one.
     fn differs(&self, now: &Self) -> String {
         if self.repo != now.repo {
@@ -371,6 +376,9 @@ pub struct Approval {
     pub asked_at: String,
     /// The write.
     pub change: Change,
+    /// A random id, the only thing a post says of its approval: it is found
+    /// again by it.
+    pub mark: String,
     /// Who approved it, once used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<Approver>,
@@ -487,7 +495,8 @@ impl<'a> Approvals<'a> {
     }
 
     /// Those of `change`'s task whose write is of its kind and has no known
-    /// outcome.
+    /// outcome. One made in another repository or as another account is left
+    /// out: this one's code host cannot tell of it, so it stays unknown.
     ///
     /// # Errors
     /// When the approvals cannot be read.
@@ -497,6 +506,7 @@ impl<'a> Approvals<'a> {
             .all()?
             .into_iter()
             .filter(|a| a.unsettled() && a.change.task == change.task)
+            .filter(|a| a.change.same_place(change))
             .filter(|a| std::mem::discriminant(&a.change.effect) == kind)
             .collect())
     }
@@ -509,6 +519,7 @@ impl<'a> Approvals<'a> {
     pub fn lost(&self, change: &Change) -> Result<Option<u32>> {
         let last = self.all()?.into_iter().rfind(|a| {
             a.change.task == change.task
+                && a.change.same_place(change)
                 && a.change.effect.same_write(&change.effect)
                 && a.stage != Stage::Asked
         });
@@ -553,6 +564,7 @@ impl<'a> Approvals<'a> {
             text: text.to_owned(),
             asked_at: now.clone(),
             change,
+            mark: uuid::Uuid::new_v4().to_string(),
             approved: None,
             stage: Stage::Asked,
         };
@@ -840,6 +852,31 @@ mod tests {
         // Asked and approved again, it counts again.
         k.approved(&change);
         ok(k.writes().claim(&change));
+    }
+
+    #[test]
+    fn an_unknown_write_is_looked_up_only_where_it_was_made() {
+        let k = Kit::new();
+        let change = k.change("shop-i7");
+        let moved = Change {
+            repo: "acme/moved".into(),
+            ..change.clone()
+        };
+        let other = Change {
+            account: "dana".into(),
+            ..change.clone()
+        };
+        k.approved(&change);
+        let a = ok(k.writes().claim(&change));
+        for now in [&moved, &other] {
+            assert_eq!(ok(k.writes().unsettled(now)), []);
+        }
+        assert_eq!(ok(k.writes().unsettled(&change)), std::slice::from_ref(&a));
+        ok(k.writes().end(a.clone(), Stage::Lost { at: "now".into() }));
+        for now in [&moved, &other] {
+            assert_eq!(ok(k.writes().lost(now)), None);
+        }
+        assert_eq!(ok(k.writes().lost(&change)), Some(a.question));
     }
 
     #[test]

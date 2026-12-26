@@ -23,6 +23,8 @@ from record import (
     masked,
     needs_codex_login,
     pacer,
+    prepare,
+    printable,
     problems,
     retime,
     scene_env,
@@ -329,7 +331,64 @@ class ClosedRex:
     """A rex whose blocks are all gone."""
 
     def run(self, *args, check=True):
+        if args[0] == "ls":
+            return '{"sessions": [{"label": "acme"}]}'
+        if args[:2] == ("block", "ls"):
+            return '{"blocks": []}'
         raise RexError(f"rex {' '.join(args)}: block not found")
+
+
+class FlakyRex:
+    """A server that has block:1 but fails to capture it, `failures` times."""
+
+    def __init__(self, failures):
+        self.failures = failures
+
+    def run(self, *args, check=True):
+        if args[0] == "ls":
+            return '{"sessions": [{"label": "acme"}]}'
+        if args[:2] == ("block", "ls"):
+            return '{"blocks": [{"block_id": "block:1"}]}'
+        if self.failures:
+            self.failures -= 1
+            raise RexError("timeout")
+        return "a\nb\nc\n"
+
+
+class Printable(unittest.TestCase):
+    def test_a_clean_screen_is_shown(self):
+        self.assertEqual(printable("\x1b[1mready\x1b[0m\r\n", ["pat-doe"]), "ready\n")
+
+    def test_what_a_row_shows_is_hidden(self):
+        self.assertEqual(printable("by pat-doe\r\nready", ["pat-doe"]), "by [hidden]\nready")
+
+    def test_what_wraps_over_two_rows_hides_the_screen(self):
+        self.assertEqual(printable("by pat-\r\ndoe", ["pat-doe"]), "[not shown: it holds something private]")
+
+
+class Prepare(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "root"
+        self.kitchn = Path(self.tmp.name) / "kitchn"
+        self.kitchn.write_text("")
+
+    def test_a_server_that_does_not_start_leaves_no_root(self):
+        with mock.patch("record.start_server", side_effect=SystemExit("no server")):
+            with self.assertRaises(SystemExit):
+                prepare(self.root, str(self.kitchn), {}, "brigade")
+        self.assertFalse(self.root.exists())
+
+    def test_a_missing_kitchn_leaves_no_root(self):
+        with self.assertRaises(FileNotFoundError):
+            prepare(self.root, str(self.kitchn) + "-gone", {}, "brigade")
+        self.assertFalse(self.root.exists())
+
+    def test_a_started_scene_keeps_its_root(self):
+        with mock.patch("record.start_server", return_value=("proc", "unix:///x")):
+            self.assertEqual(prepare(self.root, str(self.kitchn), {}, "brigade"), ("proc", "unix:///x"))
+        self.assertTrue((self.root / "bin" / "kitchn").exists())
 
 
 class ScreenUnlessClosed(unittest.TestCase):
@@ -343,6 +402,14 @@ class ScreenUnlessClosed(unittest.TestCase):
     def test_an_attached_pane_that_closed_is_none(self):
         how = {"rows": 2, "attach": {"window": "cook:"}}
         self.assertIsNone(screen_unless_closed(ClosedRex(), "block:1", how))
+
+    def test_a_pane_that_is_still_there_is_read_again(self):
+        rex = FlakyRex(failures=1)
+        self.assertEqual(screen_unless_closed(rex, "block:1", {"rows": 2, "attach": {}}), "b\r\nc")
+
+    def test_a_pane_that_is_there_but_cannot_be_read_stops_the_recording(self):
+        with self.assertRaises(RexError):
+            screen_unless_closed(FlakyRex(failures=2), "block:1", {"rows": 2, "attach": {}})
 
     def test_a_pane_the_recorder_opened_still_fails(self):
         with self.assertRaises(RexError):
@@ -414,10 +481,10 @@ class Tabs(unittest.TestCase):
     def test_trim_keeps_what_is_seen_the_opening_screen_and_the_poster(self):
         frames = [[0.0, "a"], [1.0, "b"], [2.0, "c"], [5.0, "d"], [7.0, "e"], [8.0, "f"], [9.0, "g"]]
         kept = trim_hidden(frames, [(2.5, 6.0)])
-        self.assertEqual(kept, [[2.0, "c"], [5.0, "d"], [9.0, "g"]])
+        self.assertEqual(kept, [[0.0, "c"], [5.0, "d"], [9.0, "g"]])
 
     def test_trim_of_a_tab_never_shown_keeps_only_the_poster(self):
-        self.assertEqual(trim_hidden([[0.0, "a"], [1.0, "b"]], []), [[1.0, "b"]])
+        self.assertEqual(trim_hidden([[0.0, "a"], [1.0, "b"]], []), [[0.0, "b"]])
         self.assertEqual(trim_hidden([], [(0.0, 1.0)]), [])
 
 
@@ -481,19 +548,26 @@ class HomePathsTest(unittest.TestCase):
     def test_the_root_reads_as_home(self):
         root = Path("/tmp/ks-test")
         shown = home_paths("cwd /tmp/ks-test/acme-storefront and /private/tmp/ks-test/kr-home", root)
-        self.assertEqual(shown, "cwd ~/acme-storefront and ~/kr-home")
+        self.assertEqual(shown, "cwd ~/acme-storefront and ~/kr-home" + " " * (11 + 19))
 
     def test_a_root_cut_by_an_ellipsis_reads_as_home(self):
         shown = home_paths("cat ~/kr-home/working.md /tmp/ks…  0s", Path("/tmp/ks-test"))
-        self.assertEqual(shown, "cat ~/kr-home/working.md ~…  0s")
+        self.assertEqual(shown, "cat ~/kr-home/working.md ~…  0s" + " " * 6)
 
     def test_an_ellipsis_past_the_root_keeps_the_rest(self):
         shown = home_paths("/tmp/ks-test/acme-sto…", Path("/tmp/ks-test"))
-        self.assertEqual(shown, "~/acme-sto…")
+        self.assertEqual(shown, "~/acme-sto…" + " " * 11)
 
     def test_another_folder_cut_short_is_left_to_the_guard(self):
         shown = home_paths("/var/folders/x…", Path("/tmp/ks-test"))
         self.assertEqual(shown, "/var/folders/x…")
+
+    def test_a_coloured_band_keeps_its_width_and_style_to_the_end(self):
+        band = "\x1b[48;5;8m"
+        rows = f"{band}cat /tmp/ks-test/a   \x1b[0m\r\n{band}next                 \x1b[0m\r\nend"
+        shown = home_paths(rows, Path("/tmp/ks-test")).split("\r\n")
+        self.assertEqual(shown[0], f"{band}cat ~/a   " + " " * 11 + "\x1b[0m")
+        self.assertEqual(shown[1:], rows.split("\r\n")[1:])
 
     def test_a_screen_without_the_root_is_unchanged(self):
         self.assertEqual(home_paths("kitchn · acme", Path("/tmp/ks-test")), "kitchn · acme")

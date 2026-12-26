@@ -205,7 +205,9 @@ def start_server(root: Path) -> tuple[subprocess.Popen, str]:
     deadline = time.monotonic() + 15
     while not sock.exists():
         if proc.poll() is not None or time.monotonic() > deadline:
-            sys.exit(f"the scratch Rex server did not start; see {root / 'rex.log'}")
+            proc.kill()
+            said = (root / "rex.log").read_text(encoding="utf-8", errors="replace")[-2000:]
+            sys.exit(f"the scratch Rex server did not start:\n{printable(said, private_words())}")
         time.sleep(0.1)
     return proc, server
 
@@ -367,14 +369,33 @@ def home_paths(screen: str, root: Path) -> str:
     """`screen` with the scene's root folder shown as `~`, as if the scene
     ran in a home of its own: `/tmp/ks-cook/acme-storefront` reads
     `~/acme-storefront`. Both spellings of the root are rewritten, the
-    resolved one first (macOS shows /tmp as /private/tmp)."""
-    for prefix in sorted({str(root.resolve()), str(root)}, key=len, reverse=True):
-        screen = screen.replace(prefix, "~")
+    resolved one first (macOS shows /tmp as /private/tmp). A row keeps its
+    width: spaces in the style of its end make up for the shorter path, or
+    a coloured band would stop short of the pane's edge."""
+    prefixes = sorted({str(root.resolve()), str(root)}, key=len, reverse=True)
+    return "\n".join(home_row(row, prefixes) for row in screen.split("\n"))
+
+
+def home_row(row: str, prefixes: list[str]) -> str:
+    """One row of `home_paths`."""
+    was = len(row)
+    for prefix in prefixes:
+        row = row.replace(prefix, "~")
         # A path the screen cuts with an ellipsis inside the root:
         # `/tmp/ks…` reads `~…`.
         for end in range(len(prefix) - 1, prefix.index("/", 1), -1):
-            screen = screen.replace(prefix[:end] + "…", "~…")
-    return screen
+            row = row.replace(prefix[:end] + "…", "~…")
+    return widen(row, was - len(row))
+
+
+ROW_END = re.compile(r"(?:\x1b\[0?m)*\r?$")
+
+
+def widen(row: str, by: int) -> str:
+    """`row` with `by` more spaces at its end, before what resets its style."""
+    end = ROW_END.search(row)
+    at = end.start() if end else len(row)
+    return row[:at] + " " * by + row[at:]
 
 
 def leaks(screen: str, private: list[str]) -> list[str]:
@@ -402,6 +423,13 @@ def masked(screen: str, private: list[str]) -> str:
     for pattern in (COST, TOKENS, EMAIL, MACHINE_PATH):
         text = pattern.sub("[hidden]", text)
     return text
+
+
+def printable(screen: str, private: list[str]) -> str:
+    """`screen` as an error may print it: `masked`, or not at all when what
+    must be hidden runs over from one row to the next."""
+    text = masked(screen, private)
+    return "[not shown: it holds something private]" if leaks(text, private) else text
 
 
 def screen(rex: Rex, block: str, rows: int) -> str:
@@ -432,14 +460,27 @@ def pacer(times: list[float], speed: float, max_gap: float):
 def screen_unless_closed(rex: Rex, block: str, how: dict) -> str | None:
     """The pane's screen, or None once the block kitchn opened for it is
     gone: kitchn closes a finished cook's tab, and the pane then keeps the
-    last screen it showed. A block the recorder opened is never closed
-    under it, so its failure stops the recording."""
+    last screen it showed. A block that is still there is read once more,
+    and a second failure stops the recording, as a scene must not go on
+    with an old screen. A block the recorder opened is never closed under
+    it, so its failure stops the recording at once."""
     try:
         return screen(rex, block, how["rows"])
     except RexError:
         if "attach" not in how:
             raise
-        return None
+        if not is_open(rex, block):
+            return None
+        return screen(rex, block, how["rows"])
+
+
+def is_open(rex: Rex, block: str) -> bool:
+    """Whether any session still has `block`."""
+    return any(
+        b["block_id"] == block
+        for session in sessions(rex)
+        for b in json.loads(rex.run("block", "ls", "-s", session, "--json"))["blocks"]
+    )
 
 
 def retime(frames: list[list], played) -> list[list]:
@@ -462,7 +503,8 @@ def trim_hidden(frames: list[list], spans: list[tuple[float, float]]) -> list[li
     """`frames` without those nobody sees: a pane's frames while its tab is
     behind another are dropped, but for the last one before its tab comes
     to the front (the screen it opens on) and the final frame (its
-    poster)."""
+    poster). The first one kept plays from 0, so the panes, whose frames
+    are the scene's clock, still start together."""
     def seen(at: float) -> bool:
         return any(start <= at < stop for start, stop in spans)
 
@@ -472,7 +514,7 @@ def trim_hidden(frames: list[list], spans: list[tuple[float, float]]) -> list[li
         if before:
             opens.add(before[-1])
     last = len(frames) - 1
-    return [f for i, f in enumerate(frames) if seen(f[0]) or i in opens or i == last]
+    return from_zero([f for i, f in enumerate(frames) if seen(f[0]) or i in opens or i == last])
 
 
 def from_zero(frames: list[list]) -> list[list]:
@@ -561,6 +603,26 @@ def stop_processes(root: Path) -> None:
         time.sleep(1)
 
 
+def prepare(root: Path, kitchn: str, plan: dict, name: str) -> tuple[subprocess.Popen, str]:
+    """Makes the scene's root and starts its Rex server. When any of it
+    fails the root is removed, so the next recording can start."""
+    root.mkdir(parents=True)
+    try:
+        # kitchn runs from the root: briefs and hooks name this copy, not the
+        # build in someone's checkout. The agents run from its bin too, as
+        # links: ~/bin/codex, never a path in the recorder's home. So does rex,
+        # which kitchn runs and the scene's PATH does not otherwise reach.
+        programs = {a: p for a in ("rex", "codex", "claude") if (p := shutil.which(a))}
+        make_home(root, programs, recorders_codex_login())
+        shutil.copy2(kitchn, root / "bin" / "kitchn")
+        if needs_codex_login(plan, root):
+            sys.exit(f"{name}: the scene's Codex has no login in {root}/.codex: nothing recorded")
+        return start_server(root)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
 def record(kitchn: str, name: str) -> Path:
     spec = json.loads((HERE / f"{name}.json").read_text(encoding="utf-8"))
     if found := problems(spec):
@@ -569,20 +631,9 @@ def record(kitchn: str, name: str) -> Path:
     root = ROOT
     if root.exists():
         sys.exit(f"{root} exists: another recording runs, or one was stopped; remove it once none runs")
-    root.mkdir(parents=True)
-    # kitchn runs from the root: briefs and hooks name this copy, not the
-    # build in someone's checkout. The agents run from its bin too, as
-    # links: ~/bin/codex, never a path in the recorder's home. So does rex,
-    # which kitchn runs and the scene's PATH does not otherwise reach.
-    programs = {a: p for a in ("rex", "codex", "claude") if (p := shutil.which(a))}
-    make_home(root, programs, recorders_codex_login())
-    shutil.copy2(kitchn, root / "bin" / "kitchn")
+    proc, server = prepare(root, kitchn, plan, name)
     kitchn = str(root / "bin" / "kitchn")
     repo = root / "acme-storefront"
-    if needs_codex_login(plan, root):
-        shutil.rmtree(root)
-        sys.exit(f"{name}: the scene's Codex has no login in {root}/.codex: nothing recorded")
-    proc, server = start_server(root)
     rex = Rex(server)
     prompts = Prompts(rex, plan.get("prompts", []))
     try:
@@ -642,7 +693,7 @@ def record(kitchn: str, name: str) -> Path:
                 if "when" in step:
                     while step["when"] not in text_of(rex, blocks[pane]):
                         if time.monotonic() - start > seconds:
-                            last = home_paths(text_of(rex, blocks[pane]), root).rstrip()
+                            last = printable(home_paths(text_of(rex, blocks[pane]), root).rstrip(), private_words())
                             raise RexError(f"pane {pane} never showed {step['when']!r}; it shows:\n{last}")
                         time.sleep(0.5)
                     time.sleep(float(step.get("after", 0)))
@@ -695,12 +746,13 @@ def record(kitchn: str, name: str) -> Path:
             if d.is_alive():
                 sys.exit(f"{name}: a pane's steps ran past the {seconds}s recording")
             if d.error is not None:
+                private = private_words()
                 shown = "".join(
-                    f"\n--- {pane} ---\n" + ESCAPES.sub("", kept[-1][1]).replace("\r\n", "\n")
+                    f"\n--- {pane} ---\n" + printable(kept[-1][1], private)
                     for pane, kept in frames.items()
                     if kept
                 )
-                sys.exit(f"{name}: a pane's steps failed: {d.error}: nothing written; last screens:{shown}")
+                sys.exit(f"{name}: a pane's steps failed: {masked(str(d.error), private)}: nothing written; last screens:{shown}")
         time.sleep(SETTLE)
         sample(seconds)
 
@@ -708,7 +760,7 @@ def record(kitchn: str, name: str) -> Path:
         for pane, kept in frames.items():
             for at, text in kept:
                 if found := leaks(text, private):
-                    print(f"--- {pane} at {at}s, hidden ---\n{masked(text, private)}", file=sys.stderr)
+                    print(f"--- {pane} at {at}s, hidden ---\n{printable(text, private)}", file=sys.stderr)
                     sys.exit(f"{name}: pane {pane} at {at}s " + "; ".join(found) + ": nothing written")
 
         pace = plan.get("pace")

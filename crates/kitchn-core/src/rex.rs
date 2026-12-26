@@ -290,39 +290,15 @@ struct Whoami {
     endpoint: String,
 }
 
-/// A pane's size, as `block call size` gives it.
-#[derive(Debug, Deserialize)]
-struct PaneSize {
-    /// The sizes the apps showing the pane asked for; empty while none does.
-    #[serde(default)]
-    desired: Vec<serde_json::Value>,
-}
-
-/// Where a pane stands in its tab ([`RexCli::placed`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Placed {
-    /// The fraction of its split it has, from 0 to 1; `None` for a pane
-    /// that is alone in its tab.
-    pub share: Option<f64>,
-    /// Whether its tab is the one its session shows. An app may still be
-    /// showing another session.
-    pub active: bool,
-    /// Whether an app has claimed the pane, as it does with one it shows.
-    pub owned: bool,
-}
-
 /// `rex session inspect --json`.
 #[derive(Debug, Deserialize)]
 struct SessionView {
-    #[serde(default)]
-    active_window_id: Option<String>,
     windows: Vec<WindowView>,
 }
 
 /// One tab in it.
 #[derive(Debug, Deserialize)]
 struct WindowView {
-    window_id: String,
     layers: Vec<LayerView>,
 }
 
@@ -330,15 +306,6 @@ struct WindowView {
 #[derive(Debug, Deserialize)]
 struct LayerView {
     layout: LayoutNode,
-    blocks: Vec<BlockView>,
-}
-
-/// A pane in a layer.
-#[derive(Debug, Deserialize)]
-struct BlockView {
-    block_id: String,
-    #[serde(default)]
-    owner: Option<String>,
 }
 
 /// A place in a layer: a pane, or a split of two places.
@@ -380,18 +347,13 @@ impl LayoutNode {
 }
 
 impl SessionView {
-    /// Where `block` stands; `None` when no tab has it.
-    fn placed(&self, block: &str) -> Option<Placed> {
-        self.windows.iter().find_map(|w| {
-            w.layers.iter().find_map(|l| {
-                let found = l.blocks.iter().find(|b| b.block_id == block)?;
-                Some(Placed {
-                    share: l.layout.share_of(block),
-                    active: self.active_window_id.as_ref() == Some(&w.window_id),
-                    owned: found.owner.is_some(),
-                })
-            })
-        })
+    /// The fraction `block` has of its split; `None` for a pane alone in its
+    /// tab, or that no tab has.
+    fn share_of(&self, block: &str) -> Option<f64> {
+        self.windows
+            .iter()
+            .flat_map(|w| &w.layers)
+            .find_map(|l| l.layout.share_of(block))
     }
 }
 
@@ -404,42 +366,26 @@ fn answered(what: &str, answer: Option<String>) -> Result<String> {
 }
 
 impl RexCli {
-    /// Where `block` stands in its tab, from the layout Rex keeps whether or
-    /// not an app shows the tab; `None` when no tab has it.
+    /// The fraction `block` has of its split, from 0 to 1, from the layout
+    /// Rex keeps whether or not an app shows the tab; `None` when it is
+    /// alone in its tab, or no tab has it.
     ///
     /// # Errors
     /// [`Error::Rex`] when Rex refuses or answers something unexpected.
-    pub fn placed(&self, block: &BlockId) -> Result<Option<Placed>> {
+    pub fn split_share(&self, block: &BlockId) -> Result<Option<f64>> {
         let b = block.as_str();
         let text = self.must_on("session inspect", b, &["session", "inspect", b, "--json"])?;
         serde_json::from_str::<SessionView>(&text)
-            .map(|v| v.placed(b))
+            .map(|v| v.share_of(b))
             .map_err(|e| Error::Rex {
                 command: "session inspect".into(),
                 message: e.to_string(),
             })
     }
 
-    /// Whether an app has asked for a size for `block`. None does for a pane
-    /// it does not show, so a pane in a background tab may never have one.
-    ///
-    /// # Errors
-    /// [`Error::Rex`] when Rex refuses or answers something unexpected.
-    pub fn sized(&self, block: &BlockId) -> Result<bool> {
-        let b = block.as_str();
-        let what = "block call size";
-        let text = self.must_on(what, b, &["block", "call", "-s", b, "-b", b, "size"])?;
-        serde_json::from_str::<PaneSize>(&text)
-            .map(|s| !s.desired.is_empty())
-            .map_err(|e| Error::Rex {
-                command: what.into(),
-                message: e.to_string(),
-            })
-    }
-
     /// Moves the border between the panes `above` and `below` of one tab, so
     /// `above` has `percent` of their split; both keep running. Rex's answer
-    /// does not say where the border is: ask [`RexCli::placed`].
+    /// does not say where the border is: ask [`RexCli::split_share`].
     ///
     /// # Errors
     /// [`Error::Rex`], with Rex's own words, when it has no such call (added
@@ -1584,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panes_place_is_read_from_the_layout() {
+    fn a_panes_share_is_read_from_the_layout() {
         // As Rex 1.1.0 answers, less what kitchn does not read: a board
         // (b:2) over an agent (b:1) that has a pane on its right (b:3), and
         // a second tab with one pane.
@@ -1595,35 +1541,22 @@ mod tests {
               "blocks":[{"block_id":"b:1"},{"block_id":"b:2","owner":"client:1"},{"block_id":"b:3"}]}]},
             {"window_id":"w:2","layers":[{"layout":{"block_id":"b:4"},"blocks":[{"block_id":"b:4","owner":null}]}]}]}"#;
         let view: SessionView = serde_json::from_str(view).unwrap_or_else(|e| unreachable!("{e}"));
-        let at = |share, active, owned| {
-            Some(Placed {
-                share,
-                active,
-                owned,
-            })
-        };
-        assert_eq!(view.placed("b:2"), at(Some(0.8), true, true));
-        assert_eq!(view.placed("b:1"), at(Some(0.75), true, false));
-        assert_eq!(view.placed("b:3"), at(Some(0.25), true, false));
-        assert_eq!(view.placed("b:4"), at(None, false, false));
-        assert_eq!(view.placed("b:5"), None);
+        assert_eq!(view.share_of("b:2"), Some(0.8));
+        assert_eq!(view.share_of("b:1"), Some(0.75));
+        assert_eq!(view.share_of("b:3"), Some(0.25));
+        assert_eq!(view.share_of("b:4"), None, "alone in its tab");
+        assert_eq!(view.share_of("b:5"), None, "in no tab");
     }
 
     #[test]
-    fn an_answer_about_a_panes_place_or_size_that_does_not_read_is_an_error() {
+    fn an_answer_about_a_panes_share_that_does_not_read_is_an_error() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
         let bin = tmp.path().join("rex");
-        for (answer, sized) in [
-            (r#"echo '{"rows":24,"desired":[]}'"#, Some(false)),
-            (r#"echo '{"rows":12,"desired":[{"rows":12}]}'"#, Some(true)),
-            ("echo 'not json'", None),
-            ("exit 1", None),
-        ] {
+        for answer in ["echo 'not json'", "echo '{}'", "exit 1"] {
             crate::test_exe::write(&bin, &format!("#!/bin/sh\n{answer}\n"));
-            let rex = RexCli::with_bin(&bin);
-            assert_eq!(rex.sized(&block).ok(), sized, "{answer}");
-            assert!(rex.placed(&block).is_err(), "{answer}");
+            let share = RexCli::with_bin(&bin).split_share(&block);
+            assert!(matches!(share, Err(Error::Rex { .. })), "{answer}");
         }
     }
 

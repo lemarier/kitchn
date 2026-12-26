@@ -144,18 +144,26 @@ fn a_killed_test_run_leaves_no_process() {
         let root = std::fs::read_to_string(&ready).ok()?;
         (!root.is_empty()).then(|| PathBuf::from(root))
     });
-    // The owner's own shell, which only names the folder.
-    let named = root.clone().unwrap_or_default().join("kr/jobs");
-    let mut owners = Command::new("/bin/sh")
-        .args(["-c", "sleep 606; : \"$@\"", "sh"])
-        .arg(named)
-        .process_group(0)
-        .spawn()
-        .unwrap_or_else(|e| unreachable!("{e}"));
-    let bystander = i64::from(owners.id());
+    // Two of the owner's own that only name the folder: a shell, and the
+    // shell of a job of another kitchn, whose command reads this one's.
+    let named = root.clone().unwrap_or_default().join("kr/jobs/0b-1.exit");
+    let elsewhere = Path::new("/elsewhere/kr/jobs/0a-1.exit");
+    let mut owners = [
+        ("sleep 606; : \"$@\"", Path::new("sh")),
+        ("trap '' HUP; sleep 606; : \"$@\"", elsewhere),
+    ]
+    .map(|(script, name)| {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .args([name, &named])
+            .process_group(0)
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    });
+    let bystanders = owners.each_ref().map(|o| i64::from(o.id()));
     let left_of = |root: &Path| {
         let mut all = processes_of(root);
-        all.retain(|p| p.pid != bystander);
+        all.retain(|p| !bystanders.contains(&p.pid));
         all
     };
     let before = root.as_deref().map_or(0, |r| left_of(r).len());
@@ -167,18 +175,20 @@ fn a_killed_test_run_leaves_no_process() {
     let clear = root
         .as_deref()
         .and_then(|r| poll(|| left_of(r).is_empty().then_some(())));
-    let spared = matches!(owners.try_wait(), Ok(None));
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{bystander}")])
-        .status();
-    let _ = owners.wait();
+    let spared = owners.each_mut().map(|o| matches!(o.try_wait(), Ok(None)));
+    for owner in &mut owners {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", owner.id())])
+            .status();
+        let _ = owner.wait();
+    }
     run.wait().unwrap_or_else(|e| unreachable!("{e}"));
     let root = root.unwrap_or_else(|| unreachable!("the run to kill was never ready"));
     let left = left_of(&root);
     kill_processes_of(&root);
     let _ = std::fs::remove_dir_all(&root);
     assert!(killed.is_ok_and(|s| s.success()), "the run was not killed");
-    assert!(spared, "a shell that only names the folder was killed");
+    assert_eq!(spared, [true; 2], "what only names the folder was killed");
     assert!(before > 2, "only {before} processes ran for it");
     assert!(clear.is_some(), "{left:#?}");
 }

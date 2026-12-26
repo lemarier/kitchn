@@ -283,6 +283,16 @@ fn guard() {
     });
 }
 
+/// Refuses a kitchen's folder whose path holds white space: the guard reads
+/// what `ps` lists word by word.
+fn one_word(root: &Path) {
+    assert!(
+        !root.to_string_lossy().contains(char::is_whitespace),
+        "the temporary folder's path holds white space, set TMPDIR to one without: {}",
+        root.display()
+    );
+}
+
 /// A scratch kitchen; dropping it stops every process it started, its panes
 /// and its watcher included, whether the test passed or panicked.
 pub struct Kitchen {
@@ -505,6 +515,7 @@ impl Kitchen {
             .unwrap_or_else(|e| unreachable!("{e}"));
         // Resolved: macOS's /var is a link, and kitchn compares real paths.
         let root = fs::canonicalize(dir.path()).unwrap_or_else(|e| unreachable!("{e}"));
+        one_word(&root);
         for d in ["home", "kr", "fakes", "src"] {
             fs::create_dir_all(root.join(d)).unwrap_or_else(|e| unreachable!("{e}"));
         }
@@ -1848,4 +1859,15 @@ fn a_ps_that_hangs_does_not_keep_a_stuck_command_running() {
         .stderr(Stdio::null())
         .status();
     assert!(there.is_ok_and(|s| !s.success()), "{pid} still runs");
+}
+
+#[test]
+fn a_folder_with_white_space_is_refused_and_one_without_is_not() {
+    one_word(Path::new("/tmp/e2e-1-a"));
+    let refused = std::panic::catch_unwind(|| one_word(Path::new("/tmp/my files/e2e-1-a")));
+    let said = refused.err().and_then(|e| e.downcast::<String>().ok());
+    assert!(
+        said.is_some_and(|s| s.contains("holds white space") && s.contains("/tmp/my files")),
+        "not refused for its white space"
+    );
 }

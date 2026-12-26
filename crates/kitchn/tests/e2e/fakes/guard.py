@@ -28,7 +28,9 @@ FIFO, TESTS = sys.argv[1], int(sys.argv[2])
 MARK = f"E2E_HARNESS_PID={TESTS}"
 FOLDER = rf"/\S*/e2e-{TESTS}-\w+"
 PROGRAM = re.compile(rf"{FOLDER}/fakes/\w+( |$)")
-JOB = re.compile(rf"/bin/sh -c trap '' HUP; .* {FOLDER}/kr/jobs/[0-9a-f-]+\.exit( |$)")
+JOB_SHELL = "/bin/sh -c trap '' HUP; "
+JOB = re.compile(rf"{FOLDER}/kr/jobs/[0-9a-f-]+\.exit")
+EXIT_FILE = re.compile(r"\S*/jobs/[0-9a-f-]+\.exit(?= |$)")
 # The group the tests run in, a shell's perhaps: never killed whole.
 TESTS_GROUP = os.getpgid(TESTS)
 
@@ -40,6 +42,13 @@ def listed(options):
     rows = (line.split(None, 3) for line in ps.stdout.decode("utf-8", "replace").splitlines())
     return {int(r[0]): (int(r[1]), r[3]) for r in rows
             if len(r) == 4 and not r[2].startswith("Z")}
+
+
+def job_shell(command):
+    """Whether it is the shell of a kitchen's job. Its own exit file comes
+    first; the job's command, after it, may name another's."""
+    own = EXIT_FILE.search(command) if command.startswith(JOB_SHELL) else None
+    return bool(own and JOB.fullmatch(own.group()))
 
 
 def left():
@@ -54,9 +63,12 @@ def left():
     found = []
     for pid, (group, words) in full.items():
         command = plain.get(pid, (0, ""))[1].rstrip()
+        # Not the same process in both lists: seen again in the next ones.
+        if not command or not words.startswith(command):
+            continue
         # The environment follows the arguments: what they say is no mark.
-        env = words[len(command):].split() if command and words.startswith(command) else []
-        if MARK in env or PROGRAM.match(command) or JOB.match(command):
+        env = words[len(command):].split()
+        if MARK in env or PROGRAM.match(command) or job_shell(command):
             found.append((pid, group))
     return found
 

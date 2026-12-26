@@ -32,20 +32,95 @@ function draw(term: Terminal, screen: string): void {
 }
 
 /**
+ * The one clock of a scene: its panes and its tab switches all follow it, so
+ * they stay in step however late a timer fires, and all loop together. A
+ * loop is the scene's `seconds` and the hold after them.
+ */
+export class SceneClock {
+  readonly #length: number;
+  readonly #tracks: ((again: boolean) => void)[] = [];
+  #zero = performance.now();
+  #pausedAt: number | undefined;
+
+  constructor(seconds: number) {
+    this.#length = seconds + HOLD_SECONDS;
+    still.addEventListener("change", () => this.#redraw());
+  }
+
+  /** The second of the loop now. */
+  second(): number {
+    return this.#pausedAt ?? ((performance.now() - this.#zero) / 1000) % this.#length;
+  }
+
+  /** Calls `show` with the index of the last of `times` reached and the
+   * second, now and each time that index changes. Before the first of
+   * `times` it is the first; for readers who prefer reduced motion, the
+   * last, and only that. */
+  follow(times: number[], show: (index: number, second: number) => void): void {
+    let timer: number | undefined;
+    let at = -1;
+    const track = (again: boolean) => {
+      window.clearTimeout(timer);
+      if (still.matches) {
+        at = times.length - 1;
+        show(at, times[at] ?? 0);
+        return;
+      }
+      const now = this.second();
+      // A millisecond's grace: a sought second may round just below itself.
+      const index = Math.max(
+        0,
+        times.findLastIndex((t) => t <= now + 0.001),
+      );
+      if (again || index !== at) {
+        at = index;
+        show(index, now);
+      }
+      if (this.#pausedAt !== undefined) return;
+      const next = times[index + 1] ?? this.#length;
+      timer = window.setTimeout(() => track(false), Math.max(1, (next - now) * 1000));
+    };
+    this.#tracks.push(track);
+    track(true);
+  }
+
+  /** Moves the whole scene to `second`. */
+  seek(second: number): void {
+    this.#zero = performance.now() - second * 1000;
+    if (this.#pausedAt !== undefined) this.#pausedAt = second;
+    this.#redraw();
+  }
+
+  /** Stops the scene where it is, so a page of scenes redraws only what
+   * shows. */
+  pause(): void {
+    this.#pausedAt ??= this.second();
+    this.#redraw();
+  }
+
+  resume(): void {
+    if (this.#pausedAt === undefined) return;
+    this.#zero = performance.now() - this.#pausedAt * 1000;
+    this.#pausedAt = undefined;
+    this.#redraw();
+  }
+
+  #redraw(): void {
+    for (const track of this.#tracks) track(true);
+  }
+}
+
+/**
  * Mounts `rec` in `host`, scaled to fill its width, and plays it in a loop
- * (only its last frame when the reader prefers reduced motion). The loop
- * lasts the scene's `seconds`, so every pane of a scene starts again
- * together. A `scheme` keeps its colours whatever the reader's. Returns false when no WebGL context is available: the poster
- * stays.
+ * on the scene's `clock` (only its last frame when the reader prefers
+ * reduced motion). A `scheme` keeps its colours whatever the reader's.
+ * Returns false when no WebGL context is available: the poster stays.
  */
 export function play(
   host: HTMLElement,
   rec: Recording,
-  {
-    seconds = 0,
-    fontSize = 14,
-    scheme,
-  }: { seconds?: number; fontSize?: number; scheme?: "dark" | undefined } = {},
+  clock: SceneClock,
+  { fontSize = 14, scheme }: { fontSize?: number; scheme?: "dark" | undefined } = {},
 ): boolean {
   const theme = () => themes[scheme ?? (dark.matches ? "dark" : "light")];
   const term = new Terminal({
@@ -90,53 +165,24 @@ export function play(
   });
 
   const frames = rec.frames;
-  const last = frames.at(-1);
-  if (!last) return true;
-  let timer: number | undefined;
-  let at = 0;
-  // A page can follow the recording ("scene:time", the shown frame's
-  // second) and move it ("scene:seek" with a second on the pane).
-  const told = (second: number) =>
-    host.dispatchEvent(new CustomEvent("scene:time", { bubbles: true, detail: second }));
+  if (!frames.length) return true;
+  // A page can follow the recording ("scene:time", the second it shows) and
+  // move its scene ("scene:seek" with a second on the pane).
   host.addEventListener("scene:seek", (event) => {
-    const second = (event as CustomEvent<number>).detail;
-    start(
-      Math.max(
-        0,
-        frames.findLastIndex(([t]) => t <= second),
-      ),
-    );
+    clock.seek((event as CustomEvent<number>).detail);
   });
-  // Off screen the loop waits, so a page of scenes redraws only what shows.
-  let shown = true;
-  const start = (index: number) => {
-    window.clearTimeout(timer);
-    at = index;
-    if (still.matches) {
-      draw(term, last[1]);
-      told(last[0]);
-      return;
-    }
-    if (!shown) return;
-    const frame = frames[index];
-    if (!frame) return;
-    draw(term, frame[1]);
-    told(frame[0]);
-    const next = frames[index + 1];
-    const wait = next ? next[0] - frame[0] : Math.max(seconds, last[0]) - frame[0] + HOLD_SECONDS;
-    timer = window.setTimeout(() => start(next ? index + 1 : 0), wait * 1000);
-  };
-  still.addEventListener("change", () => start(0));
-  new IntersectionObserver(([entry]) => {
-    if (!entry || entry.isIntersecting === shown) return;
-    shown = entry.isIntersecting;
-    if (shown) start(at);
-    else window.clearTimeout(timer);
-  }).observe(host);
   term.onRender(() => {
     fit();
     host.classList.add("is-live");
   });
-  start(0);
+  clock.follow(
+    frames.map(([at]) => at),
+    (index, second) => {
+      const frame = frames[index];
+      if (!frame) return;
+      draw(term, frame[1]);
+      host.dispatchEvent(new CustomEvent("scene:time", { bubbles: true, detail: second }));
+    },
+  );
   return true;
 }

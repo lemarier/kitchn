@@ -197,70 +197,52 @@ const drawn = await Promise.all(
 
   type Scene = { panes: Record<string, Recording> };
 
-  const still = matchMedia("(prefers-reduced-motion: reduce)");
-
   async function start(figure: HTMLElement): Promise<void> {
     const url = figure.dataset.sceneUrl;
     if (!url) return;
-    const [{ play }, scene] = await Promise.all([
+    const [{ play, SceneClock }, scene] = await Promise.all([
       import("../scripts/terminal"),
       fetch(url).then((r) => r.json() as Promise<Scene>),
     ]);
-    const seconds = Number(figure.dataset.seconds) || 0;
+    const lasts = Object.values(scene.panes).map((rec) => rec.frames.at(-1)?.[0] ?? 0);
+    const clock = new SceneClock(Math.max(Number(figure.dataset.seconds) || 0, ...lasts));
     const scheme = figure.dataset.scheme === "dark" ? "dark" : undefined;
+    let live = false;
     for (const host of figure.querySelectorAll<HTMLElement>("[data-pane]")) {
       const rec = scene.panes[host.dataset.pane ?? ""];
-      if (rec && play(host, rec, { seconds, scheme })) taps(host);
+      if (!rec || !play(host, rec, clock, { scheme })) continue;
+      live = true;
+      taps(host);
     }
-    if (figure.dataset.switches) {
-      switches(figure, JSON.parse(figure.dataset.switches) as [number, number][]);
+    // Without a live pane the posters stay, on the tab the page came with.
+    const plan = live ? (JSON.parse(figure.dataset.switches ?? "[]") as [number, number][]) : [];
+    if (plan.length) {
+      clock.follow(
+        plan.map(([at]) => at),
+        (index) => front(figure, plan[index]?.[1] ?? 0),
+      );
     }
-  }
-
-  // A scene by tabs follows its panes' clock: each frame shown brings the
-  // tab of that moment to the front and schedules the switches after it.
-  // Readers who prefer reduced motion see each pane's last frame, so the
-  // tab in front at the end.
-  function switches(figure: HTMLElement, plan: [number, number][]): void {
-    const front = (tab: number) => {
-      for (const view of figure.querySelectorAll<HTMLElement>("[data-view]")) {
-        view.classList.toggle("is-behind", Number(view.dataset.view) !== tab);
-      }
-      for (const label of figure.querySelectorAll<HTMLElement>("[data-tab]")) {
-        label.classList.toggle("active", Number(label.dataset.tab) === tab);
-      }
-    };
-    let pending: number[] = [];
-    figure.addEventListener("scene:time", (event) => {
-      for (const id of pending) clearTimeout(id);
-      pending = [];
-      const last = plan.at(-1);
-      if (still.matches) {
-        if (last) front(last[1]);
-        return;
-      }
-      const second = (event as CustomEvent<number>).detail;
-      const now = plan.findLast(([at]) => at <= second);
-      if (now) front(now[1]);
-      pending = plan
-        .filter(([at]) => at > second)
-        .map(([at, tab]) => window.setTimeout(() => front(tab), (at - second) * 1000));
-    });
-    // Panes wait while the scene is off screen, each at its own frame:
-    // back in view, they start again together.
-    let away = false;
+    // The scene waits while it is off screen. Back in view, one by tabs
+    // starts again, as its story is told in order.
     new IntersectionObserver(([entry]) => {
       if (!entry) return;
       if (!entry.isIntersecting) {
-        away = true;
-        return;
-      }
-      if (!away) return;
-      away = false;
-      for (const host of figure.querySelectorAll<HTMLElement>("[data-pane]")) {
-        host.dispatchEvent(new CustomEvent("scene:seek", { detail: 0 }));
+        clock.pause();
+        if (plan.length) clock.seek(0);
+      } else {
+        clock.resume();
       }
     }).observe(figure);
+  }
+
+  /** Brings a tab and its view to the front. */
+  function front(figure: HTMLElement, tab: number): void {
+    for (const view of figure.querySelectorAll<HTMLElement>("[data-view]")) {
+      view.classList.toggle("is-behind", Number(view.dataset.view) !== tab);
+    }
+    for (const label of figure.querySelectorAll<HTMLElement>("[data-tab]")) {
+      label.classList.toggle("active", Number(label.dataset.tab) === tab);
+    }
   }
 
   // A phone's taps (the scene's touches) follow the replay: each frame

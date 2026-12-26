@@ -105,7 +105,8 @@ fn new_work_at_nanos(meta: &TaskMeta) -> Option<u128> {
 }
 
 /// When a file was last written, in nanoseconds since 1970.
-fn modified_nanos(path: &Path) -> Option<u128> {
+#[must_use]
+pub fn modified_nanos(path: &Path) -> Option<u128> {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()?

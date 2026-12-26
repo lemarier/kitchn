@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::harness::{Kitchen, wait_for};
+use crate::harness::{Kitchen, read_json, wait_for};
 
 /// The cook's task.
 const TASK: &str = "Add a stock count to the shop page";
@@ -256,4 +256,76 @@ fn a_lifted_hold_delivers_what_waited_when_nobody_reads() {
     let input = typed(&k, &block);
     assert_eq!(input.matches("verdict revise").count(), 1, "{input}");
     assert!(k.task(&inspection)["delivered_at"].is_string());
+}
+
+/// A cook whose inspection, started beside its checks, it read with its own
+/// `kitchn wait` once both had ended, its report still a draft: the cook's
+/// task, pane and report, and the inspection.
+fn read_its_inspection(k: &Kitchen) -> (String, String, PathBuf, String) {
+    let (id, block, wt) = reported(k);
+    let report = wt.join(".kr-report.md");
+    save_report(&report, "Outcome: done", "Outcome: draft");
+    let log = k.root().join("checks.log").display().to_string();
+    k.kitchn_as(
+        &id,
+        &[
+            "job", "start", "--name", "checks", "--log", &log, "--", "true",
+        ],
+    )
+    .ok("kitchn job start");
+    let run = k
+        .kitchn_as(&id, &["inspect", &id, "--checks", "1"])
+        .ok("kitchn inspect --checks");
+    let inspection = named(&run.stdout);
+    wait_for("the cook to be told of its checks", || {
+        read_json(&k.kr_home().join("jobs/1.json"))["ownerTold"]
+            .is_string()
+            .then_some(())
+    });
+    k.let_go("verdict");
+    let shown = k.kitchn_as(&id, &["wait", &inspection]).ok("kitchn wait");
+    let told = format!("{inspection}: verdict revise. Read ");
+    assert!(shown.stdout.contains(&told), "{shown:?}");
+    (id, block, report, inspection)
+}
+
+/// Saves the report anew, `from` in it now `to`.
+fn save_report(report: &PathBuf, from: &str, to: &str) {
+    let text = fs::read_to_string(report).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(text.contains(from), "{text}");
+    fs::write(report, text.replace(from, to)).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+#[test]
+fn a_cook_that_finished_with_its_inspection_read_is_not_put_back_to_work() {
+    let k = crate::ready::signing(Kitchen::new());
+    let (id, block, report, inspection) = read_its_inspection(&k);
+    save_report(&report, "Outcome: draft", "Outcome: done");
+    k.watcher_kitchn(None, &["deliver", "--pending"])
+        .ok("kitchn deliver --pending");
+
+    // Its work can be signed: fold refuses a cook at work.
+    let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    k.kitchn_under(&sous, &[], &[], &["fold", &id])
+        .ok("kitchn fold");
+    assert_eq!(row(&k, &id)["state"], "done");
+    let input = typed(&k, &block);
+    assert!(!input.contains("inspected your work"), "{input}");
+    // Settled, and said in the cook's feed.
+    assert!(k.task(&inspection)["delivered_at"].is_string());
+    let feed = fs::read_to_string(k.kr_home().join(format!("tasks/{id}/activity.jsonl")))
+        .unwrap_or_default();
+    let said = format!("inspection {inspection} (revise) is not typed");
+    assert_eq!(feed.matches(&said).count(), 1, "{feed}");
+}
+
+#[test]
+fn a_cook_whose_report_is_still_a_draft_gets_the_line_it_read() {
+    let k = Kitchen::new();
+    let (_, block, report, _) = read_its_inspection(&k);
+    save_report(&report, "Outcome: draft", "Outcome: draft");
+    k.watcher_kitchn(None, &["deliver", "--pending"])
+        .ok("kitchn deliver --pending");
+    let input = typed(&k, &block);
+    assert_eq!(input.matches("verdict revise.").count(), 1, "{input}");
 }

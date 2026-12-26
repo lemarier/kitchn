@@ -216,7 +216,8 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     let Looked { meta, seen, state } = look(home, rex, meta)?;
     // A failure is never left silent: retried once, or asked about.
     crate::incident::follow(home, rex, &meta, &seen, &state);
-    // A question in the worker's own dialog reaches its sous-chef.
+    // A question in the worker's own dialog reaches its sous-chef, and is
+    // withdrawn once the dialog is gone.
     crate::dialog::follow(home, rex, &meta, &seen, &state);
     if state == TaskState::Done {
         crate::tidy::close_finished_research(home, rex, &meta);
@@ -224,13 +225,27 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     Ok((state, seen.to_string()))
 }
 
+/// The open tasks for the watcher's look at them all, once the released
+/// ones, which it does not look at, have no dialog question left open.
+fn tasks_to_watch(home: &Home) -> Result<Vec<TaskMeta>> {
+    let (all, bad) = home.all_tasks()?;
+    say_skipped(&bad);
+    let (open, released): (Vec<_>, Vec<_>) = all.into_iter().partition(TaskMeta::is_open);
+    crate::dialog::released(home, &released);
+    Ok(open)
+}
+
+fn say_skipped(bad: &[kitchn_core::Error]) {
+    for e in bad {
+        eprintln!("kitchn: skipped a task: {e}");
+    }
+}
+
 /// Loads the open tasks, or the named ones, with bad records reported on stderr.
 pub fn load_tasks(home: &Home, ids: &[String]) -> Result<Vec<TaskMeta>> {
     if ids.is_empty() {
         let (open, bad) = home.open_tasks()?;
-        for e in bad {
-            eprintln!("kitchn: skipped a task: {e}");
-        }
+        say_skipped(&bad);
         return Ok(open);
     }
     ids.iter()
@@ -244,7 +259,11 @@ pub fn load_tasks(home: &Home, ids: &[String]) -> Result<Vec<TaskMeta>> {
 pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    let tasks = load_tasks(&home, ids)?;
+    let tasks = if record && ids.is_empty() {
+        tasks_to_watch(&home)?
+    } else {
+        load_tasks(&home, ids)?
+    };
     let mut out = std::io::stdout().lock();
     if json {
         let rows = tasks

@@ -63,9 +63,6 @@ pub const HELD_PATIENCE_SECS: u64 = 600;
 /// one `kitchn protect` and new cooks set).
 const PROTECTED_AT: &str = "protected_at";
 
-/// Who answers for kitchn when it withdraws a question.
-const KITCHN: &str = "kitchn";
-
 /// The options of the owner's question, in order.
 pub const RECOVER: &str = "recover";
 /// See [`RECOVER`].
@@ -720,7 +717,7 @@ pub fn close_held(
     if let Some(asked) = &incident.asked
         && answered != Some(asked.q)
     {
-        withdraw(home, held, asked, &format!("kitchn: {} ({by})", meta.id))?;
+        withdraw(home, held, asked, &format!("{} ({by})", meta.id))?;
     }
     incident.closed = Some(Closed {
         at: now.to_owned(),
@@ -730,26 +727,11 @@ pub fn close_held(
     Ok(Some(incident))
 }
 
-/// Answers the stuck question `asked` for kitchn, when still open: what it
-/// asked about is settled another way.
+/// Withdraws the stuck question `asked`, when still open: what it asked
+/// about is settled another way.
 fn withdraw(home: &Home, held: &HouseLock, asked: &Asked, why: &str) -> Result<()> {
     let sous = crate::sous::task_id(&asked.project)?;
-    let open = kitchn_core::questions(home, &sous)
-        .iter()
-        .any(|q| q.n == asked.q && q.is_open());
-    if !open {
-        return Ok(());
-    }
-    let n = kitchn_core::claim_answer(
-        home,
-        held,
-        &sous,
-        Pick::One(asked.q),
-        why,
-        KITCHN,
-        &now_utc(),
-    )?;
-    kitchn_core::answer_delivered(home, held, &sous, &n)?;
+    kitchn_core::withdraw_question(home, held, &sous, asked.q, why, &now_utc())?;
     Ok(())
 }
 

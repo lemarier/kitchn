@@ -374,6 +374,14 @@ fn names_dialog_keys(line: &str) -> bool {
     ESCAPES.iter().any(|k| line.contains(k)) || FOOTERS.iter().any(|k| line.contains(k))
 }
 
+/// Whether `screen` ends in a line naming a dialog's keys: some dialog
+/// covers the prompt, known or not.
+#[must_use]
+pub fn ends_in_dialog(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    asked(&lines).is_some()
+}
+
 /// The dialog at the bottom of the screen, if its keys are there. Only its
 /// own lines are read: an answered dialog may still stand above it.
 fn dialog(lines: &[&str]) -> Option<Kind> {

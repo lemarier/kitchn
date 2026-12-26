@@ -959,7 +959,7 @@ fn answer_in(
     })?;
     // Read, and refused, before anything is recorded.
     let plan = in_dialog
-        .map(|q| crate::dialog::plan_answer(rex, &meta, q, &text))
+        .map(|q| crate::dialog::keys_for(home, rex, (&lines, &held), &meta, q, &text))
         .transpose()?;
     let answered = steps::timed(Step::Record, || {
         answer(
@@ -2836,22 +2836,100 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_to_a_changed_or_gone_dialog_is_refused_and_nothing_typed() {
+    fn an_answer_that_finds_its_dialog_gone_withdraws_the_question_and_types_nothing() {
         let shown = [
-            (NEXT_DIALOG, "changed since Q1 was asked"),
-            (PROMPT_FREE, "no longer on acme-c1's screen"),
+            (
+                NEXT_DIALOG,
+                "; the prompt there now comes as its own question",
+            ),
+            (PROMPT_FREE, ""),
         ];
-        for (screen, why) in shown {
+        for (screen, next) in shown {
             let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
             let (home, rex, id) = dialog_asked(tmp.path(), "claude", DIALOG, &[screen]);
-            let said = answer_dialog(&home, &rex, "2", AnswerBy::SousChef);
-            assert!(said.as_ref().is_err_and(|e| e.contains(why)), "{said:?}");
-            assert!(said.is_err_and(|e| e.contains("nothing typed")));
+            assert_eq!(
+                answer_dialog(&home, &rex, "2", AnswerBy::Owner),
+                Err(format!(
+                    "Q1's prompt is gone from acme-c1's screen: nothing was typed, and the question is withdrawn{next}"
+                ))
+            );
             assert_eq!(keys(tmp.path()), Vec::<String>::new());
-            // Still open, and not half-delivered.
+            // Closed by kitchn, never as the owner's answer.
             let q = kitchn_core::questions(&home, &id);
-            assert!(q.first().is_some_and(|q| q.answered_at.is_none()), "{q:?}");
+            assert!(
+                q.first().is_some_and(|q| !q.is_open()
+                    && q.withdrawn().is_some()
+                    && q.answered_by.as_deref() == Some("kitchn")),
+                "{q:?}"
+            );
+            // A second answer, from a board not redrawn yet.
+            let again = answer_in(&home, &rex, "acme-c1", Some(1), "2", AnswerBy::Owner, None);
+            assert!(
+                again.is_err_and(|e| e.to_string().starts_with("Q1 was withdrawn: ")),
+                "told why"
+            );
+            assert_eq!(keys(tmp.path()), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn an_answer_to_a_dialog_that_cannot_be_read_keeps_the_question() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = dialog_asked(tmp.path(), "claude", DIALOG, &["\n"]);
+        let said = answer_dialog(&home, &rex, "2", AnswerBy::Owner);
+        assert!(said.is_err_and(|e| e.contains("nothing typed")));
+        assert_eq!(keys(tmp.path()), Vec::<String>::new());
+        let q = kitchn_core::questions(&home, &id);
+        assert!(q.first().is_some_and(|q| q.answered_at.is_none()), "{q:?}");
+    }
+
+    /// The watcher looks while the answer's key is on its way and the
+    /// dialog has closed under it already.
+    #[test]
+    fn an_answer_being_typed_is_not_withdrawn_under_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _, id) = dialog_asked(tmp.path(), "claude", PERMISSION, &[PERMISSION]);
+        let d = tmp.path().display();
+        std::fs::write(tmp.path().join("now"), PERMISSION).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(tmp.path().join("after"), PROMPT_FREE)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            &format!(
+                "  capture*) cat '{d}/now'; exit 0 ;;\n  send*) cp '{d}/after' '{d}/now'; : > '{d}/typing'; n=0; while [ ! -e '{d}/go' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; exit 0 ;;\n  *) exit 0 ;;"
+            ),
+        );
+        let look = || {
+            let meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+            let seen = kitchn_core::Observation {
+                state: kitchn_core::TaskState::Working,
+                cause: kitchn_core::Cause::RexStatus("working".into()),
+                result: kitchn_core::Mark::Missing,
+            };
+            crate::dialog::follow(&home, &rex, &meta, &seen, &seen.state.clone());
+        };
+        let answered = std::thread::scope(|s| {
+            let answer = s.spawn(|| answer_dialog(&home, &rex, "yes", AnswerBy::Owner));
+            crate::test_rex::typing(tmp.path());
+            look();
+            let q = kitchn_core::questions(&home, &id);
+            crate::test_rex::let_go(tmp.path());
+            assert_eq!(
+                q.first()
+                    .map(|q| (q.is_open(), q.answer.clone(), q.answered_by.clone())),
+                Some((true, Some("yes".into()), Some("owner".into()))),
+                "still the owner's, on its way"
+            );
+            answer.join().unwrap_or_else(|_| unreachable!("panicked"))
+        });
+        assert_eq!(answered, Ok(()));
+        look();
+        let q = kitchn_core::questions(&home, &id);
+        assert_eq!(
+            q.first().map(|q| (q.delivered(), q.answered_by.as_deref())),
+            Some((Some("yes"), Some("owner")))
+        );
+        assert_eq!(keys(tmp.path()).len(), 1);
     }
 
     #[test]

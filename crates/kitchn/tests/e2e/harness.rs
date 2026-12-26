@@ -736,12 +736,17 @@ impl Kitchen {
     /// Fails unless the board of `project`, run in a terminal, draws `text`
     /// in its System view.
     pub fn board_shows(&self, project: &str, text: &str) {
+        self.board_view_shows(project, "u", text);
+    }
+
+    /// [`Kitchen::board_shows`] in the view that the keys `key` open.
+    pub fn board_view_shows(&self, project: &str, key: &str, text: &str) {
         let script = self.fakes().join("board.py");
         let env = self.cmd();
         let out = output_within(
             Command::new(which("python3"))
                 .arg(script)
-                .args([env!("CARGO_BIN_EXE_kitchn"), project, text])
+                .args([env!("CARGO_BIN_EXE_kitchn"), project, text, key])
                 .env_clear()
                 .envs(env.get_envs().filter_map(|(k, v)| Some((k, v?))))
                 .current_dir(&self.repo)

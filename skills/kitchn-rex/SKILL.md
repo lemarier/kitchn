@@ -111,7 +111,8 @@ means the agent may not have taken it: `kitchn peek` before anything else.
 A question kitchn read from a worker's own dialog is answered with an option's
 number or name, then any order text: kitchn selects it in the pane and types
 the rest once the dialog closes. A permission prompt read that way is the
-owner's to answer; kitchn never chooses a "don't ask again" option.
+owner's to answer; kitchn never chooses a "don't ask again" option. Once the
+dialog is gone kitchn withdraws the question itself: that is nobody's answer.
 Never type into a worker's tab with `rex send`: kitchn signs and records. On done, read `report.md` and `git log`/diff
 in the worktree, then on GitHub ask with `kitchn pr open <task> … --ask`, which
 covers the push too. A later commit goes out with `kitchn push <task> --ask`. On

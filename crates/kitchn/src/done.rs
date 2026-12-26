@@ -33,15 +33,16 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
 
 /// Marks `id` done for `why`, unless it was already: then the earlier
 /// reason, and the record unchanged. Under the task's line lock: a failure
-/// of its run is typed before the mark, or never.
+/// of its run is typed before the mark, or never. A question left from its
+/// agent's dialog is withdrawn with it.
 ///
 /// # Errors
 /// When the record cannot be read or written, or the task's lock not taken.
 pub fn mark(home: &Home, id: &TaskId, why: &str) -> Result<(TaskMeta, Option<String>)> {
     // Only an existing task is given a lock.
     home.load(id)?;
-    let _lines = crate::pane_lock::LineLock::take(home, id)?;
-    Ok(home.update(id, |meta| {
+    let lines = crate::pane_lock::LineLock::take(home, id)?;
+    let marked = home.update(id, |meta| {
         if let Some(done) = &meta.done {
             return Some(done.why.clone());
         }
@@ -52,7 +53,9 @@ pub fn mark(home: &Home, id: &TaskId, why: &str) -> Result<(TaskMeta, Option<Str
             why: why.to_owned(),
         });
         None
-    })?)
+    })?;
+    crate::dialog::ended_under(home, &lines, &marked.0);
+    Ok(marked)
 }
 
 /// What `kitchn done` prints once it marked the task.

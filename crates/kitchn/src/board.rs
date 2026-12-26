@@ -242,6 +242,12 @@ pub(crate) fn field(path: &Path, key: &str) -> Option<String> {
     })
 }
 
+/// What the cook's report at `path` says its work came to.
+fn outcome(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    kitchn_core::outcome_said(&text).map(str::to_owned)
+}
+
 /// What a task is, as people say it: `cook #41`, `PR #118`; a cook
 /// written as text (no issue) by its title, never `cook #?`.
 fn what(m: &TaskMeta) -> String {
@@ -272,7 +278,7 @@ fn what(m: &TaskMeta) -> String {
 fn detail(home: &Home, m: &TaskMeta) -> String {
     let out = output_path(home, m);
     let d = match m.role {
-        Role::Cook => field(&out, "Outcome:"),
+        Role::Cook => outcome(&out),
         Role::Inspector => field(&out, "Verdict:").map(|v| {
             format!(
                 "{v} · of {}",
@@ -663,7 +669,7 @@ fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
         ping,
         heard,
         outcome: (m.role == Role::Cook)
-            .then(|| field(&output_path(home, m), "Outcome:"))
+            .then(|| outcome(&output_path(home, m)))
             .flatten(),
         stage: READING.into(),
         stage_color: crate::palette::TEXT,
@@ -707,8 +713,11 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
             let waits = (f.waiting == Some(Waiting::Job))
                 .then(|| crate::ready::waits(m))
                 .flatten();
+            let blocked = f.waiting == Some(Waiting::Blocked)
+                && f.step != crate::board_detail::Stage::Inspecting;
             match (waits, row.ready) {
                 (Some(pending), _) => (pending.to_string(), crate::palette::BUSY),
+                (None, _) if blocked => ("blocked".into(), crate::palette::WARN),
                 (None, Some(ready)) => (ready.to_string(), crate::palette::GOOD),
                 (None, None) => (f.step.label(round, m.pr), f.step.color()),
             }

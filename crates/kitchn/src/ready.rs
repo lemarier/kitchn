@@ -8,6 +8,9 @@
 //! enough; the sous-chef is told once per head whichever does. Every result
 //! goes to watch.log, with why when nobody was told.
 //!
+//! A cook whose report says it is blocked is ready for nothing: its
+//! sous-chef is told that instead, once per report ([`blocked_line`]).
+//!
 //! A cook whose own job (`kitchn job`) runs has not finished: its record
 //! says which one it waits for ([`waits`]), and the job sweep asks again
 //! once that job has ended ([`look_again`]). The board and
@@ -29,7 +32,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use kitchn_core::{Cause, Home, Mark, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
+use kitchn_core::{
+    Cause, Home, Mark, Observation, Report, ReportOutcome, RexCli, Role, TaskId, TaskMeta,
+    TaskState,
+};
 
 use crate::change_head::ChangeState;
 use crate::change_work::{Files, Standing};
@@ -52,6 +58,10 @@ pub const READY_FOR: &str = "ready_for";
 /// The record's mark: what of its own jobs a cook with a final report
 /// waits for, a [`Pending`].
 pub const READY_WAITS: &str = "ready_waits";
+
+/// The record's mark: the last report that said the cook is blocked, as a
+/// fingerprint. What is ready after it is news, even at a head told before.
+const BLOCKED_REPORT: &str = "blocked_report";
 
 /// What a finished branch is ready for, as the board and `status` say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +112,8 @@ pub enum NotReady {
     Unfinished(Observation),
     /// The cook's report is final, but not the work of its own jobs.
     Waits(Pending),
+    /// The cook's report says it is blocked.
+    Blocked(Report),
     /// Its record lacks this.
     Unrecorded(&'static str),
     /// Neither `origin/<base>` nor `<base>` names a commit.
@@ -134,6 +146,7 @@ impl fmt::Display for NotReady {
             Self::Role(role) => write!(f, "it is a {role}, not a cook"),
             Self::Unfinished(seen) => write!(f, "it is {} ({seen})", seen.state),
             Self::Waits(pending) => write!(f, "it {pending}"),
+            Self::Blocked(_) => f.write_str("its report says it is blocked"),
             Self::Unrecorded(what) => write!(f, "its record has no {what}"),
             Self::NoTarget(base) => write!(f, "its target {base} names no commit"),
             Self::NoBranch(branch) => write!(f, "its branch {branch} names no commit"),
@@ -493,13 +506,42 @@ pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
     ))
 }
 
+/// The line for the sous-chef of a cook whose `report` says it is blocked.
+fn blocked_line(id: &TaskId, report: &Report) -> String {
+    format!(
+        "kitchn: {id} is blocked, its report says: nothing of it is ready. Read {}, then give it its next order (kitchn tell {id}) or bring it to the owner with kitchn ask.",
+        report.path.display()
+    )
+}
+
+/// The key a blocked `report` is told under: once per task and report.
+fn blocked_key(id: &TaskId, report: &Report) -> Result<Key> {
+    Key::once(&format!("blocked\0{id}\0{}", report.text))
+}
+
+/// Whether cook `meta`'s report says it is blocked. One that cannot be read
+/// says nothing here: its state is an error already.
+#[must_use]
+pub fn blocked(home: &Home, meta: &TaskMeta) -> bool {
+    meta.role == Role::Cook
+        && kitchn_core::cook_report(home, meta)
+            .is_ok_and(|r| r.is_some_and(|r| r.outcome() == Some(ReportOutcome::Blocked)))
+}
+
 /// The key a ready head is told under: once per task, head and the `pulls`
 /// its advice names, so that a new overlap is told, and once more when the
-/// pull request under it is `closed` without merging.
+/// pull request under it is `closed` without merging. After a report that
+/// said the cook was `blocked`, it is told again.
 ///
 /// # Errors
 /// Never in practice: the key is hex digits.
-pub fn key(task: &TaskId, head: &str, pulls: &BTreeSet<u64>, closed: Option<u64>) -> Result<Key> {
+pub fn key(
+    task: &TaskId,
+    head: &str,
+    pulls: &BTreeSet<u64>,
+    closed: Option<u64>,
+    blocked: Option<&str>,
+) -> Result<Key> {
     let mut of = format!("ready\0{task}\0{head}");
     for n in pulls {
         // Writing to a String does not fail.
@@ -507,6 +549,9 @@ pub fn key(task: &TaskId, head: &str, pulls: &BTreeSet<u64>, closed: Option<u64>
     }
     if let Some(n) = closed {
         let _ = write!(of, "\0closed\0{n}");
+    }
+    if let Some(report) = blocked {
+        let _ = write!(of, "\0blocked\0{report}");
     }
     Key::once(&of)
 }
@@ -538,10 +583,14 @@ pub fn waits(meta: &TaskMeta) -> Option<Pending> {
     serde_json::from_value(meta.extra.get(READY_WAITS)?.clone()).ok()
 }
 
-/// [`shown_with`], read from git in the cook's worktree.
+/// [`shown_with`], read from the cook's report and git in its worktree.
 #[must_use]
-pub fn shown(meta: &TaskMeta, state: &TaskState) -> Option<ReadyFor> {
+pub fn shown(home: &Home, meta: &TaskMeta, state: &TaskState) -> Option<ReadyFor> {
     shown_with(meta, state, |m| {
+        // Blocked since it was found ready: the mark is about to go.
+        if blocked(home, m) {
+            return None;
+        }
         let wt = m.worktree.as_deref()?;
         let head = crate::pipeline::branch_head(wt, m.branch.as_deref())?;
         let (_, target) = target_ref(wt, &m.extra_str("base")?)?;
@@ -571,6 +620,8 @@ fn turn_over(home: &Home, id: &TaskId) -> bool {
 enum Outcome {
     /// Not ready: nobody told.
     Skipped(NotReady),
+    /// Its report says it is blocked, and what became of that notice.
+    Blocked(Notice),
     /// Ready, how it goes on, and what became of the notice.
     Ready {
         head: String,
@@ -594,10 +645,23 @@ pub(crate) enum Notice {
     Needless,
 }
 
+impl fmt::Display for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Told => "sous-chef told",
+            Self::Already => "sous-chef told before",
+            Self::Queued => "notice waits in the sous-chef's outbox",
+            Self::Off => "nobody told: the sous-chef is off",
+            Self::Needless => "nobody told",
+        })
+    }
+}
+
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Skipped(why) => write!(f, "not ready to land: {why}"),
+            Self::Blocked(notice) => write!(f, "blocked, its report says: {notice}"),
             Self::Ready { head, way, notice } => {
                 let short: String = head.chars().take(8).collect();
                 let ready = match way {
@@ -609,14 +673,7 @@ impl fmt::Display for Outcome {
                     Way::Held(n) => format!("pull request #{n} holds {short}"),
                     Way::Rebase(why) => format!("to rebase first at {short} ({why})"),
                 };
-                let what = match notice {
-                    Notice::Told => "sous-chef told",
-                    Notice::Already => "sous-chef told before",
-                    Notice::Queued => "notice waits in the sous-chef's outbox",
-                    Notice::Off => "nobody told: the sous-chef is off",
-                    Notice::Needless => "nobody told",
-                };
-                write!(f, "{ready}: {what}")
+                write!(f, "{ready}: {notice}")
             }
         }
     }
@@ -690,13 +747,20 @@ fn mark(
         } else if let Some(pending) = crate::jobs::pending(home, id, tab_open) {
             Err(NotReady::Waits(pending))
         } else {
-            check(home, &meta)
+            match kitchn_core::cook_report(home, &meta)? {
+                Some(r) if r.outcome() == Some(ReportOutcome::Blocked) => Err(NotReady::Blocked(r)),
+                Some(_) | None => check(home, &meta),
+            }
         }
     } else {
         Err(NotReady::Role(meta.role))
     };
     let waits = match &ready {
         Err(NotReady::Waits(pending)) => Some(serde_json::to_value(pending)?),
+        Ok(_) | Err(_) => None,
+    };
+    let blocked = match &ready {
+        Err(NotReady::Blocked(report)) => Some(blocked_key(id, report)?.to_string()),
         Ok(_) | Err(_) => None,
     };
     let (meta, ()) = home.update_held(&held, id, |m| {
@@ -713,6 +777,8 @@ fn mark(
             clear(m);
             m.extra
                 .extend(waits.map(|pending| (READY_WAITS.to_owned(), pending)));
+            m.extra
+                .extend(blocked.map(|key| (BLOCKED_REPORT.to_owned(), key.into())));
         }
     })?;
     Ok((meta, ready))
@@ -726,6 +792,17 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     })?;
     let ready = match ready {
         Ok(ready) => ready,
+        Err(NotReady::Blocked(report)) => {
+            let text = blocked_line(id, &report);
+            let key = blocked_key(id, &report)?;
+            return Ok(Outcome::Blocked(tell(
+                home,
+                &meta,
+                &key,
+                Source::Run,
+                &text,
+            )?));
+        }
         Err(why) => return Ok(Outcome::Skipped(why)),
     };
     // Asked with the lock let go: the code host may be slow.
@@ -742,11 +819,16 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
         Way::Held(_) | Way::Rebase(_) => goes_on(home, id, &ready.head, None)?,
     }
     // The rebase may leave the head as it is: its line is not the last one.
+    let after = meta.extra_str(BLOCKED_REPORT);
+    let after = after.as_deref();
     let key = match &way {
-        Way::Rebase(_) => Key::once(&format!("ready-rebase\0{id}\0{}", ready.head))?,
-        Way::Change(Pull::OnClosed { below }) => key(id, &ready.head, &pulls, Some(*below))?,
+        Way::Rebase(_) => {
+            let after = after.map_or_default(|r| format!("\0blocked\0{r}"));
+            Key::once(&format!("ready-rebase\0{id}\0{}{after}", ready.head))?
+        }
+        Way::Change(Pull::OnClosed { below }) => key(id, &ready.head, &pulls, Some(*below), after)?,
         Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => {
-            key(id, &ready.head, &pulls, None)?
+            key(id, &ready.head, &pulls, None, after)?
         }
     };
     let notice = match line(&meta, &ready, &way) {
@@ -1271,6 +1353,100 @@ mod tests {
         assert_eq!(saved.extra_str(READY_HEAD), Some(head));
     }
 
+    /// A finished cook in a house of its own, and how to look at it once its
+    /// report says `text`.
+    fn reporting(tmp: &Path) -> (Home, TaskMeta, impl Fn(&str) -> Result<Ready, NotReady>) {
+        let (dir, _, _) = signed_repo(tmp);
+        let home = Home::new(tmp.join("home"));
+        let cook = cook(&dir);
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let (h, id) = (home.clone(), cook.id.clone());
+        let look = move |text: &str| {
+            std::fs::write(dir.join(kitchn_core::COOK_REPORT), text)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            mark(&h, &id, |_| Ok(seen(TaskState::Done, "idle", Mark::Final)))
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+                .1
+        };
+        (home, cook, look)
+    }
+
+    #[test]
+    fn a_blocked_report_is_ready_for_nothing_until_a_later_one_is_done() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook, look) = reporting(tmp.path());
+        let saved = || home.load(&cook.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(look("Outcome: done\n").is_ok());
+        assert_eq!(
+            shown(&home, &saved(), &TaskState::Done),
+            Some(ReadyFor::Landing)
+        );
+
+        // Same branch, same head: only the report changed.
+        std::fs::write(
+            cook.worktree
+                .clone()
+                .unwrap_or_default()
+                .join(kitchn_core::COOK_REPORT),
+            "Outcome: blocked\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            shown(&home, &saved(), &TaskState::Done),
+            None,
+            "not even before kitchn ready looks again"
+        );
+        assert!(matches!(
+            look("Outcome: blocked\n"),
+            Err(NotReady::Blocked(_))
+        ));
+        assert_eq!(saved().extra_str(READY_HEAD), None, "the mark is dropped");
+        let after = saved().extra_str(BLOCKED_REPORT);
+        assert!(after.is_some());
+
+        assert!(look("Outcome: blocked\n\n## Later\nOutcome: done\n").is_ok());
+        assert_eq!(
+            shown(&home, &saved(), &TaskState::Done),
+            Some(ReadyFor::Landing)
+        );
+        // A head told before the cook was blocked is news again after it.
+        let of = |after: Option<&str>| {
+            key(&cook.id, "0123", &BTreeSet::new(), None, after)
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert_ne!(of(None), of(after.as_deref()));
+    }
+
+    #[test]
+    fn every_other_final_report_leaves_it_to_the_branch() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (_, _, look) = reporting(tmp.path());
+        for text in [
+            "Outcome: done\n",
+            "Outcome: partial (one left)\n",
+            "Outcome: superseded by the plan\n",
+            "# Report\nAll built.\n",
+        ] {
+            assert!(look(text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_report_is_told_once_and_a_changed_one_again() {
+        let id = TaskId::new("acme-1").unwrap_or_else(|e| unreachable!("{e}"));
+        let report = |text: &str| Report {
+            path: "/w/.kr-report.md".into(),
+            text: text.into(),
+        };
+        let key = |text| blocked_key(&id, &report(text)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(key("Outcome: blocked"), key("Outcome: blocked"));
+        assert_ne!(key("Outcome: blocked"), key("Outcome: blocked\nNo access"));
+        assert_eq!(
+            blocked_line(&id, &report("Outcome: blocked")),
+            "kitchn: acme-1 is blocked, its report says: nothing of it is ready. Read /w/.kr-report.md, then give it its next order (kitchn tell acme-1) or bring it to the owner with kitchn ask."
+        );
+    }
+
     #[test]
     fn a_job_recorded_between_the_mark_and_the_line_holds_it_back() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -1394,6 +1570,10 @@ mod tests {
             .to_string(),
             "pull request #12 holds 01234567: nobody told"
         );
+        assert_eq!(
+            Outcome::Blocked(Notice::Told).to_string(),
+            "blocked, its report says: sous-chef told"
+        );
     }
 
     #[test]
@@ -1459,7 +1639,7 @@ mod tests {
         );
         let id = meta.id.clone();
         let of = |head: &str, pulls: &[u64]| {
-            key(&id, head, &pulls.iter().copied().collect(), None)
+            key(&id, head, &pulls.iter().copied().collect(), None, None)
                 .unwrap_or_else(|e| unreachable!("{e:#}"))
         };
         assert_eq!(of(&ready.head, &[]), of(&ready.head, &[]));

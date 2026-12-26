@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::home::Home;
+use crate::report::{Report, ReportOutcome};
 use crate::rex::{AgentProcess, Rex};
 use crate::task::{Agent, BlockId, Role, TaskMeta};
 
@@ -145,17 +146,19 @@ fn non_empty(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-/// A cook's report marked `Outcome: draft` is written for its own inspection,
-/// not as the end of its work.
-fn is_draft(path: &Path) -> bool {
-    fs::read_to_string(path).is_ok_and(|t| {
-        t.lines().any(|l| {
-            l.get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("outcome:"))
-                && l.get(8..)
-                    .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("draft"))
-        })
-    })
+/// Cook `meta`'s report where it is now: in its worktree, else collected in
+/// its task folder.
+///
+/// # Errors
+/// When it is there and cannot be read.
+pub fn cook_report(home: &Home, meta: &TaskMeta) -> Result<Option<Report>> {
+    Report::read(&in_place(meta, COOK_REPORT, output_path(home, meta)))
+}
+
+/// Whether the cook's report at `path` is a draft, written for its own
+/// inspection, not as the end of its work.
+fn is_draft(path: &Path) -> Result<bool> {
+    Ok(Report::read(path)?.and_then(|r| r.outcome()) == Some(ReportOutcome::Draft))
 }
 
 /// A link in a worker's folder: refused, so collecting never copies files
@@ -597,7 +600,7 @@ fn observe_loaded(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observ
         Mark::MarkedDone
     } else if !non_empty(&final_file) {
         Mark::Missing
-    } else if meta.role == Role::Cook && is_draft(&final_file) {
+    } else if meta.role == Role::Cook && is_draft(&final_file)? {
         Mark::Draft
     } else if resumed(meta, &final_file, unix_now()) {
         Mark::BeforeNewWork
@@ -1388,6 +1391,33 @@ mod tests {
             screen: "",
         };
         assert_eq!(state_of(&home, &m, &gone).ok(), Some(TaskState::Failed));
+    }
+
+    #[test]
+    fn a_cooks_last_outcome_says_whether_it_is_still_a_draft() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        for (text, want) in [
+            (
+                "Outcome: draft\n\n## Final\nOutcome: done\n",
+                TaskState::Done,
+            ),
+            (
+                "Outcome: done\n\n## Round 2\nOutcome: draft\n",
+                TaskState::Working,
+            ),
+            // Finished, though not ready for anything: `kitchn ready` says so.
+            ("Outcome: blocked\n", TaskState::Done),
+            ("Outcome: superseded\n", TaskState::Done),
+            ("All built.\n", TaskState::Done),
+        ] {
+            fs::write(wt.join(COOK_REPORT), text).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(
+                state_of(&home, &m, &agent("idle")).ok(),
+                Some(want),
+                "{text}"
+            );
+        }
     }
 
     #[test]

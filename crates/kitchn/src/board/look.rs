@@ -215,6 +215,9 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         (TaskState::Done, Some(Stage::Inspecting), _) => {
             it("●", BUSY, "done: being inspected".into())
         }
+        (TaskState::Done, _, Some(Waiting::Blocked)) => {
+            it("○", WARN, "blocked: read its report".into())
+        }
         (TaskState::Working, _, _) | (TaskState::Done, _, Some(Waiting::Job)) => {
             it("●", BUSY, r.stage.clone())
         }
@@ -661,6 +664,13 @@ mod tests {
             assert_eq!(
                 (at.lane, at.why.as_str()),
                 (Lane::Working, "waits for its job 3 (check)")
+            );
+        }
+        // Its report says it is blocked: sound or not, nothing is ready.
+        for step in [Stage::Ready, Stage::ToInspect, Stage::InReview] {
+            assert_eq!(
+                said(step, Some(Waiting::Blocked), None),
+                (Lane::Waiting, "blocked: read its report".into())
             );
         }
         // Being inspected, or unreadable: that comes first.

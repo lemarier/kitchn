@@ -106,7 +106,7 @@ impl Look {
         let facts =
             (m.role == Role::Cook).then(|| crate::lane::cook_facts(home, rex, open, m, &state));
         let ready = (m.role == Role::Cook)
-            .then(|| crate::ready::shown(m, &state))
+            .then(|| crate::ready::shown(home, m, &state))
             .flatten();
         let stand = crate::planner::stand(home, rex, m, &state);
         Some(Self {

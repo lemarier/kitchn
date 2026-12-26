@@ -193,6 +193,7 @@ impl ReportSummary {
     #[must_use]
     pub fn parse(text: &str) -> Self {
         let mut s = Self {
+            outcome: kitchn_core::outcome_said(text).map(str::to_lowercase),
             lines: text.lines().filter(|l| !l.trim().is_empty()).count(),
             ..Self::default()
         };
@@ -202,9 +203,10 @@ impl ReportSummary {
                     .and_then(|r| r.strip_prefix(':'))
                     .map(|v| v.trim().trim_matches('*').trim().to_owned())
             };
-            if let Some(v) = field("Outcome").or_else(|| field("**Outcome")) {
-                s.outcome = Some(v.to_lowercase());
-            } else if let Some(v) = field("Head").or_else(|| field("**Head")) {
+            if kitchn_core::outcome_line(line).is_some() {
+                continue;
+            }
+            if let Some(v) = field("Head").or_else(|| field("**Head")) {
                 s.head = Some(v.chars().take(8).collect());
             } else if s.gist.len() < 2 && !line.starts_with('#') && !line.starts_with("---") {
                 let prose = line.trim_start_matches(['-', '*', ' ']);
@@ -375,6 +377,9 @@ mod tests {
         let r = ReportSummary::parse("**Outcome:** Blocked\n");
         assert_eq!(r.outcome.as_deref(), Some("blocked"));
         assert_eq!(r.color(), Color::Magenta);
+        let r = ReportSummary::parse("Outcome: blocked\nNo access.\n\n## Later\nOutcome: done\n");
+        assert_eq!(r.outcome.as_deref(), Some("done"), "the last one counts");
+        assert_eq!(r.gist, ["No access."]);
         assert_eq!(ReportSummary::parse(""), ReportSummary::default());
         assert_eq!(ReportSummary::parse("just prose").gist, ["just prose"]);
     }

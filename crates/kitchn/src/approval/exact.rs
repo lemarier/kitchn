@@ -16,10 +16,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{AskAction, Asking, FileLock, Home, HouseLock, Pick, Question, TaskId, TaskMeta};
+use kitchn_core::{AskAction, Asking, FileLock, Home, HouseLock, Question, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
-use super::{WITHDRAWN_BY, house_of, run_of};
+use super::{house_of, run_of};
 use crate::util::now_utc;
 
 /// The answer that declines a write.
@@ -596,18 +596,8 @@ impl<'a> Approvals<'a> {
 
     /// Closes the open question `n` as `why`, from kitchn.
     fn withdraw(&self, held: &HouseLock, n: u32, why: &str) -> Result<()> {
-        let ns = kitchn_core::claim_answer(
-            self.home,
-            held,
-            &self.sous,
-            Pick::One(n),
-            &format!("withdrawn: {why}"),
-            WITHDRAWN_BY,
-            &now_utc(),
-        )?;
-        Ok(kitchn_core::answer_delivered(
-            self.home, held, &self.sous, &ns,
-        )?)
+        kitchn_core::withdraw_question(self.home, held, &self.sous, n, why, &now_utc())?;
+        Ok(())
     }
 
     /// The approval an answer to question `only`, or with none to an open
@@ -781,7 +771,7 @@ mod tests {
             let answered = kitchn_core::answer_open_questions(
                 &self.home,
                 &writes.sous,
-                Pick::One(n),
+                kitchn_core::Pick::One(n),
                 text,
                 by,
                 &now_utc(),

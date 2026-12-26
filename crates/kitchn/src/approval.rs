@@ -268,22 +268,9 @@ pub fn withdraw_held(
     let Some(n) = open_question(home, task)? else {
         return Ok(None);
     };
-    let note = format!("withdrawn: {why}");
-    let ns = kitchn_core::claim_answer(
-        home,
-        held,
-        task,
-        kitchn_core::Pick::One(n),
-        &note,
-        WITHDRAWN_BY,
-        &now_utc(),
-    )?;
-    kitchn_core::answer_delivered(home, held, task, &ns)?;
-    Ok(Some(n))
+    let withdrawn = kitchn_core::withdraw_question(home, held, task, n, why, &now_utc())?;
+    Ok(withdrawn.then_some(n))
 }
-
-/// Who a withdrawn approval question is recorded as answered by.
-pub const WITHDRAWN_BY: &str = "kitchn";
 
 /// Registers a request and its question in one step under the house lock:
 /// refuses a second request while one waits, takes the next number, keeps
@@ -607,7 +594,7 @@ mod tests {
             .unwrap_or_else(|| unreachable!("asked"));
         assert!(!q.is_open(), "closed, so no answer reaches the new run");
         assert_eq!(q.answer.as_deref(), Some("withdrawn: relaunched"));
-        assert_eq!(q.answered_by.as_deref(), Some(WITHDRAWN_BY));
+        assert_eq!(q.answered_by.as_deref(), Some(kitchn_core::WITHDRAWN_BY));
         // Nothing to withdraw now, and the withdrawal approves nothing.
         assert_eq!(withdraw(&home, &meta.id, "again").ok(), Some(None));
         assert!(err(consume(&home, &meta, &dest(), &payload)).contains("only the owner approves"));

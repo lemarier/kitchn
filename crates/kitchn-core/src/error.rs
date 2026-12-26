@@ -141,6 +141,14 @@ pub enum Error {
         /// The answer it has.
         answer: String,
     },
+    /// kitchn withdrew the question: it takes no answer.
+    #[error("Q{n} was withdrawn: {why}")]
+    Withdrawn {
+        /// The question's number.
+        n: u32,
+        /// Why it was withdrawn.
+        why: String,
+    },
     /// No question with this number.
     #[error("{task} has no Q{n}")]
     NoQuestion {

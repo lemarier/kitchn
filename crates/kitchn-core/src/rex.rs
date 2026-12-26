@@ -293,19 +293,106 @@ struct Whoami {
 /// A pane's size, as `block call size` gives it.
 #[derive(Debug, Deserialize)]
 struct PaneSize {
-    rows: u16,
-    /// The sizes the app's windows want; empty until a window lays it out.
+    /// The sizes the apps showing the pane asked for; empty while none does.
     #[serde(default)]
     desired: Vec<serde_json::Value>,
 }
 
-/// The rows of a pane a window has laid out, from `block call size`; `None`
-/// while it keeps the default size Rex gives a new pane.
-fn laid_out_rows(size: &str) -> Option<u16> {
-    serde_json::from_str::<PaneSize>(size)
-        .ok()
-        .filter(|s| s.rows > 0 && !s.desired.is_empty())
-        .map(|s| s.rows)
+/// Where a pane stands in its tab ([`RexCli::placed`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placed {
+    /// The fraction of its split it has, from 0 to 1; `None` for a pane
+    /// that is alone in its tab.
+    pub share: Option<f64>,
+    /// Whether its tab is the one its session shows. An app may still be
+    /// showing another session.
+    pub active: bool,
+    /// Whether an app has claimed the pane, as it does with one it shows.
+    pub owned: bool,
+}
+
+/// `rex session inspect --json`.
+#[derive(Debug, Deserialize)]
+struct SessionView {
+    #[serde(default)]
+    active_window_id: Option<String>,
+    windows: Vec<WindowView>,
+}
+
+/// One tab in it.
+#[derive(Debug, Deserialize)]
+struct WindowView {
+    window_id: String,
+    layers: Vec<LayerView>,
+}
+
+/// One layer of a tab: its tiled panes, or a floating window.
+#[derive(Debug, Deserialize)]
+struct LayerView {
+    layout: LayoutNode,
+    blocks: Vec<BlockView>,
+}
+
+/// A pane in a layer.
+#[derive(Debug, Deserialize)]
+struct BlockView {
+    block_id: String,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+/// A place in a layer: a pane, or a split of two places.
+#[derive(Debug, Deserialize)]
+struct LayoutNode {
+    #[serde(default)]
+    block_id: Option<String>,
+    #[serde(default)]
+    split: Option<Box<SplitNode>>,
+}
+
+/// A split: `before` (above, or on the left) has `ratio` of it.
+#[derive(Debug, Deserialize)]
+struct SplitNode {
+    ratio: f64,
+    before: LayoutNode,
+    after: LayoutNode,
+}
+
+impl LayoutNode {
+    fn is(&self, block: &str) -> bool {
+        self.block_id.as_deref() == Some(block)
+    }
+
+    /// The fraction `block` has of the split it is directly in.
+    fn share_of(&self, block: &str) -> Option<f64> {
+        let split = self.split.as_ref()?;
+        if split.before.is(block) {
+            Some(split.ratio)
+        } else if split.after.is(block) {
+            Some(1.0 - split.ratio)
+        } else {
+            split
+                .before
+                .share_of(block)
+                .or_else(|| split.after.share_of(block))
+        }
+    }
+}
+
+impl SessionView {
+    /// Where `block` stands; `None` when no tab has it.
+    fn placed(&self, block: &str) -> Option<Placed> {
+        self.windows.iter().find_map(|w| {
+            w.layers.iter().find_map(|l| {
+                let found = l.blocks.iter().find(|b| b.block_id == block)?;
+                Some(Placed {
+                    share: l.layout.share_of(block),
+                    active: self.active_window_id.as_ref() == Some(&w.window_id),
+                    owned: found.owner.is_some(),
+                })
+            })
+        })
+    }
 }
 
 /// The answer of a call that must succeed.
@@ -317,33 +404,37 @@ fn answered(what: &str, answer: Option<String>) -> Result<String> {
 }
 
 impl RexCli {
-    /// Waits, up to `limit`, for a window to lay `block` out, so a split of
-    /// it gets the share asked for (a split of a pane not laid out yet comes
-    /// out even). Its rows, or `None` when no window did in time (the Rex app
-    /// is closed).
+    /// Where `block` stands in its tab, from the layout Rex keeps whether or
+    /// not an app shows the tab; `None` when no tab has it.
     ///
     /// # Errors
-    /// [`Error::Rex`] when `rex` cannot run.
-    pub fn wait_laid_out(
-        &self,
-        block: &BlockId,
-        limit: std::time::Duration,
-    ) -> Result<Option<u16>> {
+    /// [`Error::Rex`] when Rex refuses or answers something unexpected.
+    pub fn placed(&self, block: &BlockId) -> Result<Option<Placed>> {
         let b = block.as_str();
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(rows) = self
-                .run_on(b, &["block", "call", "-s", b, "-b", b, "size"])?
-                .as_deref()
-                .and_then(laid_out_rows)
-            {
-                return Ok(Some(rows));
-            }
-            if start.elapsed() >= limit {
-                return Ok(None);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+        let text = self.must_on("session inspect", b, &["session", "inspect", b, "--json"])?;
+        serde_json::from_str::<SessionView>(&text)
+            .map(|v| v.placed(b))
+            .map_err(|e| Error::Rex {
+                command: "session inspect".into(),
+                message: e.to_string(),
+            })
+    }
+
+    /// Whether an app has asked for a size for `block`. None does for a pane
+    /// it does not show, so a pane in a background tab may never have one.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when Rex refuses or answers something unexpected.
+    pub fn sized(&self, block: &BlockId) -> Result<bool> {
+        let b = block.as_str();
+        let what = "block call size";
+        let text = self.must_on(what, b, &["block", "call", "-s", b, "-b", b, "size"])?;
+        serde_json::from_str::<PaneSize>(&text)
+            .map(|s| !s.desired.is_empty())
+            .map_err(|e| Error::Rex {
+                command: what.into(),
+                message: e.to_string(),
+            })
     }
 
     /// The `rex` program at `bin`, for its default server alone.
@@ -1458,16 +1549,47 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_is_laid_out_once_a_window_sized_it() {
-        let placed =
-            r#"{"columns":177,"rows":12,"desired":[{"client_id":"c","columns":177,"rows":12}]}"#;
-        assert_eq!(laid_out_rows(placed), Some(12));
-        assert_eq!(
-            laid_out_rows(r#"{"columns":80,"rows":24,"desired":[]}"#),
-            None
-        );
-        assert_eq!(laid_out_rows(r#"{"columns":80,"rows":24}"#), None);
-        assert_eq!(laid_out_rows("not json"), None);
+    fn a_panes_place_is_read_from_the_layout() {
+        // As Rex 1.1.0 answers, less what kitchn does not read: a board
+        // (b:2) over an agent (b:1) that has a pane on its right (b:3), and
+        // a second tab with one pane.
+        let view = r#"{"active_window_id":"w:1","windows":[
+            {"window_id":"w:1","layers":[{"layout":{"rect":[0,0,1,1],"split":{"ratio":0.8,
+                "before":{"block_id":"b:2"},
+                "after":{"split":{"ratio":0.75,"before":{"block_id":"b:1"},"after":{"block_id":"b:3"}}}}},
+              "blocks":[{"block_id":"b:1"},{"block_id":"b:2","owner":"client:1"},{"block_id":"b:3"}]}]},
+            {"window_id":"w:2","layers":[{"layout":{"block_id":"b:4"},"blocks":[{"block_id":"b:4","owner":null}]}]}]}"#;
+        let view: SessionView = serde_json::from_str(view).unwrap_or_else(|e| unreachable!("{e}"));
+        let at = |share, active, owned| {
+            Some(Placed {
+                share,
+                active,
+                owned,
+            })
+        };
+        assert_eq!(view.placed("b:2"), at(Some(0.8), true, true));
+        assert_eq!(view.placed("b:1"), at(Some(0.75), true, false));
+        assert_eq!(view.placed("b:3"), at(Some(0.25), true, false));
+        assert_eq!(view.placed("b:4"), at(None, false, false));
+        assert_eq!(view.placed("b:5"), None);
+    }
+
+    #[test]
+    fn an_answer_about_a_panes_place_or_size_that_does_not_read_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+        let bin = tmp.path().join("rex");
+        for (answer, sized) in [
+            (r#"echo '{"rows":24,"desired":[]}'"#, Some(false)),
+            (r#"echo '{"rows":12,"desired":[{"rows":12}]}'"#, Some(true)),
+            ("echo 'not json'", None),
+            ("exit 1", None),
+        ] {
+            crate::test_exe::write(&bin, &format!("#!/bin/sh\n{answer}\n"));
+            let rex = RexCli::with_bin(&bin);
+            assert_eq!(rex.sized(&block).ok(), sized, "{answer}");
+            assert!(rex.placed(&block).is_err(), "{answer}");
+        }
     }
 
     #[test]

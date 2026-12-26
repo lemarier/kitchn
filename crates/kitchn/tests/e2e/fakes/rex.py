@@ -490,6 +490,29 @@ def listed(name, argv):
     return any(words.startswith(l) for l in lines)
 
 
+def layer(blocks):
+    """A tab's panes as Rex lays them out, no app showing them: none is owned."""
+    root = {}
+    places = {}
+    for b in blocks:
+        split = b.get("split", {})
+        leaf = {"block_id": b["block_id"]}
+        at = places.get(split.get("anchor"), root)
+        if at:
+            old = dict(at)
+            at.clear()
+            first, share = split.get("first", False), split.get("share", 0.5)
+            before, after = (leaf, old) if first else (old, leaf)
+            at["split"] = {"ratio": share if first else 1 - share, "before": before, "after": after}
+            if "block_id" in old:
+                places[old["block_id"]] = old
+        else:
+            at.update(leaf)
+            leaf = at
+        places[b["block_id"]] = leaf
+    return {"layout": root, "blocks": [{"block_id": b["block_id"]} for b in blocks]}
+
+
 def refused(argv):
     return listed("refuse", argv)
 
@@ -519,6 +542,17 @@ def run(state, argv):
             "session_id": session["session_id"],
             "initial_windows": [{"window_id": window["window_id"], "block_ids": [b]}],
         }
+    if cmd == ["session"] and args[:1] == ["inspect"]:
+        session = block(state, args[1])["session_id"]
+        windows = [w["window_id"] for w in state["windows"] if w["session_id"] == session]
+        return {
+            "session_id": session,
+            "active_window_id": windows[0],
+            "windows": [
+                {"window_id": w, "layers": [layer([b for b in state["blocks"] if b["window_id"] == w])]}
+                for w in windows
+            ],
+        }
     if cmd == ["window"] and args[:1] == ["new"]:
         session = session_of(state, s)
         window = {"window_id": fresh(state, "window"), "label": args[1]}
@@ -538,14 +572,15 @@ def run(state, argv):
     if cmd == ["split"]:
         anchor, args = option(args, "-b")
         label, args = option(args, "--label")
-        _, args = option(args, "--split")
+        side, args = option(args, "--split")
         ratio, args = option(args, "--ratio")
         a = block(state, anchor)
         b = launch(state, a["session_id"], a["window_id"], label or "", args)
-        rows = a.get("rows", 40)
-        taken = rows * int(ratio or 50) // 100
-        a["rows"] = rows - taken
-        block(state, b)["rows"] = taken
+        block(state, b)["split"] = {
+            "anchor": a["block_id"],
+            "first": side in ("above", "left"),
+            "share": int(ratio or 50) / 100,
+        }
         return {"block_ids": [b]}
     if cmd == ["block"] and args[:1] == ["ls"]:
         session = session_of(state, s)
@@ -571,9 +606,6 @@ def run(state, argv):
             return {"records": records(b)}
         if args[:1] == ["process"]:
             return process(b)
-        if args[:1] == ["size"]:
-            rows = b.get("rows", 40)
-            return {"rows": rows, "cols": 120, "desired": [{"rows": rows}]}
     if cmd == ["capture"]:
         target, _ = option(args, "-b")
         b = block(state, target)

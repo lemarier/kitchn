@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, BlockId, Briefs, Card, Home, Launch, Pane, Place, Reader, RexCli, SousBrief,
+    Agent, BlockId, Briefs, Card, Home, Launch, Pane, Place, Placed, Reader, RexCli, SousBrief,
     SplitDirection, TaskId, install_standards, role_card, standards_for,
 };
 use serde::{Deserialize, Serialize};
@@ -691,43 +691,102 @@ fn open_board(
         sous.save(meta)?;
     }
     let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
-    let wait = std::time::Duration::from_secs(15);
-    // Split a pane only once a window has sized it.
-    rex.wait_laid_out(block, wait)?;
     let root = meta.root.clone();
     let launch = |nonce: &str| board_launch(home, sous, &root, block, window, share, nonce);
     let nonce = uuid::Uuid::new_v4().to_string();
     let pane = rex.open(&launch(&nonce)?)?;
     record_board(rex, sous, meta, &pane.block, &nonce)?;
-    // Rex sometimes splits a freshly made pane evenly whatever the share
-    // asked; then the board is added again once, which takes, and counts.
-    if let (Some(board), Some(agent)) = (
-        rex.wait_laid_out(&pane.block, wait)?,
-        rex.wait_laid_out(block, wait)?,
-    ) && !share_holds(board, agent, share)
-    {
-        // Closed only once its board says it runs there; otherwise it is
-        // left as it is, at the size Rex gave it.
-        if !board_identified(rex, home, sous.name(), &pane.block, &nonce, RESIZE_WAIT) {
-            keepalive::note(
-                home,
-                sous.name(),
-                kitchn_core::ActivityKind::Event,
-                "its new board pane was sized wrong but did not identify itself: left as it is",
-            );
-            return Ok(());
+    let split = share_settles(rex, home, sous.name(), (&pane.block, &nonce), share);
+    let note = |said: &str| {
+        keepalive::note(home, sous.name(), kitchn_core::ActivityKind::Event, said);
+    };
+    match split {
+        Ok(Split::Held) => {}
+        Ok(Split::WrongUnidentified) => {
+            note("its new board pane was sized wrong but did not identify itself: left as it is");
         }
-        relaunches.after_relaunch(unix_now()).save(&sous.dir())?;
-        rex.close_block(&pane.block)?;
-        meta.board_block = None;
-        meta.board_nonce = None;
-        sous.save(meta)?;
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let nonce = uuid::Uuid::new_v4().to_string();
-        let again = rex.open(&launch(&nonce)?)?;
-        record_board(rex, sous, meta, &again.block, &nonce)?;
+        // The board is open and recorded: it stays, whatever its share.
+        Err(e) => note(&format!(
+            "the share of its new board pane was not read: {e:#}"
+        )),
+        // Opened again once.
+        Ok(Split::Wrong) => {
+            relaunches.after_relaunch(unix_now()).save(&sous.dir())?;
+            rex.close_block(&pane.block)?;
+            meta.board_block = None;
+            meta.board_nonce = None;
+            sous.save(meta)?;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let again = rex.open(&launch(&nonce)?)?;
+            record_board(rex, sous, meta, &again.block, &nonce)?;
+        }
     }
     Ok(())
+}
+
+/// How the split that made a new board stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Split {
+    /// At the share asked, or not in a split any more.
+    Held,
+    /// At another share, and its board says it runs there.
+    Wrong,
+    /// At another share, and its board has not said it runs there: it is
+    /// never closed.
+    WrongUnidentified,
+}
+
+/// How the board just opened in `block` with `nonce` is split, once that
+/// can no longer change. Rex keeps the share asked for in the tab's layout,
+/// whether or not the tab is shown; an app showing the tab may then even
+/// the split out (its Autobalance setting), and asks for the pane's size.
+/// So a size is waited for only in a pane an app has claimed: in a tab no
+/// app shows, none comes and the share stays.
+fn share_settles(
+    rex: &RexCli,
+    home: &Home,
+    project: &str,
+    (block, nonce): (&BlockId, &str),
+    share: u8,
+) -> Result<Split> {
+    // A pane no tab lists is gone, and one alone in its tab has no split:
+    // nothing to put right. The next keep-alive pass finds a missing board.
+    let held = |p: Option<Placed>| {
+        p.and_then(|p| p.share)
+            .is_none_or(|got| share_holds(got, share))
+    };
+    let identified = |patience| board_identified(rex, home, project, block, nonce, patience);
+    let first = rex.placed(block)?;
+    if held(first) && !first.is_some_and(|p| p.active) {
+        return Ok(Split::Held);
+    }
+    // The board's own start gives an app showing the tab the time to claim
+    // the pane, and a board is closed only once it says it runs.
+    let ran = identified(RESIZE_WAIT);
+    let until = std::time::Instant::now() + SIZE_WAIT;
+    let mut sized = false;
+    loop {
+        // Read again once the size came: the share may have been evened
+        // out meanwhile.
+        let now = rex.placed(block)?;
+        if !held(now) {
+            // It may have said so since, while the size was waited for.
+            return Ok(if ran || identified(std::time::Duration::ZERO) {
+                Split::Wrong
+            } else {
+                Split::WrongUnidentified
+            });
+        }
+        let claimed = now.is_some_and(|p| p.owned);
+        if sized || !claimed || std::time::Instant::now() >= until {
+            return Ok(Split::Held);
+        }
+        sized = rex.sized(block)?;
+        if !sized {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
 }
 
 /// The board's pane, split above the agent's `block` at `share` percent,
@@ -783,7 +842,10 @@ fn record_board(
 
 /// How long a board opened in place of an outdated one has to say it runs.
 const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-/// The same for one Rex sized wrong, before it is closed.
+/// How long an app that has claimed a new board's pane has to size it.
+const SIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long a new board in a tab that may be shown has to say it runs,
+/// before its split is judged.
 const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the board just opened in `block` with `nonce` says it runs
@@ -838,11 +900,10 @@ fn tell_board_keeps_exiting(home: &Home, sous: &Sous<'_>, relaunches: &Relaunche
     .save(&sous.dir())
 }
 
-/// Whether a board of `board` rows over an agent of `agent` rows is within
-/// ten points of `share` percent.
-fn share_holds(board: u16, agent: u16, share: u8) -> bool {
-    let total = u32::from(board) + u32::from(agent);
-    total == 0 || (u32::from(board) * 100 / total).abs_diff(u32::from(share)) <= 10
+/// Whether a board with the fraction `got` of its split is within ten
+/// points of `share` percent.
+fn share_holds(got: f64, share: u8) -> bool {
+    (got * 100.0 - f64::from(share)).abs() <= 10.0
 }
 
 /// Starts or reopens the project's sous-chef for the owner; `first` rides in
@@ -2001,10 +2062,11 @@ mod tests {
 
     #[test]
     fn an_even_split_misses_an_eighty_share() {
-        assert!(share_holds(58, 12, 80));
-        assert!(!share_holds(35, 35, 80));
-        assert!(share_holds(35, 35, 50));
-        assert!(share_holds(0, 0, 80));
+        assert!(share_holds(0.8, 80));
+        assert!(share_holds(0.71, 80) && share_holds(0.89, 80));
+        assert!(!share_holds(0.69, 80) && !share_holds(0.91, 80));
+        assert!(!share_holds(0.5, 80));
+        assert!(share_holds(0.5, 50));
     }
 
     #[test]
@@ -2695,10 +2757,57 @@ mod tests {
         );
     }
 
+    /// What `rex session inspect` says of the tab `window:1`, with the new
+    /// board block:3 at `ratio` over the agent block:1: whether it is its
+    /// session's `active` one, and whether an app `owned` the board's pane.
+    fn in_tab(ratio: f64, active: bool, owned: bool) -> String {
+        serde_json::json!({
+            "active_window_id": if active { "window:1" } else { "window:2" },
+            "windows": [{ "window_id": "window:1", "layers": [{
+                "layout": { "split": {
+                    "ratio": ratio,
+                    "before": { "block_id": "block:3" },
+                    "after": { "block_id": "block:1" },
+                }},
+                "blocks": [
+                    { "block_id": "block:1" },
+                    { "block_id": "block:3", "owner": owned.then_some("client:1") },
+                ],
+            }]}],
+        })
+        .to_string()
+    }
+
+    /// `case` arms of a Rex whose new board says it runs, as a real one
+    /// does: with the nonce it was launched with.
+    fn board_says(home: &Home) -> String {
+        let says = home.root().join("boards/eu/3.json");
+        format!(
+            "  split*) n=$(echo \"$*\" | sed -n 's/.*KR_BOARD_NONCE=\\([0-9a-f-]*\\).*/\\1/p'); echo \"{{\\\"block\\\":\\\"block:3\\\",\\\"nonce\\\":\\\"$n\\\",\\\"pid\\\":6,\\\"at\\\":$(date +%s)}}\" > '{}'; echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  *block:3*process) echo '{RUNNING}'; exit 0 ;;\n",
+            says.display()
+        )
+    }
+
+    /// How many of the calls the fake Rex got start with `start`.
+    fn calls_of(dir: &Path, start: &str) -> usize {
+        crate::test_rex::calls(dir)
+            .lines()
+            .filter(|l| l.starts_with(start))
+            .count()
+    }
+
+    /// How often the fake Rex was asked for a pane's size.
+    fn sizes_asked(dir: &Path) -> usize {
+        crate::test_rex::calls(dir)
+            .lines()
+            .filter(|l| l.ends_with(" size"))
+            .count()
+    }
+
     /// An open `eu` sous-chef (agent block:1, board block:2 launched with
     /// nonce `n1`) whose board pane runs `board` (a `rex block call
     /// process` answer); its board says it runs as pid 6. A new
-    /// split is block:3, laid out at the share asked.
+    /// split is block:3, in a tab that is not shown.
     fn board_fixture(dir: &Path, board: &str) -> (Home, SousMeta, RexCli) {
         let home = Home::new(dir.join("home"));
         let meta = SousMeta {
@@ -2718,7 +2827,8 @@ mod tests {
         let rex = crate::test_rex::script(
             dir,
             &format!(
-                "  *block:2*process) echo '{board}'; exit 0 ;;\n  *block:1*size) echo '{{\"rows\":20,\"desired\":[{{}}]}}'; exit 0 ;;\n  *size) echo '{{\"rows\":80,\"desired\":[{{}}]}}'; exit 0 ;;\n  'block ls'*) echo '{{\"blocks\":[]}}'; exit 0 ;;\n  split*) echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  'block close'*|send*) exit 0 ;;"
+                "  *block:2*process) echo '{board}'; exit 0 ;;\n  'session inspect'*) echo '{}'; exit 0 ;;\n  'block ls'*) echo '{{\"blocks\":[]}}'; exit 0 ;;\n  split*) echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  'block close'*|send*) exit 0 ;;",
+                in_tab(0.8, false, false)
             ),
         );
         (home, meta, rex)
@@ -2816,15 +2926,7 @@ mod tests {
             serde_json::json!({ "block": "block:2", "nonce": "n1", "pid": 6, "at": unix_now() });
         fs::write(home.root().join("boards/eu/2.json"), beat.to_string())
             .unwrap_or_else(|e| unreachable!("{e}"));
-        // The board Rex then opens says so, as a real one does.
-        let says = home.root().join("boards/eu/3.json");
-        edit_rex(
-            tmp.path(),
-            &format!(
-                "  split*) n=$(echo \"$*\" | sed -n 's/.*KR_BOARD_NONCE=\\([0-9a-f-]*\\).*/\\1/p'); echo \"{{\\\"block\\\":\\\"block:3\\\",\\\"nonce\\\":\\\"$n\\\",\\\"pid\\\":6,\\\"at\\\":$(date +%s)}}\" > '{}'; echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  *block:3*process) echo '{RUNNING}'; exit 0 ;;\n",
-                says.display()
-            ),
-        );
+        edit_rex(tmp.path(), &board_says(&home));
         let sweep = Trigger::Auto(Cause::Sweep);
         let kept = keep_open(&rex, &home, &sous, &mut meta, sweep);
         assert_eq!(kept.ok(), Some(Ensured::BoardRestarted));
@@ -2833,6 +2935,8 @@ mod tests {
         assert!(!calls.contains("send"), "nothing typed: {calls}");
         assert_eq!(meta.board_block, BlockId::new("block:3").ok());
         assert_eq!(attempts(&sous), 0, "it did not fail");
+        // Its tab is not shown, so no size can come: none is asked for.
+        assert_eq!(sizes_asked(tmp.path()), 0, "{calls}");
         let feed = kitchn_core::recent_activity(
             &home,
             &task_id("eu").unwrap_or_else(|e| unreachable!("{e}")),
@@ -3020,16 +3124,19 @@ mod tests {
         assert!(!crate::test_rex::calls(tmp.path()).contains("split"));
 
         // When kitchn first asks Rex about the new board, it is already
-        // recorded on disk (the fake lays it out right only then), so a run
-        // stopped from there finds it.
+        // recorded on disk (the fake shows it split right only then), so a
+        // run stopped from there finds it.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
         let record = Sous::new(&home, "eu").dir().join("meta.json");
         let rex = edit_rex(
             tmp.path(),
             &format!(
-                "  *block:3*size) grep -q block:3 '{}' && echo '{{\"rows\":80,\"desired\":[{{}}]}}' || echo '{{\"rows\":50,\"desired\":[{{}}]}}'; exit 0 ;;\n",
-                record.display()
+                "{}  'session inspect'*) grep -q block:3 '{}' && echo '{}' || echo '{}'; exit 0 ;;\n",
+                board_says(&home),
+                record.display(),
+                in_tab(0.8, false, false),
+                in_tab(0.5, false, false)
             ),
         );
         let sous = Sous::new(&home, "eu");
@@ -3053,7 +3160,10 @@ mod tests {
         // there: left as it is, not closed.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
-        let even = "  *block:1*size) echo '{\"rows\":50,\"desired\":[{}]}'; exit 0 ;;\n  *block:3*size) echo '{\"rows\":50,\"desired\":[{}]}'; exit 0 ;;\n";
+        let even = &format!(
+            "  'session inspect'*) echo '{}'; exit 0 ;;\n",
+            in_tab(0.5, true, true)
+        );
         let rex = edit_rex(tmp.path(), even);
         let sous = Sous::new(&home, "eu");
         assert_eq!(
@@ -3068,33 +3178,111 @@ mod tests {
         );
         assert!(!calls.contains("block close -s block:3"), "{calls}");
         assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+    }
 
-        // Split evenly, and the new board says it runs there (the fake
-        // writes its record as the board would, with the nonce it was
-        // launched with): closed, opened again once, and that counts.
+    #[test]
+    fn a_shown_board_split_evenly_is_opened_again_once() {
+        // An app showing the tab evened the split out: at once, though it
+        // never sizes the pane, or only by the time it does.
+        for (at_first, asked) in [(0.5, 0), (0.8, 1)] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+            let evened = tmp.path().join("evened");
+            let rex = edit_rex(
+                tmp.path(),
+                &format!(
+                    "{}  *size) touch '{f}'; echo '{{\"desired\":[{{}}]}}'; exit 0 ;;\n  'session inspect'*) test -e '{f}' && echo '{}' || echo '{}'; exit 0 ;;\n",
+                    board_says(&home),
+                    in_tab(0.5, true, true),
+                    in_tab(at_first, true, true),
+                    f = evened.display(),
+                ),
+            );
+            let sous = Sous::new(&home, "eu");
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            assert_eq!(kept.ok(), Some(BoardKept::Added), "{at_first}");
+            let calls = crate::test_rex::calls(tmp.path());
+            assert_eq!(calls_of(tmp.path(), "split "), 2, "{calls}");
+            assert!(calls.contains("block close -s block:3 block:3"), "{calls}");
+            assert_eq!(sizes_asked(tmp.path()), asked, "{calls}");
+            assert_eq!(attempts(&sous), 2, "that counts");
+        }
+    }
+
+    #[test]
+    fn a_board_that_says_it_runs_while_its_size_is_waited_for_is_put_right() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
-        let boards = home.root().join("boards").join("eu");
+        // Its record comes only with its size, and the even split too.
+        let says = home.root().join("boards/eu/3.json");
+        let late = tmp.path().join("late.json");
         let rex = edit_rex(
             tmp.path(),
             &format!(
-                "{even}  *block:3*process) echo '{RUNNING}'; exit 0 ;;\n  split*) n=$(echo \"$*\" | sed -n 's/.*KR_BOARD_NONCE=\\([0-9a-f-]*\\).*/\\1/p'); mkdir -p '{b}'; echo \"{{\\\"block\\\":\\\"block:3\\\",\\\"nonce\\\":\\\"$n\\\",\\\"pid\\\":6,\\\"at\\\":$(date +%s)}}\" > '{b}/3.json'; echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n",
-                b = boards.display()
+                "{}  *size) mv '{late}' '{says}'; echo '{{\"desired\":[{{}}]}}'; exit 0 ;;\n  'session inspect'*) test -e '{late}' && echo '{}' || echo '{}'; exit 0 ;;\n",
+                board_says(&home).replace(&says.display().to_string(), &late.display().to_string()),
+                in_tab(0.8, true, true),
+                in_tab(0.5, true, true),
+                late = late.display(),
+                says = says.display(),
             ),
         );
         let sous = Sous::new(&home, "eu");
-        assert_eq!(
-            ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).ok(),
-            Some(BoardKept::Added)
-        );
-        assert_eq!(attempts(&sous), 2);
+        // The second board, sized as given, is not looked at.
+        let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+        assert_eq!(kept.ok(), Some(BoardKept::Added));
         let calls = crate::test_rex::calls(tmp.path());
-        assert_eq!(
-            calls.lines().filter(|l| l.starts_with("split ")).count(),
-            2,
-            "{calls}"
-        );
+        assert_eq!(calls_of(tmp.path(), "split "), 2, "{calls}");
         assert!(calls.contains("block close -s block:3 block:3"), "{calls}");
+    }
+
+    #[test]
+    fn a_board_size_is_waited_for_only_in_a_pane_an_app_claimed() {
+        // Claimed, and sized at the third look: waited for. Its session's
+        // tab but claimed by no app (another session is shown): not.
+        for (owned, asked) in [(true, 3), (false, 0)] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+            let rex = edit_rex(
+                tmp.path(),
+                &format!(
+                    "{}  *size) test \"$(grep -c ' size$' '{}')\" -ge 3 && echo '{{\"desired\":[{{}}]}}' || echo '{{\"desired\":[]}}'; exit 0 ;;\n  'session inspect'*) echo '{}'; exit 0 ;;\n",
+                    board_says(&home),
+                    tmp.path().join("calls").display(),
+                    in_tab(0.8, true, owned),
+                ),
+            );
+            let sous = Sous::new(&home, "eu");
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            assert_eq!(kept.ok(), Some(BoardKept::Added));
+            let calls = crate::test_rex::calls(tmp.path());
+            assert_eq!(sizes_asked(tmp.path()), asked, "claimed {owned}: {calls}");
+            assert_eq!(calls_of(tmp.path(), "split "), 1, "{calls}");
+            assert!(!calls.contains("block close -s block:3"), "{calls}");
+        }
+    }
+
+    #[test]
+    fn a_board_whose_layout_rex_does_not_give_stays_and_the_feed_says_so() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+        let rex = edit_rex(tmp.path(), "  'session inspect'*) exit 4 ;;\n");
+        let sous = Sous::new(&home, "eu");
+        let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+        assert_eq!(kept.ok(), Some(BoardKept::Added));
+        assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+        assert_eq!(calls_of(tmp.path(), "block close -s block:3"), 0);
+        let feed = kitchn_core::recent_activity(
+            &home,
+            &task_id("eu").unwrap_or_else(|e| unreachable!("{e}")),
+            5,
+        );
+        assert!(
+            feed.iter().any(|a| a
+                .text
+                .starts_with("the share of its new board pane was not read")),
+            "{feed:?}"
+        );
     }
 
     #[test]

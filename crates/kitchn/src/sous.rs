@@ -609,9 +609,8 @@ fn ensure_board(
                 meta.board_nonce.as_deref(),
             ) =>
         {
-            let relaunches = relaunches.seen_not_running();
-            relaunches.save(&dir)?;
-            open_board(rex, home, sous, meta, (&block, &window), relaunches, true)?;
+            relaunches.seen_not_running().save(&dir)?;
+            open_board(rex, home, sous, meta, (&block, &window), true)?;
             let runs = match (&meta.board_block, &meta.board_nonce) {
                 (Some(board), Some(nonce)) => {
                     board_identified(rex, home, sous.name(), board, nonce, RESTART_WAIT)
@@ -658,29 +657,21 @@ fn ensure_board(
     let relaunches = relaunches.after_relaunch(now);
     relaunches.save(&dir)?;
     tell_board_keeps_exiting(home, sous, &relaunches)?;
-    open_board(
-        rex,
-        home,
-        sous,
-        meta,
-        (&block, &window),
-        relaunches,
-        close_old,
-    )?;
+    open_board(rex, home, sous, meta, (&block, &window), close_old)?;
     Ok(BoardKept::Added)
 }
 
 /// Opens a new board above the sous-chef's pane (`block`, in the tab
 /// `window`) and records it, in place of the one recorded, whose pane is
-/// closed when `close_old` says so. `relaunches` is the count so far: a
-/// second try at a pane Rex sized wrong adds to it.
+/// closed when `close_old` says so. A share the app evened out is then put
+/// right in place; the board is open and recorded by then, so it stays
+/// whatever comes of that, and the feed says what did not work.
 fn open_board(
     rex: &RexCli,
     home: &Home,
     sous: &Sous<'_>,
     meta: &mut SousMeta,
     (block, window): (&BlockId, &str),
-    relaunches: Relaunches,
     close_old: bool,
 ) -> Result<()> {
     if let Some(old) = meta.board_block.take() {
@@ -692,37 +683,38 @@ fn open_board(
     }
     let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
     let root = meta.root.clone();
-    let launch = |nonce: &str| board_launch(home, sous, &root, block, window, share, nonce);
     let nonce = uuid::Uuid::new_v4().to_string();
-    let pane = rex.open(&launch(&nonce)?)?;
+    let pane = rex.open(&board_launch(
+        home, sous, &root, block, window, share, &nonce,
+    )?)?;
     record_board(rex, sous, meta, &pane.block, &nonce)?;
-    let split = share_settles(rex, home, sous.name(), (&pane.block, &nonce), share);
-    let note = |said: &str| {
-        keepalive::note(home, sous.name(), kitchn_core::ActivityKind::Event, said);
-    };
-    match split {
-        Ok(Split::Held) => {}
-        Ok(Split::WrongUnidentified) => {
-            note("its new board pane was sized wrong but did not identify itself: left as it is");
-        }
-        // The board is open and recorded: it stays, whatever its share.
-        Err(e) => note(&format!(
+    let fault = match share_settles(rex, home, sous.name(), (&pane.block, &nonce), share) {
+        Ok(Split::Held) => None,
+        Ok(Split::Wrong) => put_share_right(rex, &pane.block, block, share),
+        Err(e) => Some(format!(
             "the share of its new board pane was not read: {e:#}"
         )),
-        // Opened again once.
-        Ok(Split::Wrong) => {
-            relaunches.after_relaunch(unix_now()).save(&sous.dir())?;
-            rex.close_block(&pane.block)?;
-            meta.board_block = None;
-            meta.board_nonce = None;
-            sous.save(meta)?;
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let nonce = uuid::Uuid::new_v4().to_string();
-            let again = rex.open(&launch(&nonce)?)?;
-            record_board(rex, sous, meta, &again.block, &nonce)?;
-        }
+    };
+    if let Some(said) = fault {
+        keepalive::note(home, sous.name(), kitchn_core::ActivityKind::Event, &said);
     }
     Ok(())
+}
+
+/// Gives `board` its `share` of the split above `agent`, in place, and reads
+/// it back; what to tell the feed when it does not have it. Read back after
+/// a failed call too: one that was not answered may still have been done.
+fn put_share_right(rex: &RexCli, board: &BlockId, agent: &BlockId, share: u8) -> Option<String> {
+    let asked = rex.resize_split(board, agent, share);
+    let why = match (rex.placed(board), asked) {
+        (Ok(now), _) if in_share(now, share) => return None,
+        (_, Err(e)) => format!("Rex did not set it: {e:#}"),
+        (Ok(_), Ok(())) => "Rex took the new share but does not show it".to_owned(),
+        (Err(e), Ok(())) => format!("the share set was not read back: {e:#}"),
+    };
+    Some(format!(
+        "its new board pane may not have its {share} percent of the tab, and is left open: {why}"
+    ))
 }
 
 /// How the split that made a new board stands.
@@ -730,11 +722,8 @@ fn open_board(
 enum Split {
     /// At the share asked, or not in a split any more.
     Held,
-    /// At another share, and its board says it runs there.
+    /// At another share.
     Wrong,
-    /// At another share, and its board has not said it runs there: it is
-    /// never closed.
-    WrongUnidentified,
 }
 
 /// How the board just opened in `block` with `nonce` is split, once that
@@ -750,33 +739,21 @@ fn share_settles(
     (block, nonce): (&BlockId, &str),
     share: u8,
 ) -> Result<Split> {
-    // A pane no tab lists is gone, and one alone in its tab has no split:
-    // nothing to put right. The next keep-alive pass finds a missing board.
-    let held = |p: Option<Placed>| {
-        p.and_then(|p| p.share)
-            .is_none_or(|got| share_holds(got, share))
-    };
-    let identified = |patience| board_identified(rex, home, project, block, nonce, patience);
     let first = rex.placed(block)?;
-    if held(first) && !first.is_some_and(|p| p.active) {
+    if in_share(first, share) && !first.is_some_and(|p| p.active) {
         return Ok(Split::Held);
     }
     // The board's own start gives an app showing the tab the time to claim
-    // the pane, and a board is closed only once it says it runs.
-    let ran = identified(RESIZE_WAIT);
+    // the pane and even it out; one that never says it runs is judged too.
+    board_identified(rex, home, project, block, nonce, RESIZE_WAIT);
     let until = std::time::Instant::now() + SIZE_WAIT;
     let mut sized = false;
     loop {
         // Read again once the size came: the share may have been evened
         // out meanwhile.
         let now = rex.placed(block)?;
-        if !held(now) {
-            // It may have said so since, while the size was waited for.
-            return Ok(if ran || identified(std::time::Duration::ZERO) {
-                Split::Wrong
-            } else {
-                Split::WrongUnidentified
-            });
+        if !in_share(now, share) {
+            return Ok(Split::Wrong);
         }
         let claimed = now.is_some_and(|p| p.owned);
         if sized || !claimed || std::time::Instant::now() >= until {
@@ -898,6 +875,16 @@ fn tell_board_keeps_exiting(home: &Home, sous: &Sous<'_>, relaunches: &Relaunche
         ..relaunches.clone()
     }
     .save(&sous.dir())
+}
+
+/// Whether a board standing at `placed` needs nothing done about its
+/// `share`. A pane no tab lists is gone, and one alone in its tab has no
+/// split: nothing to put right. The next keep-alive pass finds a missing
+/// board.
+fn in_share(placed: Option<Placed>, share: u8) -> bool {
+    placed
+        .and_then(|p| p.share)
+        .is_none_or(|got| share_holds(got, share))
 }
 
 /// Whether a board with the fraction `got` of its split is within ten
@@ -3156,8 +3143,8 @@ mod tests {
                 .is_some_and(|n| n != "n1")
         );
 
-        // Rex split it evenly, and the new board has not said it runs
-        // there: left as it is, not closed.
+        // Rex split it evenly, the new board has not said it runs there,
+        // and this Rex cannot resize it: left as it is, not closed.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
         let even = &format!(
@@ -3180,60 +3167,111 @@ mod tests {
         assert_eq!(meta.board_block, BlockId::new("block:3").ok());
     }
 
+    /// The start of the call that sets the new board's share.
+    const RESIZE: &str = "api call -s block:3 session.resize_pane ";
+
+    /// The lines in `eu`'s feed about its new board pane.
+    fn board_notes(home: &Home) -> Vec<String> {
+        let task = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::recent_activity(home, &task, 20)
+            .into_iter()
+            .map(|a| a.text)
+            .filter(|t| t.contains("board pane"))
+            .collect()
+    }
+
+    /// Arms of a Rex whose app shows the tab and evens the new split out,
+    /// from the start or (`late`) once it sizes the pane; `resize` runs on
+    /// the call that sets the share, which holds once `$set` exists.
+    fn evened_out(dir: &Path, late: bool, resize: &str) -> String {
+        let at = |name: &str| dir.join(name).display().to_string();
+        let (sized, set) = (at("sized"), at("set"));
+        format!(
+            "  *size) : > '{sized}'; echo '{{\"desired\":[{{}}]}}'; exit 0 ;;\n  'api call'*) set='{set}'; {resize} ;;\n  'session inspect'*) if [ -e '{set}' ] || {{ {late} && [ ! -e '{sized}' ]; }}; then echo '{}'; else echo '{}'; fi; exit 0 ;;\n",
+            in_tab(0.8, true, true),
+            in_tab(0.5, true, true),
+        )
+    }
+
     #[test]
-    fn a_shown_board_split_evenly_is_opened_again_once() {
-        // An app showing the tab evened the split out: at once, though it
-        // never sizes the pane, or only by the time it does.
-        for (at_first, asked) in [(0.5, 0), (0.8, 1)] {
+    fn a_shown_board_split_evenly_gets_its_share_back_in_place() {
+        // Evened out at once, though the app never sizes the pane, or only
+        // by the time it does; by a call that answers, or that fails once
+        // it is done; and for a board that has not said it runs.
+        for (late, done, says) in [
+            (false, "exit 0", true),
+            (true, "exit 0", true),
+            (true, "exit 1", true),
+            (false, "exit 0", false),
+        ] {
+            let case = format!("late {late}, {done}, says {says}");
             let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
             let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
-            let evened = tmp.path().join("evened");
-            let rex = edit_rex(
-                tmp.path(),
-                &format!(
-                    "{}  *size) touch '{f}'; echo '{{\"desired\":[{{}}]}}'; exit 0 ;;\n  'session inspect'*) test -e '{f}' && echo '{}' || echo '{}'; exit 0 ;;\n",
-                    board_says(&home),
-                    in_tab(0.5, true, true),
-                    in_tab(at_first, true, true),
-                    f = evened.display(),
-                ),
-            );
+            let mut arms = evened_out(tmp.path(), late, &format!(": > \"$set\"; {done}"));
+            if says {
+                arms.insert_str(0, &board_says(&home));
+            }
+            let rex = edit_rex(tmp.path(), &arms);
             let sous = Sous::new(&home, "eu");
             let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
-            assert_eq!(kept.ok(), Some(BoardKept::Added), "{at_first}");
+            assert_eq!(kept.ok(), Some(BoardKept::Added), "{case}");
             let calls = crate::test_rex::calls(tmp.path());
-            assert_eq!(calls_of(tmp.path(), "split "), 2, "{calls}");
-            assert!(calls.contains("block close -s block:3 block:3"), "{calls}");
-            assert_eq!(sizes_asked(tmp.path()), asked, "{calls}");
-            assert_eq!(attempts(&sous), 2, "that counts");
+            assert_eq!(calls_of(tmp.path(), "split "), 1, "{case}: {calls}");
+            assert_eq!(calls_of(tmp.path(), RESIZE), 1, "{case}: {calls}");
+            assert_eq!(sizes_asked(tmp.path()), usize::from(late), "{case}");
+            assert!(!calls.contains("block close -s block:3"), "{case}: {calls}");
+            assert!(
+                calls
+                    .lines()
+                    .last()
+                    .is_some_and(|l| l.starts_with("session inspect")),
+                "{case}: read back: {calls}"
+            );
+            assert_eq!(board_notes(&home), [] as [String; 0], "{case}");
+            assert_eq!(attempts(&sous), 1, "{case}: one board, counted once");
+            let saved = sous.meta().unwrap_or_default();
+            assert_eq!(saved.board_block, BlockId::new("block:3").ok(), "{case}");
+            assert_eq!(saved.board_nonce, meta.board_nonce, "{case}");
         }
     }
 
     #[test]
-    fn a_board_that_says_it_runs_while_its_size_is_waited_for_is_put_right() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
-        // Its record comes only with its size, and the even split too.
-        let says = home.root().join("boards/eu/3.json");
-        let late = tmp.path().join("late.json");
-        let rex = edit_rex(
-            tmp.path(),
-            &format!(
-                "{}  *size) mv '{late}' '{says}'; echo '{{\"desired\":[{{}}]}}'; exit 0 ;;\n  'session inspect'*) test -e '{late}' && echo '{}' || echo '{}'; exit 0 ;;\n",
-                board_says(&home).replace(&says.display().to_string(), &late.display().to_string()),
-                in_tab(0.8, true, true),
-                in_tab(0.5, true, true),
-                late = late.display(),
-                says = says.display(),
+    fn a_board_whose_share_cannot_be_set_stays_and_the_feed_says_so_once() {
+        for (resize, why) in [
+            // This Rex has no such call, it refuses it, or it takes it and
+            // the share stays as it was.
+            (
+                "echo 'no handler for method \"session.resize_pane\"' >&2; exit 3",
+                "no handler for method",
             ),
-        );
-        let sous = Sous::new(&home, "eu");
-        // The second board, sized as given, is not looked at.
-        let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
-        assert_eq!(kept.ok(), Some(BoardKept::Added));
-        let calls = crate::test_rex::calls(tmp.path());
-        assert_eq!(calls_of(tmp.path(), "split "), 2, "{calls}");
-        assert!(calls.contains("block close -s block:3 block:3"), "{calls}");
+            ("echo 'bad_request' >&2; exit 1", "bad_request"),
+            ("exit 0", "does not show it"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+            let arms = board_says(&home) + &evened_out(tmp.path(), false, resize);
+            let rex = edit_rex(tmp.path(), &arms);
+            let sous = Sous::new(&home, "eu");
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            assert_eq!(kept.ok(), Some(BoardKept::Added), "{why}");
+            // The next passes find it running.
+            for _ in 0..2 {
+                let nonce = meta.board_nonce.clone().unwrap_or_default();
+                crate::test_rex::board_said(&home, "eu", "block:3", &nonce, 6, unix_now() + 3600);
+                let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+                assert_eq!(kept.ok(), Some(BoardKept::Kept), "{why}");
+            }
+            let calls = crate::test_rex::calls(tmp.path());
+            assert_eq!(calls_of(tmp.path(), "split "), 1, "{calls}");
+            assert_eq!(calls_of(tmp.path(), RESIZE), 1, "{calls}");
+            assert!(!calls.contains("block close -s block:3"), "{calls}");
+            assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+            let notes = board_notes(&home);
+            assert!(
+                matches!(notes.as_slice(), [one] if one.contains("left open") && one.contains(why)),
+                "{notes:?}"
+            );
+        }
     }
 
     #[test]
@@ -3258,6 +3296,7 @@ mod tests {
             let calls = crate::test_rex::calls(tmp.path());
             assert_eq!(sizes_asked(tmp.path()), asked, "claimed {owned}: {calls}");
             assert_eq!(calls_of(tmp.path(), "split "), 1, "{calls}");
+            assert_eq!(calls_of(tmp.path(), "api call"), 0, "right: {calls}");
             assert!(!calls.contains("block close -s block:3"), "{calls}");
         }
     }

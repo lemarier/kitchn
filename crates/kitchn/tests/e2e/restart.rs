@@ -43,8 +43,7 @@ fn opens(k: &Kitchen) -> usize {
         .count()
 }
 
-/// The splits that opened a board: each counts as one attempt, Rex's
-/// corrective re-split of a pane it sized wrong included.
+/// The splits that opened a board: each counts as one attempt.
 fn board_splits(k: &Kitchen) -> u64 {
     let label = format!("board · {PROJECT}");
     let n = k

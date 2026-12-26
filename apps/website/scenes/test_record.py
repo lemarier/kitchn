@@ -334,9 +334,22 @@ class Paced(unittest.TestCase):
     def test_panes_and_switches_share_the_clock_and_the_last_frame_ends_it(self):
         frames = {"board": [[0.0, "a"], [4.0, "b"]], "cook": [[0.0, "x"], [6.0, "y"]]}
         self.assertEqual(
-            paced(frames, [[5.0, 1]], self.PACE),
+            paced(frames, [[5.0, 1]], self.PACE, {"board": 0, "cook": 1}),
             ({"board": [[0.0, "a"], [2.0, "b"]], "cook": [[0.0, "x"], [3.0, "y"]]}, [[2.5, 1]], 3.0),
         )
+
+    def test_a_tab_opens_on_the_screen_its_pane_showed_then(self):
+        # "asked" comes 0.2 s after "working", too close to keep by minGap,
+        # but it is what the cook shows when its tab comes to the front.
+        cook = [[0.0, "start"], [2.0, "working"], [2.4, "asked"], [6.0, "done"]]
+        frames, switched, seconds = paced({"cook": cook}, [[3.0, 1]], self.PACE, {"cook": 1})
+        shown = trim_hidden(frames["cook"], shown_spans([[0.0, 0], *switched], 1, seconds))
+        self.assertEqual(shown, [[0.0, "asked"], [3.0, "done"]])
+
+    def test_a_switch_to_another_tab_keeps_no_extra_frame(self):
+        board = [[0.0, "a"], [2.0, "b"], [2.4, "c"], [6.0, "d"]]
+        frames, _, _ = paced({"board": board}, [[3.0, 1]], self.PACE, {"board": 0})
+        self.assertEqual(frames["board"], [[0.0, "a"], [1.0, "b"], [3.0, "d"]])
 
 
 class ClosedRex:
@@ -503,17 +516,21 @@ class Tabs(unittest.TestCase):
 class Thin(unittest.TestCase):
     def test_drops_frames_too_close_together(self):
         frames = [[0.0, "a"], [0.2, "b"], [0.5, "c"], [0.6, "d"], [1.2, "e"]]
-        self.assertEqual(thin(frames, 0.5), [[0.0, "a"], [0.5, "c"], [1.2, "e"]])
+        self.assertEqual(thin(frames, 0.5, []), [[0.0, "a"], [0.5, "c"], [1.2, "e"]])
 
     def test_keeps_the_final_frame(self):
         frames = [[0.0, "a"], [0.6, "b"], [0.7, "c"]]
-        self.assertEqual(thin(frames, 0.5), [[0.0, "a"], [0.7, "c"]])
-        self.assertEqual(thin([[0.0, "a"], [0.1, "b"]], 0.5), [[0.0, "a"], [0.1, "b"]])
+        self.assertEqual(thin(frames, 0.5, []), [[0.0, "a"], [0.7, "c"]])
+        self.assertEqual(thin([[0.0, "a"], [0.1, "b"]], 0.5, []), [[0.0, "a"], [0.1, "b"]])
+
+    def test_the_final_frame_never_replaces_the_one_a_tab_opens_on(self):
+        frames = [[0.0, "a"], [0.6, "b"], [0.8, "c"]]
+        self.assertEqual(thin(frames, 0.5, [0.7]), frames)
 
     def test_zero_keeps_everything(self):
         frames = [[0.0, "a"], [0.1, "b"]]
-        self.assertEqual(thin(frames, 0), frames)
-        self.assertEqual(thin([], 0.5), [])
+        self.assertEqual(thin(frames, 0, []), frames)
+        self.assertEqual(thin([], 0.5, [1.0]), [])
 
 
 class Tokens(unittest.TestCase):

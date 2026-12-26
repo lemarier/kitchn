@@ -508,11 +508,7 @@ def trim_hidden(frames: list[list], spans: list[tuple[float, float]]) -> list[li
     def seen(at: float) -> bool:
         return any(start <= at < stop for start, stop in spans)
 
-    opens = set()
-    for start, _ in spans:
-        before = [i for i, (at, _) in enumerate(frames) if at <= start]
-        if before:
-            opens.add(before[-1])
+    opens = opening(frames, [start for start, _ in spans])
     last = len(frames) - 1
     return from_zero([f for i, f in enumerate(frames) if seen(f[0]) or i in opens or i == last])
 
@@ -524,15 +520,26 @@ def from_zero(frames: list[list]) -> list[list]:
     return [[0.0, frames[0][1]], *frames[1:]] if frames else []
 
 
-def thin(frames: list[list], min_gap: float) -> list[list]:
+def opening(frames: list[list], starts: list[float]) -> set[int]:
+    """Which of `frames` a tab opens on when it comes to the front at each
+    of `starts`: the last one at or before it."""
+    before = ([i for i, (at, _) in enumerate(frames) if at <= start] for start in starts)
+    return {shown[-1] for shown in before if shown}
+
+
+def thin(frames: list[list], min_gap: float, starts: list[float]) -> list[list]:
     """`frames` without those shown less than `min_gap` seconds after the
-    last one kept; the final frame always stays."""
+    last one kept. The final frame always stays, and so does the one the
+    pane's tab opens on at each of `starts`."""
     out: list[list] = []
+    opens = opening(frames, starts)
+    replaceable = False
     for i, frame in enumerate(frames):
         last = i == len(frames) - 1
-        if not out or frame[0] - out[-1][0] >= min_gap:
+        if not out or i in opens or frame[0] - out[-1][0] >= min_gap:
             out.append(frame)
-        elif last and len(out) > 1:
+            replaceable = len(out) > 1 and i not in opens
+        elif last and replaceable:
             out[-1] = frame
         elif last:
             out.append(frame)
@@ -540,17 +547,22 @@ def thin(frames: list[list], min_gap: float) -> list[list]:
 
 
 def paced(
-    frames: dict[str, list[list]], switched: list[list], pace: dict
+    frames: dict[str, list[list]], switched: list[list], pace: dict, tab_of: dict[str, int]
 ) -> tuple[dict[str, list[list]], list[list], float]:
     """The recorded `frames` of each pane and the tab switches at the
-    seconds they play, by the scene's `pace`, and the scene's length."""
+    seconds they play, by the scene's `pace`, and the scene's length.
+    `tab_of` is the tab each pane is in."""
     played = pacer(
         [at for kept in frames.values() for at, _ in kept] + [at for at, _ in switched],
         float(pace["speed"]),
         float(pace["maxGap"]),
     )
-    frames = {p: thin(retime(kept, played), float(pace.get("minGap", 0))) for p, kept in frames.items()}
     switched = [[played(at), tab] for at, tab in switched]
+    min_gap = float(pace.get("minGap", 0))
+    frames = {
+        p: thin(retime(kept, played), min_gap, [at for at, tab in switched if tab == tab_of[p]])
+        for p, kept in frames.items()
+    }
     return frames, switched, max(kept[-1][0] for kept in frames.values() if kept)
 
 
@@ -780,7 +792,8 @@ def record(kitchn: str, name: str) -> Path:
 
         pace = plan.get("pace")
         if pace:
-            frames, switched, seconds = paced(frames, switched, pace)
+            tab_of = {p["pane"]: tab for tab, row in enumerate(views_of(spec)) for p in row}
+            frames, switched, seconds = paced(frames, switched, pace, tab_of)
 
         frames = {p: from_zero(kept) for p, kept in frames.items()}
         out = {k: spec[k] for k in SHOWN if k in spec}

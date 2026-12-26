@@ -554,6 +554,41 @@ pub fn answer_open(
     Ok(answered)
 }
 
+/// Who a withdrawn question is recorded as closed by.
+pub const WITHDRAWN_BY: &str = "kitchn";
+
+/// How a withdrawn question's recorded text starts, before why.
+const WITHDRAWN: &str = "withdrawn: ";
+
+/// Closes question `n` under `id` as withdrawn by kitchn, saying `why`: kept
+/// as history, never delivered, nobody's answer. Whether it was open: one
+/// that is closed or was never asked is left as it is.
+///
+/// # Errors
+/// When the questions cannot be read or written.
+pub fn withdraw(
+    home: &Home,
+    held: &HouseLock,
+    id: &TaskId,
+    n: u32,
+    why: &str,
+    now: &str,
+) -> Result<bool> {
+    let open = |q: &Question| q.n == n && q.is_open();
+    if !questions_checked(home, id)?.iter().any(open) {
+        return Ok(false);
+    }
+    edit(home, held, id, |all| {
+        for q in all.iter_mut().filter(|q| open(q)) {
+            q.answered_at = Some(now.to_owned());
+            q.answer = Some(format!("{WITHDRAWN}{}", why.trim()));
+            q.answered_by = Some(WITHDRAWN_BY.to_owned());
+            q.delivering = false;
+        }
+        Ok(true)
+    })
+}
+
 /// Refuses an answer to question `n` under `id` when it has a delivered
 /// answer: checked before anything else, so the refusal says so whatever
 /// else stands in the way. [`claim`] checks again under the lock.
@@ -935,6 +970,44 @@ mod tests {
             q.first().map(|q| (q.answered_at.as_deref(), q.delivering)),
             Some((Some("t3"), false))
         );
+    }
+
+    #[test]
+    fn a_question_is_withdrawn_only_while_open_and_as_nobodys_answer() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        for text in ["one?", "two?"] {
+            record(&home, &id, Asking::text(text), "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        answer_open(&home, &id, Pick::One(1), "yes", "owner", "t2")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        // One answered, and one never asked: left as they are.
+        for n in [1, 3] {
+            let done = withdraw(&home, &held, &id, n, "settled", "t3");
+            assert_eq!(done.ok(), Some(false), "Q{n}");
+        }
+        let done = withdraw(&home, &held, &id, 2, "settled elsewhere", "t3");
+        assert_eq!(done.ok(), Some(true));
+        let said: Vec<_> = questions(&home, &id)
+            .into_iter()
+            .map(|q| (q.is_open(), q.answer, q.answered_by))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (false, Some("yes".into()), Some("owner".into())),
+                (
+                    false,
+                    Some("withdrawn: settled elsewhere".into()),
+                    Some(WITHDRAWN_BY.into())
+                ),
+            ]
+        );
+        // A record that does not read whole is refused, not rewritten.
+        fs::write(path(&home, &id), "not json\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(withdraw(&home, &held, &id, 2, "again", "t4").is_err());
     }
 
     #[test]

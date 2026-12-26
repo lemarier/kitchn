@@ -190,13 +190,10 @@ fn withdraw(home: &Home, meta: &TaskMeta, why: &str) -> Result<()> {
     if answered(home, &o.project, Some(o.q)).is_none() {
         return Ok(());
     }
-    close(
-        home,
-        &o.project,
-        o.q,
-        &format!("withdrawn: {why}"),
-        "kitchn",
-    )
+    let sous = crate::sous::task_id(&o.project)?;
+    let held = home.lock()?;
+    kitchn_core::withdraw_question(home, &held, &sous, o.q, why, &now_utc())?;
+    Ok(())
 }
 
 /// What the watch does about one change.

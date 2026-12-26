@@ -6,11 +6,18 @@ import type { Recording } from "../scripts/terminal";
 export type SceneData = {
   name: string;
   frame: "window" | "phone";
+  /** Set when the scene stays dark for every reader. */
+  scheme?: "dark";
   title: string;
   tabs?: string[];
+  /** The tab in front before the scene plays (and, by tabs, its view). */
   activeTab?: number;
-  /** The panes, left to right, each as wide as its columns. */
-  layout: { row: { pane: string }[] };
+  /** The panes, left to right, each as wide as its columns: one row, or
+   * one row for each tab. */
+  layout: { row: Row } | { tabs: { row: Row }[] };
+  /** When a scene by tabs brings each tab to the front: [second, tab],
+   * the first at 0. */
+  switches?: [number, number][];
   alt: string;
   /** Where a finger taps a phone's pane, and when: drawn over the replay
    * just before the frame the tap brings. */
@@ -18,6 +25,14 @@ export type SceneData = {
   seconds: number;
   panes: Record<string, Recording>;
 };
+
+type Row = { pane: string }[];
+
+/** A scene's views, each a row of panes: one per tab when its layout is by
+ * tabs, else the one row. */
+export function views(scene: SceneData): Row[] {
+  return "tabs" in scene.layout ? scene.layout.tabs.map((t) => t.row) : [scene.layout.row];
+}
 
 const data = import.meta.glob<SceneData>("./scenes/*.json", { eager: true, import: "default" });
 const urls = import.meta.glob<string>("./scenes/*.json", {

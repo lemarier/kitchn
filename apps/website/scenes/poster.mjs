@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Draws each recorded pane's last frame as a poster, light and dark, with
+// Draws each recorded pane's last frame as a poster, light and dark (dark
+// alone for a scene that stays dark), with
 // the renderer the page plays it with (xterm.js and its WebGL addon) in
 // headless Chrome. The page shows the poster until the renderer loads, and
 // readers who prefer reduced motion see the same frame live.
@@ -44,7 +45,7 @@ for (const name of names) {
   for (const [pane, rec] of Object.entries(scene.panes)) {
     const last = rec.frames.at(-1);
     if (!last) throw new Error(`${name}: pane ${pane} recorded nothing`);
-    for (const scheme of ["light", "dark"]) {
+    for (const scheme of scene.scheme ? [scene.scheme] : ["light", "dark"]) {
       const file = join(out, `${name}-${pane}-${scheme}.png`);
       await shoot(rec, last[1], themes[scheme], file);
       console.log(file);

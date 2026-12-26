@@ -34,6 +34,8 @@ class Total(unittest.TestCase):
         self.assertEqual(total([]), 0)
 PY
 printf '# acme storefront\n\nThe shop behind acme.example.\n' > README.md
+# The scene's agents write in English, whatever their own settings say.
+printf '# acme storefront\n\nWrite in English: replies, commits and notes.\n' > AGENTS.md
 git add -A
 git commit -qm "feat(cart): total a cart's lines"
 

@@ -10,7 +10,7 @@ import openaiBlack from "../assets/marks/openai-black.svg";
 import openaiWhite from "../assets/marks/openai-white.svg";
 import rexIcon from "../assets/rex-icon.webp";
 // The landing page, kept small while kitchn is in development: the
-// headline and a recorded real cook at full width, the roles, the phone,
+// headline and a recorded real kitchen at full width, the roles, the phone,
 // why it runs on Rex, and how to install. Scenes are recorded terminal panes (scenes/*.json)
 // played in kitchn's own frames; the docs carry the rest.
 import { account, agentPrompt, build, install, rexDownload } from "../data/install";
@@ -80,10 +80,10 @@ const moments = [
         <SuperlogicalMark />
       </a>
     </div>
-    <Scene class="hero-window" name="cook" width={1216} eager />
+    <Scene class="hero-window" name="brigade" width={1216} eager />
     <p class="hero-caption hero-window">
-      A real cook on a made-up shop, recorded and sped up: Codex works in its own tab while the board
-      follows the task.
+      A real kitchen on a made-up shop, recorded and sped up: two cooks work in their own tabs, one
+      asks a question, and the answer is typed back into its tab.
     </p>
     <Scene class="hero-phone" name="phone-board" width={340} />
     <p class="hero-caption hero-phone">The board at a phone's width, with made-up tasks.</p>
@@ -281,7 +281,7 @@ const moments = [
         </div>
       </li>
       <li>
-        Run <code>kitchn setup</code> once and, for GitHub, <code>{account}</code>. Then run
+        Run <code>kitchn setup</code> once and, for GitHub, <code>{account}</code>. Then run{" "}
         <code>kitchn new</code> in a repository. The sous-chef and the board open in Rex.
       </li>
     </ol>

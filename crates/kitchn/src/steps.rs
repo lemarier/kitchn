@@ -88,6 +88,67 @@ impl fmt::Display for Step {
     }
 }
 
+impl Step {
+    /// What this step waits for, in the owner's words; `None` when it is
+    /// kitchn's own work.
+    const fn waits_for(self) -> Option<&'static str> {
+        match self {
+            Self::HouseLock => Some("another kitchn command to finish, such as a cleanup"),
+            Self::LineLock => Some("an earlier answer or order to the same tab"),
+            Self::PaneLock => Some("another line being typed into the tab"),
+            Self::SousLock => Some("another message to the sous-chef"),
+            Self::Prompt => Some("the tab's prompt to be free"),
+            Self::BoardKey
+            | Self::BoardSent
+            | Self::Start
+            | Self::Seat
+            | Self::Pane
+            | Self::Check
+            | Self::Record
+            | Self::Act
+            | Self::Type
+            | Self::Exit => None,
+        }
+    }
+}
+
+/// How long an answer waits before it says what for.
+const SAY_AFTER: Duration = Duration::from_secs(3);
+
+/// How the line that says what an answer waits for starts, on stderr: the
+/// board shows the rest of it.
+pub const WAITING_FOR: &str = "waiting for ";
+
+/// The line on stderr once such a wait is over.
+pub const WAIT_OVER: &str = "the wait is over";
+
+/// Runs `work`, and when it has not ended after `patience`, says `why` with
+/// `say` while it goes on, then [`WAIT_OVER`] once it ends.
+fn saying_so<T>(
+    patience: Duration,
+    why: &'static str,
+    say: impl Fn(&str) + Send + Sync,
+    work: impl FnOnce() -> T,
+) -> T {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    std::thread::scope(|s| {
+        let (ended, wait) = channel::<()>();
+        let say = &say;
+        s.spawn(move || match wait.recv_timeout(patience) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                say(&format!("{WAITING_FOR}{why}"));
+                // Until the work ends, and its end of the channel with it.
+                let _ = wait.recv();
+                say(WAIT_OVER);
+            }
+        });
+        let out = work();
+        drop(ended);
+        out
+    })
+}
+
 /// How a question is named in the log: `eu-sous Q3`, or `eu-sous` when the
 /// answer names no number.
 #[must_use]
@@ -157,13 +218,23 @@ pub fn exit(ok: bool) {
 }
 
 /// Runs `work` as `step` of the question being answered, noting how long
-/// it took; outside an answer it only runs it.
+/// it took, and saying on stderr what a long wait is for; outside an answer
+/// it only runs it.
 pub fn timed<T>(step: Step, work: impl FnOnce() -> T) -> T {
     if current().is_none() {
         return work();
     }
     let began = Instant::now();
-    let out = work();
+    let out = match step.waits_for() {
+        // A line that cannot be written stops no answer.
+        Some(why) => saying_so(
+            SAY_AFTER,
+            why,
+            |line| drop(writeln!(io::stderr(), "{line}")),
+            work,
+        ),
+        None => work(),
+    };
     // Read again: the step may have resolved the question.
     if let Some(q) = current() {
         note(step, millis(began), &q);
@@ -313,6 +384,36 @@ mod tests {
         let out = tracing::subscriber::with_default(sub, || timed(Step::Record, || 5));
         assert_eq!(out, 5);
         assert_eq!(log(tmp.path()), "");
+    }
+
+    #[test]
+    fn a_long_wait_says_what_for_and_when_it_is_over() {
+        let (said, heard) = std::sync::mpsc::channel();
+        let say = move |line: &str| drop(said.send(line.to_owned()));
+        // The work ends only once the line was said.
+        let first = saying_so(Duration::ZERO, "a cleanup", say, || {
+            heard.recv().unwrap_or_default()
+        });
+        assert_eq!(first, "waiting for a cleanup");
+        assert_eq!(heard.try_recv().as_deref(), Ok(WAIT_OVER));
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_short_wait_says_nothing_and_every_lock_has_words() {
+        let day = Duration::from_hours(24);
+        let say = |line: &str| unreachable!("said {line}");
+        assert_eq!(saying_so(day, "a cleanup", say, || 5), 5);
+        for step in [
+            Step::HouseLock,
+            Step::LineLock,
+            Step::PaneLock,
+            Step::SousLock,
+            Step::Prompt,
+        ] {
+            assert!(step.waits_for().is_some(), "{step}");
+        }
+        assert_eq!(Step::Type.waits_for(), None);
     }
 
     #[test]

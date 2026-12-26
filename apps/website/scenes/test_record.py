@@ -1,7 +1,11 @@
-"""Tests for record.py's pure parts; recording itself needs rex and kitchn."""
+"""Tests for record.py; a whole recording runs on fake_rex.py, never on rex."""
 
+import fcntl
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -433,6 +437,99 @@ class Prepare(unittest.TestCase):
         with mock.patch("record.start_server", return_value=("proc", "unix:///x")):
             self.assertEqual(prepare(self.root, str(self.kitchn), {}, "brigade"), ("proc", "unix:///x"))
         self.assertTrue((self.root / "bin" / "kitchn").exists())
+
+
+# Runs record.py's main with its folders in the test's own.
+RUN = """
+import os, sys
+from pathlib import Path
+import record
+at = Path(os.environ["TEST_FOLDER"])
+record.HERE, record.OUT, record.ROOT, record.SETTLE = at / "scenes", at / "out", at / "root", 0
+sys.argv = ["record.py", str(at / "bin" / "kitchn"), "acme"]
+record.main()
+"""
+
+
+class Recording(unittest.TestCase):
+    """The whole recorder, in a process of its own, on a fake rex."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.at = Path(tmp.name)
+        self.root = self.at / "root"
+        self.login = self.at / "codex" / "auth.json"
+        for folder in ("bin", "scenes", "out", "codex", "recorder-home"):
+            (self.at / folder).mkdir()
+        self.login.write_text("{}", encoding="utf-8")
+        self.program("rex", f"#!{sys.executable}\n" + (HERE / "fake_rex.py").read_text(encoding="utf-8"))
+        self.program("kitchn", "#!/bin/sh\n")
+        (self.at / "scenes" / "demo-repo.sh").write_text('mkdir "$1"\n', encoding="utf-8")
+        spec = scene()
+        spec["record"]["seconds"] = 0.3
+        spec["record"]["panes"]["board"]["steps"] = []
+        (self.at / "scenes" / "acme.json").write_text(json.dumps(spec), encoding="utf-8")
+        self.scene_file = self.at / "out" / "acme.json"
+        self.scene_file.write_text("the last recording", encoding="utf-8")
+        self.addCleanup(self.stop_server)
+
+    def program(self, name, text):
+        path = self.at / "bin" / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+    def server_lives(self):
+        with open(self.at / "bin" / "server.lock", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def stop_server(self):
+        if (self.at / "bin" / "server.lock").exists() and self.server_lives():
+            os.kill(int((self.at / "bin" / "server.pid").read_text(encoding="utf-8")), signal.SIGKILL)
+
+    def record(self, **does):
+        (self.at / "bin" / "does.json").write_text(json.dumps(does), encoding="utf-8")
+        env = {
+            "PATH": f"{self.at / 'bin'}:/usr/bin:/bin",
+            "HOME": str(self.at / "recorder-home"),
+            "CODEX_HOME": str(self.login.parent),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "TEST_FOLDER": str(self.at),
+        }
+        return subprocess.run(
+            [sys.executable, "-c", RUN], cwd=HERE, env=env, capture_output=True, text=True, timeout=60, check=False
+        )
+
+    def assert_nothing_left(self):
+        self.assertEqual(self.scene_file.read_text(encoding="utf-8"), "the last recording")
+        self.assertFalse(self.server_lives())
+
+    def test_a_recording_writes_its_scene_and_cleans_up(self):
+        done = self.record(screen="ready")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        written = json.loads(self.scene_file.read_text(encoding="utf-8"))
+        self.assertEqual(written["panes"]["board"]["frames"], [[0.0, "ready"]])
+        self.assertFalse(self.server_lives())
+        self.assertFalse(self.root.exists())
+
+    def test_a_pane_without_a_screen_writes_nothing(self):
+        done = self.record(screen="")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("acme: no screen of pane board", done.stderr)
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def test_a_recording_that_fails_while_it_cleans_up_writes_nothing(self):
+        done = self.record(screen="ready", on={"new": "replace login"})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Codex replaced the login link", done.stderr)
+        self.assert_nothing_left()
+        self.assertTrue((self.root / ".codex" / "auth.json").is_file())
 
 
 class ScreenUnlessClosed(unittest.TestCase):

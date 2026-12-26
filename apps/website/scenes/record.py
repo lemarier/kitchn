@@ -792,6 +792,9 @@ def record(kitchn: str, name: str) -> Path:
         time.sleep(SETTLE)
         sample(seconds)
 
+        if empty := [pane for pane, kept in frames.items() if not kept]:
+            sys.exit(f"{name}: no screen of pane {', '.join(empty)} before it closed or the recording ended: nothing written")
+
         private = private_words()
         for pane, kept in frames.items():
             for at, text in kept:
@@ -820,10 +823,6 @@ def record(kitchn: str, name: str) -> Path:
             pane: {"cols": how["cols"], "rows": how["rows"], "frames": frames[pane]}
             for pane, how in panes.items()
         }
-        OUT.mkdir(parents=True, exist_ok=True)
-        path = OUT / f"{name}.json"
-        path.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        return path
     finally:
         prompts.stop.set()
         for label in sessions_or_none(rex):
@@ -840,6 +839,12 @@ def record(kitchn: str, name: str) -> Path:
                 f"{root} is kept: put that file back in place of your own auth.json, then remove {root}"
             )
         shutil.rmtree(root, ignore_errors=True)
+    # Only now: a recording that failed or was stopped, also while its
+    # processes were stopped, leaves the scene as it was.
+    OUT.mkdir(parents=True, exist_ok=True)
+    path = OUT / f"{name}.json"
+    path.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    return path
 
 
 def sessions_or_none(rex: Rex) -> list[str]:

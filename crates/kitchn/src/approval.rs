@@ -13,6 +13,8 @@
 //! twice. A free-text answer is never an approval: the worker revises and
 //! asks again, which makes a new question for a new list.
 
+pub mod exact;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -79,7 +81,7 @@ pub struct Destination {
 }
 
 /// The house `home` is, for a request.
-fn house_of(home: &Home) -> String {
+pub(crate) fn house_of(home: &Home) -> String {
     home.root().display().to_string()
 }
 

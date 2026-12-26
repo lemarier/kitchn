@@ -505,6 +505,38 @@ fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) ->
     Ok(())
 }
 
+/// Refuses an answer to a question that asks for an outward write
+/// ([`crate::approval::exact`]) unless the owner gives it, or the project's
+/// own sous-chef relays it: read under the house lock (`held`) that takes it.
+fn owner_approves(
+    home: &Home,
+    held: &kitchn_core::HouseLock,
+    sous: &str,
+    only: Option<u32>,
+    caller: Option<&str>,
+    by: AnswerBy,
+) -> Result<()> {
+    let writes = crate::approval::exact::Approvals::of(home, sous)?;
+    let Some(a) = writes.guarded(held, only)? else {
+        return Ok(());
+    };
+    if by == AnswerBy::OwnerInChat && !a.change.effect.relayed() {
+        bail!(
+            "{} is never relayed: {} answers Q{} on the board or in their own terminal",
+            a.change.effect.named(),
+            owner(home),
+            a.question
+        );
+    }
+    owner_answers(home, sous, caller, by).with_context(|| {
+        format!(
+            "only the owner answers Q{}, the approval of {}",
+            a.question,
+            a.change.effect.named()
+        )
+    })
+}
+
 /// What an answer to `meta`'s questions claims, decided under the held
 /// house lock (`_held`), where approval requests are registered too. An
 /// open approval request (see [`crate::approval`]) is claimed only by an
@@ -824,6 +856,9 @@ fn answer_sous(
     };
     let _lines = steps::timed(Step::LineLock, || LineLock::take(home, task))?;
     let held = steps::timed(Step::HouseLock, || home.lock())?;
+    steps::timed(Step::Check, || {
+        owner_approves(home, &held, &sous.name, only, caller, by)
+    })?;
     let pick = crate::keepalive::pick_others(home, &sous.name, only);
     let answered = steps::timed(Step::Record, || {
         kitchn_core::claim_answer(home, &held, task, pick, text, by.recorded(), &now_utc())

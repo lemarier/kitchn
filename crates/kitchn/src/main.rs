@@ -74,6 +74,7 @@ mod notify;
 mod ops;
 mod orders;
 mod outbox;
+mod outward;
 mod own_commands;
 mod own_waits;
 mod palette;
@@ -436,6 +437,26 @@ enum Command {
         /// The queued command's id.
         #[arg(value_name = "QUEUED-ID")]
         id: String,
+    },
+    /// Push a cook's branch to GitHub as the project's account, once the
+    /// owner approved exactly that head. Never forced, never to the branch
+    /// the work lands on (kitchn land does that). The owner and the
+    /// sous-chef only.
+    Push {
+        /// The cook.
+        task: String,
+        /// Ask the owner, on the board, to approve it instead.
+        #[arg(long)]
+        ask: bool,
+    },
+    /// Comment on an issue or a pull request on GitHub as the project's
+    /// account, once the owner approved exactly that text. The owner and the
+    /// sous-chef only.
+    Comment(outward::post::CommentArgs),
+    /// Pull requests on GitHub.
+    Pr {
+        #[command(subcommand)]
+        action: PrAction,
     },
     /// The points of the review on a cook's pull request, from people and
     /// bots: list them, record what became of each, ask to post the replies.
@@ -1192,10 +1213,30 @@ enum StatsWhat {
 }
 
 #[derive(Debug, Subcommand)]
+enum PrAction {
+    /// Open a pull request for a cook's branch as the project's account,
+    /// pushing the branch first where that is needed, once the owner approved
+    /// exactly that. The owner and the sous-chef only.
+    Open(outward::pr::OpenArgs),
+    /// Print a pull request's text, review threads, reviews and newest
+    /// comments, read through the project's account. For any agent.
+    View {
+        /// Its number.
+        number: u64,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The resolved review threads too.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum IssueAction {
     /// Create one issue (Azure DevOps: a work item) and print
-    /// "<number>\t<url>". From an issue drafter's tab, only once the owner
-    /// answered "do all of it" to its --ask for this very issue.
+    /// "<number>\t<url>". From the sous-chef's or an issue drafter's tab, only
+    /// once the owner approved this very issue, asked with --ask.
     New {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -1215,9 +1256,18 @@ enum IssueAction {
         #[arg(long)]
         repo: Option<String>,
         /// Ask the owner, on the board's Questions tab, to approve it instead
-        /// of creating it (an issue drafter, from its tab).
+        /// of creating it (the sous-chef or an issue drafter, from its tab).
         #[arg(long)]
         ask: bool,
+    },
+    /// Print an issue's text and newest comments, read through the project's
+    /// account. For any agent.
+    View {
+        /// Its number.
+        number: u64,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
     },
     /// Open a Claude tab that drafts the issue with you, asks for your
     /// approval on the board, and creates it once you approve it.
@@ -2006,6 +2056,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             Some(ConfigAction::Set { key, value }) => config_key::run_set(&key, &value),
         },
         Command::Fix { args, .. } => fix::run_fix(&args, kitchn_core::FixTaker::Fresh),
+        Command::Push { task, ask } => outward::push::run(&task, ask),
+        Command::Comment(args) => outward::post::comment(args),
+        Command::Pr { action } => run_pr(action),
         Command::Review { task, action } => review::command::run(task.as_deref(), action),
         Command::Rebase { task, stack } => {
             let stacking = if stack {
@@ -2263,6 +2316,13 @@ fn run_headless(cmd: Command) -> Result<()> {
     })
 }
 
+fn run_pr(action: PrAction) -> Result<()> {
+    match action {
+        PrAction::Open(args) => outward::pr::open(args),
+        PrAction::View { number, dir, all } => outward::read::pull(&dir, number, all),
+    }
+}
+
 /// `kitchn issue new` and `kitchn issue draft`.
 fn run_issue(action: IssueAction) -> Result<()> {
     match action {
@@ -2281,6 +2341,7 @@ fn run_issue(action: IssueAction) -> Result<()> {
             repo: repo.as_deref(),
             ask,
         }),
+        IssueAction::View { number, dir } => outward::read::issue(&dir, number),
         IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
     }
 }

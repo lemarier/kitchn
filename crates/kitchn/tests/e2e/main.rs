@@ -31,6 +31,7 @@ mod load;
 mod memory;
 mod messages;
 mod new_project;
+mod outward;
 mod planner_seat;
 mod pr_review;
 mod questions;

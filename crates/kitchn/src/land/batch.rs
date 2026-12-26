@@ -258,7 +258,7 @@ pub(super) fn look(
     let asked: Vec<&str> = std::iter::once(onto)
         .chain(branches.iter().copied())
         .collect();
-    let mut heads = remote_heads(wt, env, until, &asked)?.into_iter();
+    let mut heads = remote_heads(wt, env, until, super::ORIGIN, &asked)?.into_iter();
     let target = heads.next().flatten();
     let pushed: BTreeMap<String, String> = branches
         .iter()
@@ -267,7 +267,7 @@ pub(super) fn look(
         .collect();
     if target.is_some() {
         let names = std::iter::once(onto).chain(pushed.keys().map(String::as_str));
-        super::fetch(wt, env, until, names)?;
+        super::fetch(wt, env, until, super::ORIGIN, names)?;
     }
     Ok(Origin {
         onto: onto.to_owned(),
@@ -673,7 +673,13 @@ fn send(
             m.extra.insert(LANDING.into(), under_way);
         })?;
     }
-    let pushed = push(b, &last.checked.wt, end);
+    let pushed = push(
+        &last.checked.wt,
+        b.env,
+        b.policy.until,
+        super::ORIGIN,
+        (&end.head, &end.onto),
+    );
     Ok(landings
         .iter()
         .map(|(r, l)| {
@@ -699,7 +705,8 @@ fn send(
 }
 
 /// What became of a push, as origin tells it.
-enum Pushed {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pushed {
     /// Origin's branch holds the commit.
     Served,
     /// It does not.
@@ -708,32 +715,48 @@ enum Pushed {
     Unknown(String),
 }
 
-/// Pushes `end` to its branch without force, so a target that moved since
-/// it was read refuses it, and asks origin what it serves now: the push's
-/// own answer can be lost.
-fn push(b: &Batch<'_>, wt: &Path, end: &Landing) -> Pushed {
-    let (head, onto) = (&end.head, &end.onto);
+/// Pushes `head` to origin's branch `onto` without force, so a branch that
+/// moved since it was read refuses it, and asks origin what it serves now:
+/// the push's own answer can be lost. One cut short by the deadline may
+/// still arrive after origin was asked, so its outcome is unknown.
+pub(crate) fn push(
+    wt: &Path,
+    env: &Env,
+    until: Instant,
+    remote: &str,
+    (head, onto): (&str, &str),
+) -> Pushed {
     let sent = git_remote(
         wt,
-        b.env,
-        b.policy.until,
-        &["push", "-q", "origin", &format!("{head}:refs/heads/{onto}")],
+        env,
+        until,
+        // The branch and nothing else, whatever git is set to add: no tag
+        // on its commits, no submodule's branch.
+        &[
+            "push",
+            "-q",
+            "--no-follow-tags",
+            "--recurse-submodules=check",
+            remote,
+            &format!("{head}:refs/heads/{onto}"),
+        ],
     );
-    let until = b.policy.until.max(Instant::now() + CONFIRM);
+    let until = until.max(Instant::now() + CONFIRM);
     let serves = || -> Result<bool> {
-        let heads = remote_heads(wt, b.env, until, &[onto])?;
+        let heads = remote_heads(wt, env, until, remote, &[onto])?;
         match heads.first().cloned().flatten() {
             None => Ok(false),
-            Some(s) if &s == head => Ok(true),
+            Some(s) if s == head => Ok(true),
             // Someone may have pushed on top of it already.
             Some(s) => {
-                super::fetch(wt, b.env, until, std::iter::once(onto.as_str()))?;
+                super::fetch(wt, env, until, remote, std::iter::once(onto))?;
                 is_ancestor(wt, head, &s)
             }
         }
     };
     match (sent, serves()) {
         (_, Ok(true)) => Pushed::Served,
+        (Err(e), Ok(false)) if cut_short(&e) => Pushed::Unknown(format!("{e:#}")),
         (Err(e), Ok(false)) => Pushed::Not(format!("{e:#}")),
         (Ok(_), Ok(false)) => {
             Pushed::Unknown("the push went through, yet the branch does not hold it".into())
@@ -741,6 +764,13 @@ fn push(b: &Batch<'_>, wt: &Path, end: &Landing) -> Pushed {
         (Err(e), Err(ask)) => Pushed::Unknown(format!("{e:#}; {ask:#}")),
         (Ok(_), Err(ask)) => Pushed::Unknown(format!("{ask:#}")),
     }
+}
+
+/// Whether `e` is of a command that was started and killed at its deadline.
+fn cut_short(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// Records that `id` landed as `l`. Origin has it already, so a record that
@@ -862,7 +892,7 @@ mod tests {
     use std::fs;
 
     use super::super::tests::{Kit, policy, sh};
-    use super::super::{LANDED, record_reviewed};
+    use super::super::{LANDED, ORIGIN, record_reviewed};
     use super::*;
 
     const WHY: &str = "\n\nShoppers asked for it.";
@@ -991,6 +1021,93 @@ mod tests {
         ("rug", "rug.txt", "a rug\n"),
         ("sofa", "sofa.txt", "a sofa\n"),
     ];
+
+    #[test]
+    fn a_push_killed_at_its_deadline_has_an_unknown_outcome() {
+        let k = Kit::new();
+        let head = k.commit("lamp.txt", "a lamp\n", "feat: add a lamp");
+        let before = k.remote_main();
+        let common = sh(
+            &k.wt,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        let hooks = Path::new(&common).join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap_or_else(|e| unreachable!("{e}"));
+        // It waits for a line nobody writes.
+        crate::test_exe::write(
+            &hooks.join("pre-push"),
+            "#!/bin/sh\nmkfifo \"$(git rev-parse --git-dir)/never\"\nread -r _ < \"$(git rev-parse --git-dir)/never\"\n",
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        // In a group of its own, which the deadline ends whole: the hook too.
+        let pushed = kitchn_core::child::Scope::new(Duration::from_secs(60))
+            .enter(|| push(&k.wt, &[], until, ORIGIN, (&head, "main")));
+        assert!(matches!(pushed, Pushed::Unknown(_)), "{pushed:?}");
+        assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn a_push_sends_the_branch_and_no_tag_or_submodule() {
+        let k = Kit::new();
+        let git = |dir: &Path, args: &[&str]| sh(dir, args);
+        // A submodule with a commit its own origin does not have.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let shelf = tmp.path().join("shelf.git");
+        let shelf = shelf.display().to_string();
+        git(&k.wt, &["init", "-q", "--bare", &shelf]);
+        let until = || Instant::now() + Duration::from_secs(60);
+        let head = k.commit("lamp.txt", "a lamp\n", "feat: add a lamp");
+        git(&k.wt, &["tag", "-a", "v9", "-m", "not yet", &head]);
+        git(&k.wt, &["config", "push.followTags", "true"]);
+        git(&k.wt, &["config", "push.recurseSubmodules", "on-demand"]);
+        let pushed = push(&k.wt, &[], until(), ORIGIN, (&head, "main"));
+        assert_eq!(pushed, Pushed::Served);
+        assert_eq!(git(&k.wt, &["ls-remote", "--tags", ORIGIN]), "");
+
+        let sub = k.wt.join("shelf");
+        let path = sub.display().to_string();
+        git(&k.wt, &["init", "-q", &path]);
+        for (key, value) in [
+            ("user.name", "Dana"),
+            ("user.email", "dana@acme.test"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&sub, &["config", key, value]);
+        }
+        git(&sub, &["remote", "add", ORIGIN, &shelf]);
+        git(
+            &sub,
+            &["commit", "-q", "--allow-empty", "-m", "feat: a shelf"],
+        );
+        git(&sub, &["push", "-q", ORIGIN, "HEAD:refs/heads/main"]);
+        git(&sub, &["fetch", "-q", ORIGIN]);
+        git(
+            &sub,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "feat: a second shelf",
+            ],
+        );
+        git(&sub, &["checkout", "-q", "-B", "main"]);
+        std::fs::write(
+            k.wt.join(".gitmodules"),
+            format!("[submodule \"shelf\"]\n\tpath = shelf\n\turl = {shelf}\n"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        git(&k.wt, &["add", ".gitmodules", "shelf"]);
+        git(&k.wt, &["commit", "-q", "-m", "feat: add the shelf"]);
+        let before = git(&sub, &["ls-remote", ORIGIN]);
+        let head = git(&k.wt, &["rev-parse", "HEAD"]);
+        // Given an address, git would push the submodule by its own settings.
+        git(&sub, &["config", "push.default", "current"]);
+        let address = git(&k.wt, &["remote", "get-url", ORIGIN]);
+        let pushed = push(&k.wt, &[], until(), &address, (&head, "main"));
+        assert!(matches!(pushed, Pushed::Not(_)), "{pushed:?}");
+        assert_eq!(git(&sub, &["ls-remote", ORIGIN]), before);
+    }
 
     #[test]
     fn one_file_that_is_no_document_puts_the_whole_batch_through_every_check() {

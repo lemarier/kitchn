@@ -1190,6 +1190,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sous_chef_writes_through_kitchn_only_where_kitchn_can() {
+        let github = sous("github", &[]);
+        for command in [
+            "push <task>",
+            "pr open <task>",
+            "comment <n>",
+            "issue view <n>",
+        ] {
+            assert!(github.contains(command), "missing {command:?}");
+        }
+        for host in ["gitlab", "azure"] {
+            let text = sous(host, &[]);
+            assert!(!text.contains("push <task>"), "{host}");
+            assert!(
+                text.contains("issue new` is refused from your tab"),
+                "{host}"
+            );
+        }
+        assert!(!sous("local", &[]).contains("issue new` is refused"));
+    }
+
+    #[test]
     fn sous_brief_names_its_project_and_tools() {
         let text = sous("github", &[]);
         for want in [

@@ -27,6 +27,12 @@ calls holding that word.
 own nodes) is what was said on each pull request: the status query counts it,
 `query KitchnReview` reads it, and kitchn's reply, resolve and comment writes
 change it, as GitHub would.
+
+`api repos/acme/shop/...` also reads pull requests (by number, or by `head`
+and `state`), issues (by number, or all), an issue's comments and the labels
+(`labels.json`, a list of names), as GitHub's REST API words them; a pull
+request or an issue posted with `--input` joins `pulls.json` or
+`issues.json`, numbered from the count of writes.
 """
 
 import fcntl
@@ -274,7 +280,7 @@ def said_answer(argv):
     return 0
 
 
-def review_write(argv, count):
+def review_write(argv, count, given):
     """Makes a reply, resolve or comment write in `reviews.json`: GitHub's
     answer to it, or None when the write is none of them."""
     endpoint, fields = api_parts(argv)
@@ -283,7 +289,7 @@ def review_write(argv, count):
     threads = {t["id"]: (n, t) for n, said in everything.items() for t in said.get("threads", [])}
 
     def mine(number, kind):
-        return {"id": f"{kind}_kitchn{count}", "body": fields.get("b", fields.get("body")),
+        return {"id": f"{kind}_kitchn{count}", "body": fields.get("b", fields.get("body", (given or {}).get("body"))),
                 "url": f"https://github.com/{REPO}/pull/{number}#{kind}{count}", "state": "SUBMITTED",
                 "viewerDidAuthor": True, "author": {"__typename": "User", "login": "owner"}}
 
@@ -307,6 +313,80 @@ def review_write(argv, count):
     with open(os.path.join(HERE, "reviews.json"), "w") as f:
         json.dump(everything, f)
     return answer
+
+
+def rest_issue(i, kind):
+    """An issue or pull request of the fixtures as the REST API words it."""
+    said = said_on(i["number"])
+    author = i.get("author") or {}
+    return {
+        "number": i["number"], "title": i.get("title", ""), "body": i.get("body"),
+        "state": "open" if i.get("state", "OPEN") == "OPEN" else "closed",
+        "html_url": i.get("url") or f"https://github.com/{REPO}/{kind}/{i['number']}",
+        "user": {"login": author.get("login", "someone")}, "labels": i.get("labels", []),
+        "comments": len(said["comments"]), "draft": i.get("isDraft", False),
+        "created_at": i.get("createdAt", "2026-12-01T10:00:00Z"),
+        "head": {"ref": i.get("headRefName", ""), "sha": i.get("headRefOid", "")},
+        "base": {"ref": i.get("baseRefName", "main")},
+    }
+
+
+def rest_read(argv):
+    """Answers a REST read of the fixtures' repository, or None."""
+    endpoint, fields = api_parts(argv)
+    path = endpoint.removeprefix(f"repos/{REPO}/")
+    if path == endpoint or "--jq" in argv:
+        return None
+    pulls = [rest_issue(p, "pull") for p in fixture("pulls.json")]
+    issues = [rest_issue(i, "issues") for i in fixture("issues.json")]
+    size, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
+    paged = lambda found: found[(page - 1) * size : page * size]
+    if path == "pulls":
+        branch = fields.get("head", "").partition(":")[2]
+        out = paged([p for p in pulls if p["head"]["ref"] == branch and p["state"] == fields.get("state", "open")
+                     and p["base"]["ref"] == fields.get("base", p["base"]["ref"])])
+    elif path == "issues":
+        out = paged(sorted(issues, key=lambda i: -i["number"]))
+    elif path == "labels":
+        out = paged([{"name": n} for n in fixture("labels.json")])
+    elif re.fullmatch(r"issues/\d+/comments", path):
+        said = said_on(path.split("/")[1])["comments"]
+        out = paged([{"body": c.get("body", ""), "html_url": c.get("url"), "created_at": "2026-12-02T10:00:00Z",
+                      "user": {"login": (c.get("author") or {}).get("login", "someone")}} for c in said])
+    elif re.fullmatch(r"(issues|pulls)/\d+", path):
+        kind, number = path.split("/")
+        found = pulls + (issues if kind == "issues" else [])
+        out = next((i for i in found if i["number"] == int(number)), None)
+        if out is None:
+            sys.stderr.write("gh: Not Found (HTTP 404)\n")
+            return 1
+    else:
+        return None
+    print(json.dumps(out))
+    return 0
+
+
+def rest_write(argv, count, given):
+    """Adds a posted pull request or issue to the fixtures: GitHub's answer,
+    or None when the write is neither."""
+    path = api_parts(argv)[0].removeprefix(f"repos/{REPO}/")
+    if given is None or path not in ("pulls", "issues"):
+        return None
+    number = 1000 + count
+    item = {"number": number, "title": given["title"], "body": given["body"], "state": "OPEN",
+            "author": {"login": runs_as()}}
+    if path == "pulls":
+        bare = os.path.join(HERE, "..", "remote", "shop.git")
+        head = subprocess.run(["git", "-C", bare, "rev-parse", f"refs/heads/{given['head']}"],
+                              capture_output=True, text=True).stdout.strip()
+        item |= {"headRefName": given["head"], "headRefOid": head, "baseRefName": given["base"],
+                 "isDraft": given["draft"], "url": f"https://github.com/{REPO}/pull/{number}"}
+    else:
+        item |= {"labels": [{"name": n} for n in given.get("labels", [])]}
+    items = fixture(f"{path}.json") + [item]
+    with open(os.path.join(HERE, f"{path}.json"), "w") as f:
+        json.dump(items, f)
+    return rest_issue(item, "pull" if path == "pulls" else "issues")
 
 
 def pull_node(p):
@@ -412,7 +492,9 @@ def main():
             return fail("HTTP 502: the write did not go through")
         append("gh-writes.jsonl", entry)
         count = sum(1 for _ in open(os.path.join(HERE, "gh-writes.jsonl")))
-        made = review_write(argv, count) if argv[:1] == ["api"] else None
+        made = None
+        if argv[:1] == ["api"]:
+            made = review_write(argv, count, entry.get("input")) or rest_write(argv, count, entry.get("input"))
         if os.path.exists(os.path.join(HERE, "gh-lose")):
             return fail("the connection closed before an answer came")
         if made is not None:
@@ -427,6 +509,10 @@ def main():
         return 0
     if argv[:1] == ["api"] and api_parts(argv)[0].split("?")[0].endswith("/reviews"):
         return reviews(api_parts(argv)[0].split("?")[0])
+    if argv[:1] == ["api"]:
+        read = rest_read(argv)
+        if read is not None:
+            return read
     if "--jq" in argv:
         return fail("no answer for a --jq call: " + " ".join(argv))
     if argv[:2] == ["issue", "view"]:

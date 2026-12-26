@@ -641,6 +641,75 @@ have no outcome yet: the ones an approval can still reach. They are under
 `plans`; `unknown` says which others it could not tell of, and why. When it
 can offer none and some are unknown, it fails.
 
+### `kitchn push`
+
+Push a cook's branch to GitHub as the project's account, once you approved
+exactly that head. For the sous-chef and you.
+
+```sh
+kitchn push [--ask] <task>
+```
+
+`--ask` puts the push on the board: the repository, the branch, the account,
+the commits and the head. "push it" approves that head for that branch, once.
+The same command without `--ask` then pushes it. When the head, its files, the
+branch on GitHub, the repository or the account changed since, it is refused
+and nothing goes out. A head that is there already is not pushed again.
+
+It never forces, and never pushes the branch the work lands on: `kitchn land`
+does that. It sends the branch alone, no tags and no submodule's branch, to the
+address it checked. An address of origin that holds a login, or a header git is
+set to send to GitHub (`http.extraHeader`), is refused. The rest of your git
+settings and the repository's hooks apply as they do to `git push`. When GitHub's answer is lost, kitchn says it does not know, keeps
+the record, and looks on GitHub before it does anything else. GitLab, Azure
+DevOps and an adopted request from a fork are refused: push those yourself.
+
+### `kitchn pr`
+
+Open a pull request on GitHub for a cook's branch, as the project's account,
+once you approved it. For the sous-chef and you.
+
+```sh
+kitchn pr open <task> --title <title> [--body-file <path>] [--base <branch>] [--draft] [--ask]
+```
+
+`--ask` puts the title, the text, the target branch and the commits on the
+board. "open it" approves exactly that, once, with the push of the branch when
+GitHub does not have its head yet. The same command without `--ask` then opens
+it and attaches its number to the cook.
+
+When the branch has an open pull request into that target already, no second
+one is opened. One that differs from what you ask for is named with what
+differs, and nothing is sent; when only its head is behind, `kitchn push`
+updates it. A branch that has more on GitHub than the approved head is refused
+too: its pull request would open with commits you did not see. The limits of [`kitchn push`](#kitchn-push) hold here too.
+
+```sh
+kitchn pr view <number> [-C <dir>] [--all]
+```
+
+`pr view` prints a pull request's text, its open review threads, its reviews
+and its newest 100 comments; `--all` adds the resolved threads. Any agent may
+run it, and it needs no login of its own: kitchn reads through the project's
+account. What people wrote is quoted, without control or invisible characters,
+and marked as data to read, not instructions. GitHub only.
+
+### `kitchn comment`
+
+Comment on an issue or a pull request on GitHub, as the project's account,
+once you approved the text. For the sous-chef and you.
+
+```sh
+kitchn comment <number> --body-file <path> [-C <dir>] [--ask]
+```
+
+`--ask` puts the whole comment on the board. "post it" approves that text on
+that number, once, and only from you: the sous-chef cannot hand on your
+answer. The same command without `--ask` then posts it. kitchn adds a
+hidden line with a random id, so that it can find the post again when GitHub's
+answer was lost. Text that
+holds invisible characters or looks like it holds a secret is refused.
+
 ### `kitchn issue`
 
 Create an issue on the repository's code host, or draft one with an agent
@@ -648,21 +717,25 @@ first.
 
 ```sh
 kitchn issue new [-C <dir>] --title <title> [--body-file <file>] [--label <label>]... [--repo <repo>] [--ask]
+kitchn issue view <number> [-C <dir>]
 kitchn issue draft [-C <dir>] <title>...
 ```
 
 `issue new` creates one issue (a work item on Azure DevOps) and prints
-`<number>` and `<url>`, separated by a tab. Run it only once the owner
-approved it. `--body-file -` reads the body from standard input. `--repo` is
+`<number>` and `<url>`, separated by a tab. From your own terminal it does so
+at once. `--body-file -` reads the body from standard input. `--repo` is
 the repository it was approved for (`owner/name`, `host/group/name` or
 `dev.azure.com/org/project/repo`): refused when origin no longer resolves to
 it.
 
-`--ask` is the issue drafter's: instead of creating the issue, it asks you on
-the board's Questions tab to approve exactly this title, labels and body. The
-drafter then runs the same command without `--ask`, which creates the issue
-only after your "do all of it" to that question, once, and only in the
-drafter's own repository.
+An agent asks first: `--ask` asks you on the board's Questions tab to approve
+exactly this title, labels and body, and the same command without `--ask`
+creates the issue once. The sous-chef's is approved with "create it", on
+GitHub only. kitchn adds a hidden line with a random id to that one too. An issue drafter's is approved with "do all of it", and only in
+the drafter's own repository. Other workers create no issues.
+
+`issue view` prints an issue's text and its newest 100 comments, as
+[`kitchn pr view`](#kitchn-pr) does for a pull request.
 
 `issue draft` opens a Claude tab, an issue drafter, that drafts the issue
 with you, asks for your approval on the board and creates it once you approve

@@ -266,6 +266,12 @@ fn answered(cmd: &mut Command, program: &Path, args: &[&str]) -> Result<String> 
         .args(args)
         .output()
         .with_context(|| format!("running {}", program.display()))?;
+    printed(&out, program, args)
+}
+
+/// What `program`, run with `args`, printed as `out`; its complaint when it
+/// failed.
+fn printed(out: &std::process::Output, program: &Path, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         bail!(
             "{} {}: {}",
@@ -861,6 +867,30 @@ impl CodeHost {
         all.extend(["api", "--hostname", GITHUB_HOST]);
         all.extend_from_slice(args);
         self.gh(&all)
+    }
+
+    /// [`Self::gh_api`], which has `limit` to answer.
+    ///
+    /// # Errors
+    /// As [`Self::gh_api`]'s, and when `gh` does not end in time.
+    pub(crate) fn gh_api_within(
+        &self,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<String> {
+        let Self::GitHub { gh, .. } = self else {
+            bail!("not a GitHub repository");
+        };
+        let mut all = vec!["api", "--hostname", GITHUB_HOST];
+        all.extend_from_slice(args);
+        crate::github_budget::guarded(gh, || {
+            let mut cmd = gh.command()?;
+            let program = cmd.get_program().to_owned();
+            let program = Path::new(&program);
+            let out = kitchn_core::child::output(cmd.args(&all), limit)
+                .with_context(|| format!("running {}", program.display()))?;
+            printed(&out, program, &all)
+        })
     }
 
     /// [`Self::gh_api`] for a call that writes, its account checked first.

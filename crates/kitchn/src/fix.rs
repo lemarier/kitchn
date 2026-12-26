@@ -259,10 +259,23 @@ pub(crate) fn github_thread_list(
     slug: &str,
     pr: u64,
 ) -> Result<Vec<Thread>> {
+    threads_within(host, slug, pr, THREADS_LIMIT)
+}
+
+/// How long GitHub may take to give a pull request's threads.
+const THREADS_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`github_thread_list`], which GitHub has `limit` to answer.
+fn threads_within(
+    host: &crate::code_host::CodeHost,
+    slug: &str,
+    pr: u64,
+    limit: std::time::Duration,
+) -> Result<Vec<Thread>> {
     let (o, n) = slug.split_once('/').context("odd repository name")?;
     let query = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
         reviewThreads(first:100){nodes{isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
-    let json = host.gh_api(&[
+    let args = [
         "graphql",
         "-f",
         &format!("o={o}"),
@@ -274,7 +287,8 @@ pub(crate) fn github_thread_list(
         &format!("query={query}"),
         "--jq",
         ".data.repository.pullRequest.reviewThreads.nodes",
-    ])?;
+    ];
+    let json = host.gh_api_within(&args, limit)?;
     serde_json::from_str(&json).context("reading the review threads")
 }
 
@@ -1719,6 +1733,36 @@ mod tests {
                 ],
             },
         }
+    }
+
+    #[test]
+    fn threads_are_read_from_github_whatever_gh_s_own_host_is() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let gh = tmp.path().join("gh");
+        crate::test_exe::write(
+            &gh,
+            "#!/bin/sh\n[ \"$1 $2 $3 $4\" = 'api --hostname github.com graphql' ] && echo '[]'\n",
+        );
+        let host = crate::code_host::CodeHost::from_repo("acme/shop", gh);
+        assert!(super::github_thread_list(&host, "acme/shop", 7).is_ok_and(|t| t.is_empty()));
+    }
+
+    #[test]
+    fn a_thread_read_github_never_answers_ends() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let gh = tmp.path().join("gh");
+        let never = tmp.path().join("never");
+        // It waits for a line nobody writes.
+        crate::test_exe::write(
+            &gh,
+            &format!(
+                "#!/bin/sh\nmkfifo '{0}'; read -r _ < '{0}'\n",
+                never.display()
+            ),
+        );
+        let host = crate::code_host::CodeHost::from_repo("acme/shop", gh);
+        let limit = std::time::Duration::from_secs(1);
+        assert!(super::threads_within(&host, "acme/shop", 7, limit).is_err());
     }
 
     #[test]

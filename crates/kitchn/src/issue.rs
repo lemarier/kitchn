@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Agent, Briefs, Config, Home, IssueDraftBrief, RexCli, Role, TaskId, TaskMeta};
 
+use crate::caller::Seat;
 use crate::code_host::CodeHost;
 use crate::launch::{Interactive, kitchn_exe, repo_place};
 use crate::memory::Caller;
@@ -49,7 +50,7 @@ impl BodySource {
     }
 
     /// The text, with `stdin` standing for standard input.
-    fn read(&self, mut stdin: impl Read) -> Result<String> {
+    pub(crate) fn read(&self, mut stdin: impl Read) -> Result<String> {
         match self {
             Self::Empty => Ok(String::new()),
             Self::Stdin => {
@@ -79,7 +80,7 @@ pub struct NewArgs<'a> {
     /// The repository the owner approved it for (`owner/name`,
     /// `host/group/name`, …): refused when `origin` no longer resolves to it.
     pub repo: Option<&'a str>,
-    /// Ask the owner to approve it instead of creating it (an issue drafter).
+    /// Ask the owner to approve it instead of creating it (an agent).
     pub ask: bool,
 }
 
@@ -162,9 +163,9 @@ fn post(
 /// What `kitchn issue new` may do for its caller.
 #[derive(Debug)]
 enum Gate {
-    /// Create it: the owner's own terminal, the sous-chef, or a worker
-    /// outside these rules.
-    Open,
+    /// The owner, who creates it at once, or the sous-chef, once the owner
+    /// approved it: where the caller runs tells them apart.
+    Lead,
     /// An issue drafter: only with its owner's approval of this issue.
     Drafter(Box<TaskMeta>),
 }
@@ -172,16 +173,31 @@ enum Gate {
 /// The gate for `caller`.
 fn gate(caller: Caller) -> Result<Gate> {
     Ok(match caller {
-        Caller::Owner | Caller::SousChef { .. } => Gate::Open,
+        Caller::Owner | Caller::SousChef { .. } => Gate::Lead,
         Caller::Worker(meta) => match meta.role {
             Role::Drafter => Gate::Drafter(meta),
             Role::Gardener => bail!(
                 "a plan creates its issues with kitchn plan issues {} --create, once the owner approved them",
                 meta.id
             ),
-            Role::Cook | Role::Expediter | Role::Commis | Role::Inspector => Gate::Open,
+            Role::Cook | Role::Expediter | Role::Commis | Role::Inspector => bail!(
+                "{} creates no issues: suggest it in your report; nothing created",
+                meta.id
+            ),
         },
     })
+}
+
+/// Refuses a caller whose `KR_TASK` names the drafter `meta` and that runs
+/// elsewhere: the approval is that drafter's alone.
+fn own_seat(seat: &Seat, meta: &TaskMeta) -> Result<()> {
+    match seat {
+        Seat::Worker(id) if *id == meta.id.to_string() => Ok(()),
+        Seat::Worker(_) | Seat::Owner | Seat::Board(_) | Seat::Sous(_) => bail!(
+            "only {} itself, from its own tab, asks for or creates its issue; nothing asked or created",
+            meta.id
+        ),
+    }
 }
 
 /// Refuses a checkout other than the drafter's own: a drafter writes only
@@ -241,7 +257,8 @@ fn changes(
 
 /// `kitchn issue new`. Outward-facing: from the owner's terminal it creates
 /// the issue at once; an issue drafter first asks (`--ask`) and creates it
-/// only once the owner approved that very issue.
+/// only once the owner approved that very issue, and so does the sous-chef
+/// ([`crate::outward`]).
 pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
     let title = check_title(args.title)?;
     check_labels(args.labels)?;
@@ -254,6 +271,10 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         );
     }
     let gate = gate(Caller::of(&home, kr_task.as_deref())?)?;
+    let seat = crate::caller::my_seat(&home, &RexCli::from_env())?;
+    if let Gate::Drafter(meta) = &gate {
+        own_seat(&seat, meta)?;
+    }
     let body = args.body.read(std::io::stdin().lock())?;
     let repo = Repo::resolve(args.dir)?;
     if let Some(want) = args.repo
@@ -269,8 +290,15 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         repo: repo.slug.clone(),
     };
     let mut drafter = match (gate, args.ask) {
-        (Gate::Open, true) => bail!("only an issue drafter asks for approval with --ask"),
-        (Gate::Open, false) => None,
+        (Gate::Lead, ask) => match seat {
+            Seat::Owner | Seat::Board(_) if ask => {
+                bail!("--ask is an agent's: without it you create the issue at once")
+            }
+            Seat::Owner | Seat::Board(_) => None,
+            Seat::Sous(_) | Seat::Worker(_) => {
+                return crate::outward::post::issue(&home, &repo, (title, &body), args.labels, ask);
+            }
+        },
         (Gate::Drafter(mut meta), true) => {
             own_destination(&home, &meta, &here)?;
             refuse_pending(&home, &meta.id)?;
@@ -757,19 +785,38 @@ mod tests {
 
     #[test]
     fn only_an_issue_drafter_needs_its_approval_and_a_gardener_is_refused() {
-        assert!(matches!(gate(Caller::Owner), Ok(Gate::Open)));
+        assert!(matches!(gate(Caller::Owner), Ok(Gate::Lead)));
         assert!(matches!(
             gate(Caller::SousChef {
                 project: "shop".into()
             }),
-            Ok(Gate::Open)
+            Ok(Gate::Lead)
         ));
-        assert!(matches!(gate(worker("cook")), Ok(Gate::Open)));
+        for other in ["cook", "commis", "inspector", "expediter"] {
+            let err = gate(worker(other)).err().map_or_default(|e| e.to_string());
+            assert!(err.contains("creates no issues"), "{other}: {err}");
+        }
         assert!(matches!(gate(worker("drafter")), Ok(Gate::Drafter(_))));
         let err = gate(worker("gardener"))
             .err()
             .map_or_default(|e| e.to_string());
         assert!(err.contains("plan issues shop-w --create"), "{err}");
+    }
+
+    #[test]
+    fn another_worker_cannot_pass_for_the_drafter() {
+        let Caller::Worker(meta) = worker("drafter") else {
+            unreachable!("a worker")
+        };
+        assert!(own_seat(&Seat::Worker(meta.id.to_string()), &meta).is_ok());
+        for other in [
+            Seat::Worker("shop-i7".into()),
+            Seat::Sous("shop".into()),
+            Seat::Board("shop".into()),
+            Seat::Owner,
+        ] {
+            assert!(own_seat(&other, &meta).is_err(), "{other:?}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::harness::{Kitchen, Run, wait_for};
+use crate::harness::{Kitchen, Run, run_within, wait_for};
 
 const TASK: &str = "Add a basket to the shop";
 
@@ -812,6 +812,177 @@ fn a_landing_keeps_a_tab_that_would_lose_something_and_lands_anyway() {
         )),
         "{out}"
     );
+}
+
+/// `kitchn land <id>`, `meanwhile` run once it says it waits for `command`
+/// to end in a tab. Fails, with what it had said, when it ends without
+/// saying so. The harness bounds it all: past its patience it kills the
+/// landing's process group, which ends the wait here too.
+fn land_while_waiting(k: &Kitchen, id: &str, command: &str, meanwhile: impl FnOnce()) -> Run {
+    let path = k.root().join("land-errors");
+    let errors = std::fs::File::create(&path).unwrap_or_else(|e| unreachable!("{e}"));
+    let said = || std::fs::read_to_string(&path).unwrap_or_default();
+    let waits = format!("{id}: waiting for {command} (pid ");
+    let mut land = k.cmd();
+    land.args(["land", id]);
+    std::thread::scope(|s| {
+        let landing = s.spawn(move || run_within(&mut land, None, Some(errors.into())));
+        while !said().contains(&waits) && !landing.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(said().contains(&waits), "it did not wait: {}", said());
+        meanwhile();
+        let out = landing
+            .join()
+            .unwrap_or_else(|_| unreachable!("the landing did not end: {}", said()));
+        let mut run = Run::from(&out);
+        run.stderr = said();
+        run
+    })
+}
+
+#[test]
+fn a_landing_waits_for_an_inspection_s_runner_that_is_ending() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade("Verdict: pass"));
+    let (id, head) = cooked(&k);
+    let insp = format!("{id}-inspect-1");
+    // The inspection's pane alone gets a rex that answers once told to: its
+    // runner, which has written its result and its exit code, stays in its
+    // last step, telling the sous-chef.
+    let fakes = k.fakes().display().to_string();
+    k.fake_program(
+        "held-rex",
+        &format!(
+            "while [ -d '{fakes}' ] && [ ! -e '{fakes}/go' ]; do sleep 0.05; done\nexec '{fakes}/rex' \"$@\""
+        ),
+    );
+    k.server_env(&[("REX_BIN", &format!("{fakes}/held-rex"))]);
+    k.kitchn_as(&id, &["inspect", &id]).ok("kitchn inspect");
+    k.server_env(&[("REX_BIN", &format!("{fakes}/rex"))]);
+    wait_for("the inspection's result", || {
+        k.kr_home()
+            .join("tasks")
+            .join(&insp)
+            .join("exit.code")
+            .exists()
+            .then_some(())
+    });
+    let (cook_tab, insp_pane) = (block_of(&k, &id), block_of(&k, &insp));
+    review(&k, &id, &head);
+
+    let landed = land_while_waiting(&k, &id, "kitchn headless", || {
+        assert!(k.pane(&cook_tab).is_some() && k.pane(&insp_pane).is_some());
+        k.let_go("go");
+    })
+    .ok("kitchn land");
+    for line in [
+        format!("{id}: tab closed after landing"),
+        format!("{insp}: tab closed after landing"),
+    ] {
+        assert!(landed.stdout.contains(&line), "{}", landed.stdout);
+    }
+    assert!(k.pane(&cook_tab).is_none() && k.pane(&insp_pane).is_none());
+}
+
+/// Waits until the cook's agent is idle: the fake runs its steps as a script,
+/// and is an agent by name only once they are done.
+fn idle(k: &Kitchen, id: &str) {
+    wait_for("the cook's agent to be idle", || {
+        let procs = k.kitchn(&["procs", id]).ok("kitchn procs");
+        procs.stdout.contains('◆').then_some(())
+    });
+}
+
+/// A cook that goes on, once its report is written, with `then`.
+fn brigade_then(then: &Value) -> Value {
+    let mut rules = brigade("Verdict: pass");
+    if let Some(steps) = rules[2]["do"].as_array_mut() {
+        steps.push(then.clone());
+    }
+    rules
+}
+
+#[test]
+fn a_landing_waits_for_a_hook_that_ends_and_keeps_the_tab_for_one_that_does_not() {
+    let k = Kitchen::new();
+    k.start();
+    // The hook reads its input to the end, which comes when the test closes
+    // it: until then it runs, left behind by the agent's shell.
+    let input = k.root().join("hook-input");
+    let made = Command::new("mkfifo").arg(&input).status();
+    assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+    let hook = format!(
+        "\"$E2E_KITCHN\" hook stop < '{}' > /dev/null 2>&1 &",
+        input.display()
+    );
+    k.agents(&brigade_then(&json!({"login_shell": hook})));
+    let (id, head) = cooked(&k);
+    let wt = std::path::PathBuf::from(k.task(&id)["worktree"].as_str().unwrap_or_default());
+    let tab = block_of(&k, &id);
+    // Opens once the hook's shell has opened it to read.
+    let writer = std::fs::File::options()
+        .write(true)
+        .open(&input)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+    idle(&k, &id);
+
+    // It does not end: the landing stands, and names what kept the tab.
+    review(&k, &id, &head);
+    let landed = k.kitchn(&["land", &id]).ok("kitchn land");
+    assert_eq!(origin_main(&k), head, "it landed");
+    assert!(
+        landed.stdout.contains(&format!(
+            "{id}: tab kept after landing: it still runs kitchn hook stop (pid "
+        )),
+        "{}",
+        landed.stdout
+    );
+    assert!(k.pane(&tab).is_some() && k.task(&id)["closed_at"].is_null());
+
+    // It ends while the next landing waits: the tab closes, and the hook
+    // had recorded its turn.
+    let head = next_head(&k, &wt, &id, "shelf.txt");
+    let turn = k.kr_home().join("tasks").join(&id).join("turn.json");
+    assert!(!turn.exists());
+    let landed = land_while_waiting(&k, &id, "kitchn hook stop", || {
+        assert!(k.pane(&tab).is_some(), "still open while it waits");
+        drop(writer);
+    })
+    .ok("kitchn land");
+    assert_eq!(origin_main(&k), head, "it landed");
+    assert!(
+        landed
+            .stdout
+            .contains(&format!("{id}: tab closed after landing")),
+        "{}",
+        landed.stdout
+    );
+    assert!(k.pane(&tab).is_none(), "the cook's tab closed");
+    assert!(turn.exists(), "the hook was not cut off");
+}
+
+#[test]
+fn a_landing_keeps_a_tab_with_work_in_it_without_waiting() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade_then(&json!({"child": 300})));
+    let (id, head) = cooked(&k);
+    let tab = block_of(&k, &id);
+    idle(&k, &id);
+    review(&k, &id, &head);
+    let landed = k.kitchn(&["land", &id]).ok("kitchn land");
+    assert_eq!(origin_main(&k), head, "it landed");
+    assert!(
+        landed.stdout.contains(&format!(
+            "{id}: tab kept after landing: it still runs sleep (pid "
+        )),
+        "{}",
+        landed.stdout
+    );
+    assert!(k.pane(&tab).is_some(), "the cook's tab stays");
 }
 
 /// The system's own sandbox, which the kitchen otherwise stands in for.

@@ -38,11 +38,16 @@
 //! research's tab closes once the watcher reads its result saved
 //! ([`close_finished_research`]). Whoever closes, a tab with an open
 //! question, a running job or uncommitted changes in its own worktree stays.
+//!
+//! A command of kitchn's own that is just ending in the pane (a hook, a
+//! run's last steps) keeps it too, as closing would cut it off. A landing
+//! closes once, so it waits a moment for that command; `kitchn tidy` and
+//! the watcher look again anyway.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use kitchn_core::{
@@ -64,6 +69,30 @@ pub enum Verdict {
     Close(&'static str),
     /// It stays.
     Keep(String),
+}
+
+/// Why a close keeps a tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// Only a command of kitchn's own that ends soon runs in it
+    /// ([`crate::own_commands::only_ending`]).
+    Ending {
+        /// Its process.
+        pid: u32,
+        /// What it is called, `kitchn hook stop`.
+        name: String,
+    },
+    /// Anything else, in words.
+    For(String),
+}
+
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ending { pid, name } => write!(f, "it still runs {name} (pid {pid})"),
+            Self::For(why) => f.write_str(why),
+        }
+    }
 }
 
 /// The `Head:` commit a report names, if any.
@@ -301,17 +330,25 @@ fn cook_verdict(
 
 /// Why what the task runs keeps its pane: closing would end what the agent
 /// left running. An unreadable process list keeps it too.
-fn work_keeps(meta: &TaskMeta, work: WorkProbe<'_>) -> Option<String> {
-    match work(meta) {
-        Ok(running) if running.is_empty() => None,
-        Ok(running) => Some(format!(
-            "it still runs {} (pid {}{})",
-            running.first().map_or("", crate::procs::Proc::program),
-            running.first().map_or(0, |p| p.pid),
-            if running.len() > 1 { " and more" } else { "" }
-        )),
-        Err(e) => Some(format!("its processes could not be read: {e:#}")),
+fn work_keeps(meta: &TaskMeta, work: WorkProbe<'_>) -> Option<Kept> {
+    let running = match work(meta) {
+        Ok(running) => running,
+        Err(e) => return Some(Kept::For(format!("its processes could not be read: {e:#}"))),
+    };
+    if let Some(p) = crate::own_commands::only_ending(&running) {
+        return Some(Kept::Ending {
+            pid: p.pid,
+            name: crate::own_commands::name(p),
+        });
     }
+    crate::own_commands::main_of(&running).map(|p| {
+        Kept::For(format!(
+            "it still runs {} (pid {}{})",
+            crate::own_commands::name(p),
+            p.pid,
+            if running.len() > 1 { " and more" } else { "" }
+        ))
+    })
 }
 
 /// `verdict`, unless it closes a pane whose task still runs something.
@@ -319,7 +356,7 @@ fn unless_working(verdict: Verdict, meta: &TaskMeta, work: WorkProbe<'_>) -> Ver
     if !matches!(verdict, Verdict::Close(_)) {
         return verdict;
     }
-    work_keeps(meta, work).map_or(verdict, Verdict::Keep)
+    work_keeps(meta, work).map_or(verdict, |why| Verdict::Keep(why.to_string()))
 }
 
 /// A cook marked done (`kitchn done`): the owner settled what came before
@@ -337,7 +374,10 @@ fn done_verdict(
     work: WorkProbe<'_>,
     now: SystemTime,
 ) -> Verdict {
-    if let Some(why) = work_keeps(meta, work).or_else(|| inspection_keeps(home, rex, meta)) {
+    if let Some(why) = work_keeps(meta, work)
+        .map(|why| why.to_string())
+        .or_else(|| inspection_keeps(home, rex, meta))
+    {
         return Verdict::Keep(why);
     }
     if let Some(why) = question_keeps(home, &meta.id, now) {
@@ -673,15 +713,15 @@ pub enum Closing {
     /// Its pane closed (`true`), or Rex said it was gone already.
     Closed(Box<TaskMeta>, bool),
     /// It stays: why.
-    Kept(String),
+    Kept(Kept),
 }
 
 /// The tidy judgement as a close's last check: `None` when it may close.
-fn tidy_check(home: &Home, rex: &RexCli, fresh: &TaskMeta) -> Result<Option<String>> {
+fn tidy_check(home: &Home, rex: &RexCli, fresh: &TaskMeta) -> Result<Option<Kept>> {
     let work = |m: &TaskMeta| crate::procs::pane_work_of(rex, m);
     Ok(match judge(home, rex, fresh, &work, &SystemTime::now)? {
         Verdict::Close(_) => None,
-        Verdict::Keep(why) => Some(why),
+        Verdict::Keep(why) => Some(Kept::For(why)),
     })
 }
 
@@ -695,18 +735,19 @@ fn close_locked(
     home: &Home,
     rex: &RexCli,
     id: &kitchn_core::TaskId,
-    check: &dyn Fn(&TaskMeta) -> Result<Option<String>>,
+    check: &dyn Fn(&TaskMeta) -> Result<Option<Kept>>,
 ) -> Result<Closing> {
     let lock = home.lock()?;
     let Some(_lines) = LineLock::try_take(home, id)? else {
-        return Ok(Closing::Kept("another kitchn is giving it a line".into()));
+        let why = "another kitchn is giving it a line".into();
+        return Ok(Closing::Kept(Kept::For(why)));
     };
     let fresh = home.load(id)?;
     let Some(block) = fresh.block.clone() else {
-        return Ok(Closing::Kept("no pane".into()));
+        return Ok(Closing::Kept(Kept::For("no pane".into())));
     };
     if fresh.extra_str("closed_at").is_some() {
-        return Ok(Closing::Kept("closed already".into()));
+        return Ok(Closing::Kept(Kept::For("closed already".into())));
     }
     if let Some(why) = check(&fresh)? {
         return Ok(Closing::Kept(why));
@@ -748,14 +789,55 @@ pub fn close_finished_research(home: &Home, rex: &RexCli, meta: &TaskMeta) {
     }
 }
 
+/// About how long a landing waits, in all, for kitchn's own commands to end in the
+/// tabs it closes. Most take well under a second; a hook waits a few at
+/// most for a lock.
+const ENDING_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Returns once process `pid` ended, or at `until`. A process list that
+/// cannot be read ends the wait too: the next close reads it again and says
+/// so.
+fn wait_for_end(pid: u32, until: Instant) {
+    const LOOK: Duration = Duration::from_millis(100);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(LOOK.min(left));
+        if !matches!(crate::jobs::seen(pid), Ok(Some(_))) {
+            return;
+        }
+    }
+}
+
+/// `close`, tried again each time all that kept the tab was a command of
+/// kitchn's own that `wait` saw out, until `over`: closing under it would
+/// cut off what it records or delivers. `close` takes the house lock and
+/// lets it go, so nothing is held while waiting, and judges the whole tab
+/// anew each time.
+fn close_after_ending(
+    close: &dyn Fn() -> Result<Closing>,
+    wait: &dyn Fn(u32, &str),
+    over: &dyn Fn() -> bool,
+) -> Result<Closing> {
+    loop {
+        match close()? {
+            Closing::Kept(Kept::Ending { pid, name }) if !over() => wait(pid, &name),
+            done @ (Closing::Closed(..) | Closing::Kept(_)) => return Ok(done),
+        }
+    }
+}
+
 /// What closing a landed cook's panes did, one line each, for its feed.
 ///
 /// The cook's tab closes when its worktree's head is still the landed
 /// `head` (the commits on origin are what the tab held); each inspection's
 /// pane once its run no longer runs. Each is rechecked under the house lock
 /// right before it closes, and kept for an open question, a running job,
-/// uncommitted changes or work its pane runs. The worktree stays for
-/// dishwash.
+/// uncommitted changes or work its pane runs. A command of kitchn's own that
+/// is just ending there is waited for, [`ENDING_PATIENCE`] in all. The
+/// worktree stays for dishwash.
 ///
 /// # Errors
 /// When its inspections cannot be listed; a pane that cannot close is a
@@ -767,9 +849,9 @@ pub fn close_landed(
     head: &str,
 ) -> Result<Vec<String>> {
     let work = |m: &TaskMeta| crate::procs::pane_work_of(rex, m);
-    let landed_check = |fresh: &TaskMeta| -> Result<Option<String>> {
+    let landed_check = |fresh: &TaskMeta| -> Result<Option<Kept>> {
         if let Some(why) = closing_loses(home, fresh, SystemTime::now()) {
-            return Ok(Some(why));
+            return Ok(Some(Kept::For(why)));
         }
         match fresh.role {
             Role::Cook => {
@@ -779,17 +861,18 @@ pub fn close_landed(
                     .filter(|w| w.is_dir())
                     .and_then(|w| crate::repo::probe("git", &["rev-parse", "HEAD"], Some(w)));
                 if at.as_deref().map(str::trim) != Some(head) {
-                    return Ok(Some("its head moved since it landed".into()));
+                    return Ok(Some(Kept::For("its head moved since it landed".into())));
                 }
             }
             Role::Inspector => {
                 let state = state_of(home, fresh, rex)?;
                 if state.is_live() {
-                    return Ok(Some(format!("it is {state}")));
+                    return Ok(Some(Kept::For(format!("it is {state}"))));
                 }
             }
             Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter => {
-                return Ok(Some("not the cook nor one of its inspections".into()));
+                let why = "not the cook nor one of its inspections".into();
+                return Ok(Some(Kept::For(why)));
             }
         }
         Ok(work_keeps(fresh, &work))
@@ -801,9 +884,20 @@ pub fn close_landed(
             .filter(|i| i.subject.as_ref() == Some(cook) && i.is_open() && i.block.is_some())
             .map(|i| i.id),
     );
+    let until = Instant::now() + ENDING_PATIENCE;
+    let close = |id: &kitchn_core::TaskId| {
+        close_after_ending(
+            &|| close_locked(home, rex, id, &landed_check),
+            &|pid, name| {
+                eprintln!("{id}: waiting for {name} (pid {pid}) to end before its tab closes");
+                wait_for_end(pid, until);
+            },
+            &|| Instant::now() >= until,
+        )
+    };
     Ok(ids
         .iter()
-        .map(|id| match close_locked(home, rex, id, &landed_check) {
+        .map(|id| match close(id) {
             Ok(Closing::Closed(_, true)) => format!("{id}: tab closed after landing"),
             Ok(Closing::Closed(_, false)) => format!("{id}: its tab was gone already"),
             Ok(Closing::Kept(why)) => format!("{id}: tab kept after landing: {why}"),
@@ -1460,7 +1554,7 @@ mod tests {
             Ok(Verdict::Close("its cook reads the saved result"))
         ));
         // The cook's own pane runs the check: it would keep the cook.
-        assert!(work_keeps(&cook, work).is_some_and(|w| w.contains("pid 210")));
+        assert!(work_keeps(&cook, work).is_some_and(|w| w.to_string().contains("pid 220")));
     }
 
     #[test]
@@ -2344,6 +2438,114 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_is_kept_for_the_kitchn_command_it_runs_by_name() {
+        let cook = meta("acme-1", Role::Cook);
+        let keeps = |command: &str| {
+            let one = crate::procs::Proc {
+                pid: 77,
+                ppid: 1,
+                secs: 5,
+                cpu: 0.0,
+                mem_mib: 1,
+                command: command.into(),
+            };
+            work_keeps(&cook, &|_| Ok(vec![one.clone()]))
+        };
+        assert_eq!(
+            keeps("/k/kitchn hook stop"),
+            Some(Kept::Ending {
+                pid: 77,
+                name: "kitchn hook stop".into()
+            })
+        );
+        assert_eq!(
+            keeps("/k/kitchn land acme-1"),
+            Some(Kept::For("it still runs kitchn land (pid 77)".into()))
+        );
+        assert_eq!(work_keeps(&cook, no_work()), None);
+    }
+
+    #[test]
+    fn a_close_waits_for_what_is_ending_and_for_nothing_else() {
+        use std::cell::{Cell, RefCell};
+        let ending = |pid| Kept::Ending {
+            pid,
+            name: "kitchn hook stop".into(),
+        };
+        let work = Kept::For("it still runs sleep (pid 9)".into());
+        // What each close finds in turn, how many waits the time allows,
+        // which were waited for, and what keeps the tab at the end.
+        for (finds, waits, waited_for, kept) in [
+            (vec![None], 9, vec![], None),
+            (vec![Some(ending(7)), None], 9, vec![7], None),
+            (
+                vec![Some(ending(7)), Some(ending(8)), None],
+                9,
+                vec![7, 8],
+                None,
+            ),
+            (vec![Some(ending(7)); 3], 2, vec![7, 7], Some(ending(7))),
+            (
+                vec![Some(ending(7)), Some(work.clone())],
+                9,
+                vec![7],
+                Some(work.clone()),
+            ),
+            (vec![Some(work.clone())], 9, vec![], Some(work.clone())),
+        ] {
+            let left = RefCell::new(finds.into_iter());
+            let waited = RefCell::new(Vec::new());
+            let time = Cell::new(waits);
+            let done = close_after_ending(
+                &|| {
+                    let found = left.borrow_mut().next().unwrap_or_else(|| unreachable!());
+                    Ok(found.map_or_else(
+                        || Closing::Closed(Box::new(meta("acme-1", Role::Cook)), true),
+                        Closing::Kept,
+                    ))
+                },
+                &|pid, _| {
+                    waited.borrow_mut().push(pid);
+                    time.set(time.get() - 1);
+                },
+                &|| time.get() == 0,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+            let stays = match done {
+                Closing::Closed(..) => None,
+                Closing::Kept(why) => Some(why),
+            };
+            assert_eq!(stays, kept);
+            assert_eq!(waited.into_inner(), waited_for);
+            assert_eq!(left.into_inner().count(), 0, "every close was tried");
+        }
+        // A close that fails is an error, not a reason to wait.
+        let failed = close_after_ending(
+            &|| anyhow::bail!("rex failed"),
+            &|_, _| unreachable!("nothing to wait for"),
+            &|| false,
+        );
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_process_or_its_time() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // Its time is over: back at once, though it runs.
+        wait_for_end(child.id(), Instant::now());
+        assert!(matches!(child.try_wait(), Ok(None)));
+        // Ended, though nobody has read its exit yet.
+        child.kill().unwrap_or_else(|e| unreachable!("{e}"));
+        let until = Instant::now() + Duration::from_secs(600);
+        wait_for_end(child.id(), until);
+        assert!(Instant::now() < until);
+        let _ = child.wait();
+    }
+
+    #[test]
     fn a_done_cook_is_kept_for_an_inspection_not_delivered() {
         // (b)
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -2430,7 +2632,9 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e:#}"))
         };
         let lines = LineLock::take(&home, &cook.id).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert!(matches!(close(), Closing::Kept(why) if why.contains("giving it a line")));
+        assert!(
+            matches!(close(), Closing::Kept(why) if why.to_string().contains("giving it a line"))
+        );
         assert!(!crate::test_rex::calls(tmp.path()).contains("block close"));
         drop(lines);
         assert!(matches!(close(), Closing::Closed(_, true)));

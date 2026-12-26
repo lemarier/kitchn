@@ -70,8 +70,10 @@ The board's share is the `boardShare` setting, held between 20 and 90 percent.
 Rex keeps that share in the tab's layout, so a board opened in a tab you are
 not looking at has it when you open the tab. In a tab the Rex app is showing,
 the app's Autobalance splits setting (on by default) may even a new split out.
-kitchn then closes the board once, only after the board has said it runs
-there, and opens it again.
+kitchn then sets the board's share again in place (`session.resize_pane`),
+once, when it opens the board; the board keeps running. When Rex has no such
+call or refuses it, the board stays open as it is and the sous-chef's feed says
+why.
 
 If Rex's answer to an open names no pane, kitchn lists the session's panes and
 takes the one new pane with that label. If it finds none or several, it stops

@@ -437,6 +437,41 @@ impl RexCli {
             })
     }
 
+    /// Moves the border between the panes `above` and `below` of one tab, so
+    /// `above` has `percent` of their split; both keep running. Rex's answer
+    /// does not say where the border is: ask [`RexCli::placed`].
+    ///
+    /// # Errors
+    /// [`Error::Rex`], with Rex's own words, when it has no such call (added
+    /// after older versions), refuses it or does not answer.
+    pub fn resize_split(&self, above: &BlockId, below: &BlockId, percent: u8) -> Result<()> {
+        let b = above.as_str();
+        let method = "session.resize_pane";
+        let args = serde_json::json!({
+            "direction": "vertical",
+            "before_block_id": b,
+            "after_block_id": below.as_str(),
+            "ratio": f64::from(percent) / 100.0,
+        })
+        .to_string();
+        // Not `on_pane`: a call Rex does not have exits as a missing pane does.
+        let out = self.output(
+            self.command_for(b)?
+                .args(["api", "call", "-s", b, method, &args]),
+        )?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(Error::Rex {
+            command: method.into(),
+            message: format!(
+                "exit {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        })
+    }
+
     /// The `rex` program at `bin`, for its default server alone.
     #[must_use]
     pub fn with_bin(bin: impl Into<PathBuf>) -> Self {
@@ -1589,6 +1624,59 @@ mod tests {
             let rex = RexCli::with_bin(&bin);
             assert_eq!(rex.sized(&block).ok(), sized, "{answer}");
             assert!(rex.placed(&block).is_err(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_split_is_resized_in_one_call_and_a_refusal_keeps_rexs_words() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let id = |b: &str| BlockId::new(b).unwrap_or_else(|e| unreachable!("{e}"));
+        let bin = tmp.path().join("rex");
+        let asked = tmp.path().join("asked");
+        // As Rex 1.1.0 answers; a call it does not have exits 3, as a pane
+        // that is gone does.
+        for (answer, said) in [
+            (r#"echo '{"revision":5}'"#, None),
+            (
+                "echo 'no handler for method' >&2; exit 3",
+                Some("exit Some(3): no handler for method"),
+            ),
+            (
+                "echo 'no vertical split' >&2; exit 1",
+                Some("exit Some(1): no vertical split"),
+            ),
+        ] {
+            crate::test_exe::write(
+                &bin,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{answer}\n",
+                    asked.display()
+                ),
+            );
+            let done = RexCli::with_bin(&bin).resize_split(&id("block:2"), &id("block:1"), 80);
+            match (done, said) {
+                (Ok(()), None) => {}
+                (Err(Error::Rex { message, .. }), Some(said)) => assert_eq!(message, said),
+                (done, said) => unreachable!("{done:?}, not {said:?}"),
+            }
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            let words: Vec<&str> = asked.lines().collect();
+            let [call @ .., args] = words.as_slice() else {
+                unreachable!("{asked}")
+            };
+            assert_eq!(
+                call,
+                ["api", "call", "-s", "block:2", "session.resize_pane"]
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(args).ok(),
+                Some(serde_json::json!({
+                    "direction": "vertical",
+                    "before_block_id": "block:2",
+                    "after_block_id": "block:1",
+                    "ratio": 0.8,
+                }))
+            );
         }
     }
 

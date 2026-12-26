@@ -1,0 +1,136 @@
+{
+  "frame": "window",
+  "scheme": "dark",
+  "tabs": [
+    "sous-chef · acme-storefront",
+    "cook: add free_shipping(total_cents) to storefront/cart.py:",
+    "cook: make total() refuse a"
+  ],
+  "activeTab": 0,
+  "layout": {
+    "tabs": [
+      {
+        "row": [
+          {
+            "pane": "sous"
+          },
+          {
+            "pane": "board"
+          }
+        ]
+      },
+      {
+        "row": [
+          {
+            "pane": "ship"
+          }
+        ]
+      },
+      {
+        "row": [
+          {
+            "pane": "qty"
+          }
+        ]
+      }
+    ]
+  },
+  "alt": "A real kitchen on a made-up shop, sped up: two Codex cooks work on acme tasks in tabs of their own, beside the sous-chef's tab with its board. One cook asks with kitchn ask what the free-shipping threshold is; the question lands in the sous-chef's tab, Dana tells the sous-chef it is 5000 cents, and the sous-chef passes it on with kitchn answer. The answer is typed into the cook's tab, and the cook writes the function and its tests. At the end both cooks are still working and nothing waits on Dana.",
+  "record": {
+    "seconds": 146,
+    "every": 1.0,
+    "pace": {
+      "speed": 8,
+      "maxGap": 1.0,
+      "minGap": 0.5
+    },
+    "setupSeconds": 300,
+    "config": {
+      "owner": "Dana",
+      "branchPrefix": "dana/",
+      "checkCommand": "python3 -m unittest",
+      "stations": {
+        "sousChef": {
+          "agent": "codex"
+        },
+        "cook": {
+          "agent": "codex"
+        }
+      }
+    },
+    "setup": [
+      "git init -q --bare \"$PWD/../origin.git\" && git remote add origin \"$PWD/../origin.git\" && git push -q origin main",
+      "kitchn new",
+      "kitchn cook --now \"add free_shipping(total_cents) to storefront/cart.py: True once a cart reaches the free-shipping threshold; with tests. The threshold is not decided: ask the sous-chef with kitchn ask how many cents it is before you write it, then wait for the answer.\"",
+      "kitchn cook --now \"make total() refuse a negative quantity in storefront/cart.py: raise ValueError naming the SKU; with tests\""
+    ],
+    "panes": {
+      "board": {
+        "cols": 70,
+        "rows": 32,
+        "attach": {
+          "block": "board"
+        }
+      },
+      "sous": {
+        "cols": 92,
+        "rows": 32,
+        "attach": {
+          "window": "sous-chef"
+        },
+        "steps": [
+          {
+            "when": "kitchn question from",
+            "after": 5,
+            "type": "Dana here. Free shipping starts at 5000 cents: answer a cook that asks with kitchn answer. No other tasks for now. Reply in English."
+          },
+          {
+            "when": "Dana here. Free shipping",
+            "after": 2,
+            "keys": "\r"
+          }
+        ]
+      },
+      "ship": {
+        "cols": 162,
+        "rows": 32,
+        "attach": {
+          "window": "cook: add free_shipping"
+        }
+      },
+      "qty": {
+        "cols": 162,
+        "rows": 32,
+        "attach": {
+          "window": "cook: make total()"
+        }
+      }
+    },
+    "switches": [
+      {
+        "after": 20,
+        "tab": 2
+      },
+      {
+        "after": 16,
+        "tab": 1
+      },
+      {
+        "when": "kitchn question from",
+        "pane": "sous",
+        "after": 0,
+        "tab": 0
+      },
+      {
+        "when": "Answer from",
+        "pane": "ship",
+        "after": 24,
+        "tab": 1
+      },
+      {
+        "after": 24,
+        "tab": 0
+      }
+    ]
+  }
+}

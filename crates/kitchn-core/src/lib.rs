@@ -10,6 +10,7 @@ mod brief;
 pub mod child;
 mod config;
 mod error;
+mod file_lock;
 mod home;
 mod identity;
 mod lines;
@@ -47,6 +48,7 @@ pub use config::{
     UsdBudget, WorkersGh, valid_login, valid_model,
 };
 pub use error::{Error, Result};
+pub use file_lock::FileLock;
 pub use home::{Home, HouseLock};
 pub use identity::{CommitIdentity, SignFormat, Signing};
 pub use lines::{Lines, read as read_lines};

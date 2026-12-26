@@ -116,6 +116,8 @@ mod sync;
 #[cfg(test)]
 #[path = "../../kitchn-core/src/test_exe.rs"]
 mod test_exe;
+#[cfg(all(test, target_os = "macos"))]
+mod test_fd;
 #[cfg(test)]
 mod test_git;
 #[cfg(test)]

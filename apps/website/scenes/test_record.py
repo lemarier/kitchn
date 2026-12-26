@@ -22,6 +22,7 @@ from record import (
     make_home,
     masked,
     needs_codex_login,
+    paced,
     pacer,
     prepare,
     printable,
@@ -325,6 +326,17 @@ class Retime(unittest.TestCase):
     def test_a_moment_between_frames_keeps_its_place(self):
         played = pacer([0.0, 10.0], 2, 3)
         self.assertEqual([played(-1), played(4.0), played(10.0), played(30.0)], [0.0, 2.0, 3.0, 6.0])
+
+
+class Paced(unittest.TestCase):
+    PACE = {"speed": 2, "maxGap": 3, "minGap": 0.5}
+
+    def test_panes_and_switches_share_the_clock_and_the_last_frame_ends_it(self):
+        frames = {"board": [[0.0, "a"], [4.0, "b"]], "cook": [[0.0, "x"], [6.0, "y"]]}
+        self.assertEqual(
+            paced(frames, [[5.0, 1]], self.PACE),
+            ({"board": [[0.0, "a"], [2.0, "b"]], "cook": [[0.0, "x"], [3.0, "y"]]}, [[2.5, 1]], 3.0),
+        )
 
 
 class ClosedRex:

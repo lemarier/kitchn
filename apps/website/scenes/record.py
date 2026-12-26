@@ -539,6 +539,21 @@ def thin(frames: list[list], min_gap: float) -> list[list]:
     return out
 
 
+def paced(
+    frames: dict[str, list[list]], switched: list[list], pace: dict
+) -> tuple[dict[str, list[list]], list[list], float]:
+    """The recorded `frames` of each pane and the tab switches at the
+    seconds they play, by the scene's `pace`, and the scene's length."""
+    played = pacer(
+        [at for kept in frames.values() for at, _ in kept] + [at for at, _ in switched],
+        float(pace["speed"]),
+        float(pace["maxGap"]),
+    )
+    frames = {p: thin(retime(kept, played), float(pace.get("minGap", 0))) for p, kept in frames.items()}
+    switched = [[played(at), tab] for at, tab in switched]
+    return frames, switched, max(kept[-1][0] for kept in frames.values() if kept)
+
+
 def sessions(rex: Rex) -> list[str]:
     return [s["label"] for s in json.loads(rex.run("ls", "--json"))["sessions"]]
 
@@ -765,14 +780,7 @@ def record(kitchn: str, name: str) -> Path:
 
         pace = plan.get("pace")
         if pace:
-            played = pacer(
-                [at for kept in frames.values() for at, _ in kept] + [at for at, _ in switched],
-                float(pace["speed"]),
-                float(pace["maxGap"]),
-            )
-            frames = {p: thin(retime(kept, played), float(pace.get("minGap", 0))) for p, kept in frames.items()}
-            switched = [[played(at), tab] for at, tab in switched]
-            seconds = max(kept[-1][0] for kept in frames.values() if kept)
+            frames, switched, seconds = paced(frames, switched, pace)
 
         frames = {p: from_zero(kept) for p, kept in frames.items()}
         out = {k: spec[k] for k in SHOWN if k in spec}

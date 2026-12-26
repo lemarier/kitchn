@@ -121,6 +121,33 @@ fn an_order_and_an_answer_told_into_a_dialog_wait_until_it_closes() {
     );
 }
 
+/// A cook's step that asks its sous-chef how many cents.
+fn asks_cents() -> Value {
+    json!({"kitchn": ["ask", "How many cents?", "--option", "5000", "--option", "7500",
+                      "--recommend", "1", "--action", "decision"]})
+}
+
+#[test]
+fn an_answer_and_an_order_reach_a_cook_whose_prompt_is_shaded() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "shaded": true, "do": [asks_cents()]}]));
+    let (id, block, _) = k.cook_with(&["--agent", "codex"], TASK);
+    shows(&k, &block, "48;2;65;69;76");
+
+    let answered = k
+        .kitchn_as("shop-sous", &["answer", &id, "5000"])
+        .ok("kitchn answer");
+    assert!(
+        !answered.stdout.contains("waiting to deliver"),
+        "{}",
+        answered.stdout
+    );
+    assert_eq!(typed(&k, &block), "Answer from the sous-chef (Q1): 5000\n");
+    let told = k.kitchn(&["tell", &id, "rebase it"]).ok("kitchn tell");
+    assert_eq!(told.stdout, format!("told {id}\n"));
+}
+
 #[test]
 fn settling_waits_for_a_flush_that_names_the_kitchen_in_its_environment_only() {
     let k = Kitchen::new();

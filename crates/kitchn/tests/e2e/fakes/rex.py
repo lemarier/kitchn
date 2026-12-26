@@ -30,6 +30,9 @@ pane's `run/<n>.json` (`argv`, `cwd`, `env` over the pane's, `unset`) runs
 as its child in turn, so the command has a parent process started in that
 pane, and what it did goes to `run/<n>.out.json`.
 
+`capture --format=vt` gives the screen as its program drew it, any other
+`capture` without its escape codes.
+
 Enter in a pane whose screen ends in an agent's prompt starts a turn, as
 in a real agent: `kitchn hook prompt` runs with the pane's environment. A
 file `no-turns` (next to this one) stops that: an agent that takes nothing.
@@ -438,7 +441,8 @@ def start_turn(b):
     if os.path.exists(os.path.join(HERE, "no-turns")):
         return
     with open(os.path.join(b["dir"], "screen"), "rb") as f:
-        lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+        screen = ESCAPES.sub("", f.read().decode("utf-8", "replace"))
+    lines = [l for l in screen.splitlines() if l.strip()]
     if not any(l.startswith(("❯", "›")) for l in lines[-4:]):
         return
     with open(os.path.join(b["dir"], "command.json")) as f:
@@ -574,11 +578,12 @@ def run(state, argv):
         target, _ = option(args, "-b")
         b = block(state, target)
         with open(os.path.join(b["dir"], "screen"), "rb") as f:
-            screen = ESCAPES.sub("", f.read().decode("utf-8", "replace"))
+            drawn = f.read().decode("utf-8", "replace")
+        screen = ESCAPES.sub("", drawn)
         if any(l.startswith(("❯", "›")) for l in screen.splitlines()):
             # Its prompt was seen: what an agent's resume question waits for.
             open(os.path.join(b["dir"], "looked"), "w").close()
-        raise Exit(0, out=screen)
+        raise Exit(0, out=drawn if "--format=vt" in argv else screen)
     if cmd in (["send"], ["send-key"]):
         target, args = option(args, "-b")
         b = block(state, target)

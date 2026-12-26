@@ -2,10 +2,18 @@
 //! something a typed line would be lost in or would answer.
 //!
 //! Every line kitchn types into an agent's pane passes here first. Claude
-//! Code and Codex draw their prompt as one box: a rule, the prompt mark
-//! (`❯`, `›`), a rule, then a few status lines. A dialog takes the box's
-//! place and ends in a line naming its keys ("enter to confirm · esc to
-//! cancel", "esc to close"). A screen that is neither is [`Showing::Unknown`]
+//! Code and Codex draw their prompt as one box: the prompt mark (`❯`, `›`)
+//! between two rules, then a few status lines. On a terminal that tells it
+//! its background colour, Codex shades the box instead: a blank row, the
+//! mark's row, a blank row, all on one background, with the status lines
+//! right below. Messages sent earlier are shaded with the same mark, so
+//! only the lowest band counts, and only with a status line touching it: a
+//! sent message has a blank row under it. Plain text shows no background,
+//! so a screen it does not settle is read again with its styles.
+//!
+//! A dialog takes the box's place and ends in a line naming its keys
+//! ("enter to confirm · esc to cancel", "esc to close"). A screen that is
+//! none of these is [`Showing::Unknown`]
 //! and counts as busy: a line that waits can still be typed later, one typed
 //! into a dialog is gone, or has answered it. The look and the keys that
 //! follow it are under the pane's own lock ([`crate::pane_lock`]).
@@ -27,6 +35,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialog::{FOOTERS, Prompt, SELECTED};
 use crate::pane_lock::PaneLock;
+
+mod rows;
+
+use rows::Row;
 
 /// How many of the pane's last lines are read.
 pub const LINES: usize = 80;
@@ -166,44 +178,142 @@ pub enum Look {
     Busy(Busy),
 }
 
-/// Reads `screen`, a pane's last lines, as plain text: a placeholder reads
-/// as a draft here, and [`showing`] tells the two apart by their style.
-#[must_use]
-pub fn classify(screen: &str) -> Showing {
-    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    if let Some(typed) = prompt_text(&lines) {
-        return if typed.is_empty() {
+/// What `rows`, a pane's last ones, show. A placeholder reads as a draft
+/// unless its row is known to be dim, and a shaded prompt only with its
+/// styles: [`read`] gets them when they matter.
+fn classify(rows: &[Row]) -> Showing {
+    if let Some(field) = ruled(rows).or_else(|| shaded(rows)) {
+        let empty =
+            field.text.is_empty() || (field.dim && PLACEHOLDERS.contains(&field.text.as_str()));
+        return if empty && !field.cut {
             Showing::Prompt
         } else {
-            Showing::Draft(typed)
+            Showing::Draft(field.text)
         };
     }
+    let lines: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
     dialog(&lines).map_or(Showing::Unknown, Showing::Dialog)
 }
 
-/// The text in the prompt box at the bottom of the screen; `None` when no
+/// What an agent's prompt holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Field {
+    /// Its text on one line, without the mark.
+    text: String,
+    /// Whether all of it is drawn dim.
+    dim: bool,
+    /// Whether its top is above the rows read: `text` may be only its end,
+    /// and it is never empty.
+    cut: bool,
+}
+
+impl Field {
+    /// The field in `rows`, the first of which starts with the prompt mark.
+    fn of(rows: &[Row]) -> Option<Self> {
+        let (first, rest) = rows.split_first()?;
+        let text = after_mark(&first.text)?;
+        let rest_text = rest.iter().map(|r| r.text.as_str());
+        Some(Self {
+            text: squash(std::iter::once(text).chain(rest_text)),
+            dim: rows.iter().filter(|r| !r.text.is_empty()).all(|r| r.dim),
+            cut: false,
+        })
+    }
+}
+
+/// What follows the prompt mark `line` starts with; `None` without one.
+fn after_mark(line: &str) -> Option<&str> {
+    line.strip_prefix(PROMPT_MARKS)
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// Whether `below`, the rows under a prompt box, can be its status lines:
+/// few, and none naming a dialog's keys.
+fn status_lines(below: &[Row]) -> bool {
+    let mut text = below.iter().filter(|r| !r.text.is_empty());
+    text.clone().count() <= BELOW_PROMPT && !text.any(|r| names_dialog_keys(&r.text))
+}
+
+/// The prompt box between the last two rules of the screen; `None` when no
 /// box is there or a dialog's keys stand under it.
-fn prompt_text(lines: &[&str]) -> Option<String> {
-    let bottom = lines.iter().rposition(|l| is_rule(l))?;
-    let below: Vec<&&str> = lines
-        .iter()
-        .skip(bottom.saturating_add(1))
-        .filter(|l| !l.is_empty())
-        .collect();
-    if below.len() > BELOW_PROMPT || below.iter().any(|l| names_dialog_keys(l)) {
+fn ruled(rows: &[Row]) -> Option<Field> {
+    let bottom = rows.iter().rposition(|r| is_rule(&r.text))?;
+    if !status_lines(rows.get(bottom.saturating_add(1)..)?) {
         return None;
     }
-    let top = lines.get(..bottom)?.iter().rposition(|l| is_rule(l))?;
-    let inside = lines.get(top.saturating_add(1)..bottom)?;
+    let top = rows.get(..bottom)?.iter().rposition(|r| is_rule(&r.text))?;
+    let inside = rows.get(top.saturating_add(1)..bottom)?;
     if inside.len() > BOX_LINES {
         return None;
     }
-    let (first, rest) = inside.split_first()?;
-    let first = first.strip_prefix(PROMPT_MARKS)?;
-    if !(first.is_empty() || first.starts_with(char::is_whitespace)) {
+    Field::of(inside)
+}
+
+/// The prompt box drawn as the lowest band of rows on one background;
+/// `None` when that band is something else, or a dialog's keys stand under
+/// it. However long its text is, it is the prompt's: a line that fills the
+/// screen is still not sent.
+fn shaded(rows: &[Row]) -> Option<Field> {
+    let bottom = rows.iter().rposition(|r| r.shade.is_some())?;
+    let below = rows.get(bottom.saturating_add(1)..)?;
+    // A message sent earlier has a blank row, or nothing, under its band.
+    if below.first()?.text.is_empty() || !status_lines(below) {
         return None;
     }
-    Some(squash(std::iter::once(first).chain(rest.iter().copied())))
+    let shade = rows.get(bottom)?.shade;
+    let top = rows
+        .get(..bottom)?
+        .iter()
+        .rposition(|r| r.shade != shade)
+        .map_or(0, |at| at.saturating_add(1));
+    let band = rows.get(top..=bottom)?;
+    let [above, inside @ .., under] = band else {
+        return None;
+    };
+    if !under.text.is_empty() {
+        return None;
+    }
+    let whole = above.text.is_empty().then_some(inside).and_then(Field::of);
+    if whole.is_some() || top > 0 {
+        return whole;
+    }
+    // It reaches the first row read: a draft too long to see its top.
+    let first = after_mark(&above.text).unwrap_or(&above.text);
+    let rest = band.iter().skip(1).map(|r| r.text.as_str());
+    Some(Field {
+        text: squash(std::iter::once(first).chain(rest)),
+        dim: false,
+        cut: true,
+    })
+}
+
+/// Whether the styles of `rows`, read as plain text, could change what they
+/// `show`: a placeholder may be text someone typed, and a prompt mark under
+/// a row with no text may stand in a shaded box, whatever else the screen
+/// looks like (a draft can name a dialog's keys). So may one in the first
+/// row, and a screen full of indented rows can be the end of a long draft.
+fn needs_styles(rows: &[Row], show: &Showing) -> bool {
+    // Codex's dots may stand in any blank of its box, next to the mark too.
+    let blanked = |r: &Row| r.text.replace(rows::is_sparkle, " ");
+    match show {
+        Showing::Prompt => false,
+        Showing::Draft(text) => PLACEHOLDERS.contains(&text.as_str()),
+        Showing::Dialog(_) | Showing::Unknown => cut_draft(rows) || rows.windows(2).any(|pair| {
+            matches!(pair, [above, row] if blanked(above).trim().is_empty() && after_mark(&blanked(row)).is_some())
+        }),
+    }
+}
+
+/// Whether `rows`, read as plain text, may be a draft whose top is above
+/// them: its mark in the first row, or as many rows as are read with
+/// nothing at the pane's edge, where agents mark all they say.
+fn cut_draft(rows: &[Row]) -> bool {
+    let Some((first, rest)) = rows.split_first() else {
+        return false;
+    };
+    let indented = |r: &Row| r.text.is_empty() || r.text.starts_with(' ');
+    after_mark(&first.text).is_some()
+        || (rows.len() >= LINES && indented(first) && rest.iter().all(indented))
 }
 
 /// `lines` as one line, single-spaced.
@@ -406,56 +516,35 @@ fn resume_question(lines: &[&str]) -> Option<bool> {
     option("Resume full session")
 }
 
-/// What `block` shows now; `None` when it is closed.
+/// What `block` shows now; `None` when it is closed. One Rex call when
+/// plain text settles it, two when its styles are needed ([`read`]).
 ///
 /// # Errors
 /// When Rex cannot read it.
 pub fn showing(rex: &RexCli, block: &BlockId) -> kitchn_core::Result<Option<Showing>> {
-    let Some(screen) = rex.screen_tail(block, LINES)? else {
-        return Ok(None);
-    };
-    let shown = classify(&screen);
-    if let Showing::Draft(text) = &shown
-        && PLACEHOLDERS.contains(&text.as_str())
-        && rex.screen_vt(block)?.is_some_and(|vt| is_dim(&vt, text))
-    {
-        return Ok(Some(Showing::Prompt));
+    match rex.screen_tail(block, LINES)? {
+        Some(screen) => read(rex, block, &screen),
+        None => Ok(None),
     }
-    Ok(Some(shown))
 }
 
-/// Whether `text`, where it stands last in `vt`, a screen with its style
-/// codes, is drawn dim.
-fn is_dim(vt: &str, text: &str) -> bool {
-    let Some((before, _)) = vt.lines().rev().find_map(|l| l.rsplit_once(text)) else {
-        return false;
-    };
-    let mut dim = false;
-    for code in before.split("\u{1b}[").skip(1) {
-        let Some((styles, _)) = code.split_once('m') else {
-            continue;
-        };
-        // Not a style: another sequence ends before its letter `m`.
-        if !styles.chars().all(|c| c.is_ascii_digit() || c == ';') {
-            continue;
-        }
-        let mut styles = styles.split(';');
-        while let Some(style) = styles.next() {
-            match style {
-                "" | "0" | "22" => dim = false,
-                "2" => dim = true,
-                // A color: its own numbers follow (`2;r;g;b` or `5;n`).
-                "38" | "48" | "58" => {
-                    let numbers = if styles.next() == Some("2") { 3 } else { 1 };
-                    for _ in 0..numbers {
-                        styles.next();
-                    }
-                }
-                _ => {}
-            }
-        }
+/// What `block` shows, given `screen`, its last [`LINES`] lines just read
+/// as plain text: an empty box, a draft or a dialog between or under rules
+/// is settled by it. Anything with a prompt mark that may stand in a shaded
+/// box, and a placeholder, costs one more Rex call, for the same lines with
+/// their styles. `None` when the pane closed meanwhile.
+///
+/// # Errors
+/// When Rex cannot read it.
+pub fn read(rex: &RexCli, block: &BlockId, screen: &str) -> kitchn_core::Result<Option<Showing>> {
+    let rows = rows::plain(screen);
+    let shown = classify(&rows);
+    if !needs_styles(&rows, &shown) {
+        return Ok(Some(shown));
     }
-    dim
+    Ok(rex
+        .screen_vt(block)?
+        .map(|vt| classify(&rows::styled(&vt, LINES))))
 }
 
 /// Whether a line can be typed into `block`, looking again for up to

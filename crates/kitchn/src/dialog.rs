@@ -27,17 +27,29 @@
 //! when the dialog is gone or changed. When another question takes the
 //! dialog's place, the order is not typed into it: that question is filed
 //! in turn.
+//!
+//! A filed question ends with its dialog. While it is open, each look reads
+//! the pane once more and withdraws it, as kitchn and saying why, on proof
+//! that the dialog is gone: the screen was read and shows none or another,
+//! or its task ended. A screen that cannot be read, is blank or shows a
+//! dialog kitchn does not know proves nothing, whatever the agent's status
+//! says: the next look reads it again. An answer holds
+//! the task's [`LineLock`] from before it reads the dialog until its keys
+//! are typed and recorded, and a withdrawal takes that lock without
+//! waiting, then finds the question still open under the house lock: of the
+//! two, one counts.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, AskAction, Asking, BlockId, Cause, Home, Observation, Question, Rex, RexCli, TaskId,
-    TaskMeta, TaskState,
+    Agent, AskAction, Asking, BlockId, Cause, Home, HouseLock, Observation, Question, Rex, RexCli,
+    TaskId, TaskMeta, TaskState,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::hook::Asker;
+use crate::hook::{Asker, later_than};
+use crate::pane_lock::LineLock;
 use crate::screen::{ENTERS, NotSent};
 use crate::util::now_utc;
 
@@ -453,6 +465,98 @@ impl Filed {
     pub fn of(meta: &TaskMeta) -> Option<Self> {
         serde_json::from_value(meta.extra.get(DIALOG)?.clone()).ok()
     }
+
+    /// [`Self::of`] while it keeps its dialog from being filed again: not
+    /// once its question was withdrawn, when the same prompt on the screen
+    /// is a new one, unless the task had ended.
+    fn standing(home: &Home, meta: &TaskMeta) -> Option<Self> {
+        let filed = Self::of(meta)?;
+        let again = kitchn_core::questions(home, &meta.id)
+            .iter()
+            .any(|q| q.n == filed.q && q.withdrawn().is_some() && ended(meta, q).is_none());
+        (!again).then_some(filed)
+    }
+
+    /// What `screen` shows of this dialog.
+    fn on(&self, screen: &str) -> Shown {
+        if screen.trim().is_empty() {
+            return Shown::Unread;
+        }
+        match parse(screen) {
+            Some(d) if d.key() == self.key => Shown::Same(d),
+            Some(d) if self.typed_in(&d) => Shown::Unread,
+            Some(_) => Shown::Other,
+            None if crate::screen::ends_in_dialog(screen) => Shown::Unread,
+            None => Shown::Nothing,
+        }
+    }
+
+    /// Whether `now` is this dialog with text typed in its free-text option.
+    fn typed_in(&self, now: &Dialog) -> bool {
+        let now = now.key();
+        let (mut was, mut is) = (self.key.lines(), now.lines());
+        was.next() == is.next()
+            && self.key.lines().count() == now.lines().count()
+            && was
+                .zip(is)
+                .all(|(was, is)| was == is || Choice::of(0, was).kind == ChoiceKind::Free)
+    }
+}
+
+/// What a pane's screen shows of a filed dialog.
+enum Shown {
+    /// The dialog, as filed.
+    Same(Dialog),
+    /// Another dialog.
+    Other,
+    /// No dialog.
+    Nothing,
+    /// Not known: a blank screen, text typed in the dialog's own field, or
+    /// a dialog kitchn cannot read.
+    Unread,
+}
+
+/// What proves that a filed dialog is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// Its pane was read and shows no dialog.
+    NotShown,
+    /// Its pane was read and shows another dialog.
+    Replaced,
+    /// The task is done.
+    Done,
+    /// The task's tab was closed.
+    Closed,
+    /// The task was released.
+    Released,
+}
+
+impl Gone {
+    /// Why the question of `id`'s dialog is withdrawn.
+    fn why(self, id: &TaskId) -> String {
+        match self {
+            Self::NotShown => format!("its prompt is gone from {id}'s screen"),
+            Self::Replaced => format!("another prompt took its place on {id}'s screen"),
+            Self::Done => format!("{id} is done"),
+            Self::Closed => format!("{id}'s tab was closed"),
+            Self::Released => format!("{id} was released"),
+        }
+    }
+}
+
+/// How `meta`'s record says its task ended, if `q` was asked before: a task
+/// marked done and given work by hand since can ask again.
+fn ended(meta: &TaskMeta, q: &Question) -> Option<Gone> {
+    if !meta.is_open() {
+        Some(Gone::Released)
+    } else if meta.extra_str("closed_at").is_some() {
+        Some(Gone::Closed)
+    } else {
+        meta.done
+            .as_ref()
+            .filter(|done| !later_than(&q.asked_at, &done.at))
+            .map(|_| Gone::Done)
+    }
 }
 
 /// What `meta`'s pane holds that kitchn relays, if anything: a question
@@ -514,12 +618,153 @@ fn announce_to_sous(
     )
 }
 
-/// After the watcher's look at `meta`: files the question in its agent's
-/// dialog, once, and tells its sous-chef until told. Failures are
-/// reported, never fatal to the look.
+/// What the watcher's look at a task says of its dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// Its agent is blocked at a prompt kitchn relays.
+    Asks(Prompt),
+    /// Its task is done.
+    Done,
+    /// None of these.
+    Nothing,
+}
+
+impl Says {
+    fn of(meta: &TaskMeta, seen: &Observation, state: &TaskState) -> Self {
+        if let Some(prompt) = relays(meta, seen, state) {
+            Self::Asks(prompt)
+        } else if seen.state == TaskState::Done {
+            Self::Done
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// What proves that the dialog `filed` as `q` is gone, if anything does:
+/// its task ended, or its screen was read and does not show it.
+fn gone(
+    rex: &impl Rex,
+    meta: &TaskMeta,
+    (filed, q): (&Filed, &Question),
+    says: Says,
+) -> Result<Option<Gone>> {
+    let ended = ended(meta, q).or((says == Says::Done).then_some(Gone::Done));
+    let (None, Some(block)) = (ended, &meta.block) else {
+        return Ok(ended);
+    };
+    let screen = rex.screen_tail(block, SCREEN_LINES)?;
+    Ok(match screen.map_or(Shown::Unread, |s| filed.on(&s)) {
+        Shown::Other => Some(Gone::Replaced),
+        Shown::Nothing => Some(Gone::NotShown),
+        Shown::Same(_) | Shown::Unread => None,
+    })
+}
+
+/// Withdraws question `n`, filed from `meta`'s dialog, for `gone`, under
+/// `_lines`: no answer is being typed. The feed's line on it; `None` when it
+/// was closed meanwhile.
+fn withdraw_held(
+    home: &Home,
+    held: &HouseLock,
+    _lines: &LineLock,
+    meta: &TaskMeta,
+    n: u32,
+    gone: Gone,
+) -> Result<Option<String>> {
+    let id = &meta.id;
+    let all = kitchn_core::questions_checked(home, id)?;
+    let Some(q) = all.iter().find(|q| q.n == n && q.is_open()) else {
+        return Ok(None);
+    };
+    // Its answer's keys were sent and not seen taken: they may have been.
+    let typed = if q.delivering {
+        format!(
+            "the {}'s answer was not confirmed and may have reached it",
+            q.answered_by.as_deref().unwrap_or("sender")
+        )
+    } else {
+        "nothing was typed".to_owned()
+    };
+    let why = format!("{}; {typed}", gone.why(id));
+    // The mark first: left on a closed question, no look would clear it.
+    if !all.iter().any(|q| q.n != n && q.answered_at.is_none()) {
+        home.update_held(held, id, |m| {
+            m.extra.remove("question_at");
+        })?;
+    }
+    let withdrawn = kitchn_core::withdraw_question(home, held, id, n, &why, &now_utc())?;
+    Ok(withdrawn.then(|| format!("withdrew Q{n}: {why}")))
+}
+
+/// [`withdraw_held`] for a look; whether it did. Not while a line is typed
+/// into the task's pane, which may be the question's answer: the next look
+/// finds out what became of it.
+fn withdraw(home: &Home, meta: &TaskMeta, n: u32, gone: Gone) -> Result<bool> {
+    let Some(lines) = LineLock::try_take(home, &meta.id)? else {
+        return Ok(false);
+    };
+    let said = {
+        let held = home.lock()?;
+        withdraw_held(home, &held, &lines, meta, n, gone)?
+    };
+    drop(lines);
+    note_withdrawn(home, meta, said.as_deref());
+    Ok(said.is_some())
+}
+
+fn note_withdrawn(home: &Home, meta: &TaskMeta, said: Option<&str>) {
+    if let Some(said) = said {
+        crate::activity::note(home, meta, kitchn_core::ActivityKind::Question, said);
+    }
+}
+
+/// `meta`'s open dialog question, once its record says the task ended.
+fn left_open(home: &Home, meta: &TaskMeta) -> Option<(u32, Gone)> {
+    let q = open_question(home, &meta.id, Filed::of(meta)?.q)?;
+    Some((q.n, ended(meta, &q)?))
+}
+
+/// Withdraws the dialog questions still open on `tasks`, released ones no
+/// look reads. A failure is reported and left to the next look.
+pub fn released(home: &Home, tasks: &[TaskMeta]) {
+    for meta in tasks {
+        if let Some((n, gone)) = left_open(home, meta)
+            && let Err(e) = withdraw(home, meta, n, gone)
+        {
+            not_withdrawn(meta, n, &e);
+        }
+    }
+}
+
+/// Withdraws the dialog question still open on `meta`, just marked done
+/// under `lines`. The mark stands whatever happens here: a failure is
+/// reported and left to the next look.
+pub fn ended_under(home: &Home, lines: &LineLock, meta: &TaskMeta) {
+    let Some((n, gone)) = left_open(home, meta) else {
+        return;
+    };
+    let done = home
+        .lock()
+        .map_err(anyhow::Error::from)
+        .and_then(|held| withdraw_held(home, &held, lines, meta, n, gone));
+    match done {
+        Ok(said) => note_withdrawn(home, meta, said.as_deref()),
+        Err(e) => not_withdrawn(meta, n, &e),
+    }
+}
+
+fn not_withdrawn(meta: &TaskMeta, n: u32, e: &anyhow::Error) {
+    eprintln!("kitchn: {}'s Q{n} is not withdrawn yet: {e:#}", meta.id);
+}
+
+/// After the watcher's look at `meta`: withdraws its filed question once
+/// that dialog is gone, files the question in its agent's dialog, once, and
+/// tells its sous-chef until told. Failures are reported, never fatal to
+/// the look.
 pub fn follow(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation, state: &TaskState) {
     let announce = |m: &TaskMeta, q: &Question, line: &str| announce_to_sous(home, rex, m, q, line);
-    if let Err(e) = follow_in(home, rex, meta, relays(meta, seen, state), &announce) {
+    if let Err(e) = follow_in(home, rex, meta, Says::of(meta, seen, state), &announce) {
         eprintln!("kitchn: following {}'s question dialog: {e:#}", meta.id);
     }
 }
@@ -528,16 +773,29 @@ fn follow_in(
     home: &Home,
     rex: &impl Rex,
     meta: &TaskMeta,
-    prompt: Option<Prompt>,
+    says: Says,
     announce: &Announce<'_>,
 ) -> Result<()> {
-    // Filed but not yet told: told again, whatever the pane shows now.
-    if let Some(filed) = Filed::of(meta).filter(|f| !f.announced)
+    // Only a question still open costs a look at the pane here.
+    if let Some(filed) = Filed::of(meta)
         && let Some(q) = open_question(home, &meta.id, filed.q)
     {
-        return tell(home, meta, &q, filed.prompt, announce);
+        match gone(rex, meta, (&filed, &q), says) {
+            Ok(Some(gone)) => {
+                if !withdraw(home, meta, q.n, gone)? {
+                    return Ok(());
+                }
+            }
+            unproven => {
+                // Filed but not yet told: told again, read or not.
+                if !filed.announced {
+                    tell(home, meta, &q, filed.prompt, announce)?;
+                }
+                return unproven.map(drop);
+            }
+        }
     }
-    let (Some(prompt), Some(block)) = (prompt, &meta.block) else {
+    let (Says::Asks(prompt), Some(block)) = (says, &meta.block) else {
         return Ok(());
     };
     let said = rex
@@ -546,7 +804,7 @@ fn follow_in(
         .and_then(|s| s.agent_record())
         .and_then(|r| r.msg.clone())
         .unwrap_or_default();
-    if !said.is_empty() && Filed::of(meta).is_some_and(|f| f.seen == said) {
+    if !said.is_empty() && Filed::standing(home, meta).is_some_and(|f| f.seen == said) {
         return Ok(());
     }
     let Some(screen) = rex.screen_tail(block, SCREEN_LINES)? else {
@@ -612,8 +870,9 @@ fn tell(
 }
 
 /// Files `dialog` as task `id`'s question unless its record says it was
-/// filed; `said` is the agent's status message it was read under. Returns
-/// the task as recorded and the new question, not yet announced.
+/// filed ([`Filed::standing`]); `said` is the agent's status message it was
+/// read under. Returns the task as recorded and the new question, not yet
+/// announced.
 ///
 /// # Errors
 /// When the task's record or questions cannot be read or written.
@@ -626,7 +885,7 @@ pub fn file(
     let held = home.lock()?;
     let mut meta = home.load(id)?;
     let key = dialog.key();
-    if let Some(filed) = Filed::of(&meta).filter(|f| f.key == key) {
+    if let Some(filed) = Filed::standing(home, &meta).filter(|f| f.key == key) {
         if filed.seen != said {
             let mark = serde_json::to_value(Filed {
                 seen: said.to_owned(),
@@ -707,40 +966,69 @@ pub fn answering(home: &Home, meta: &TaskMeta, only: Option<u32>) -> Result<Opti
     }
 }
 
+/// How an answer is given to a dialog, as its screen is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Planned {
+    /// These keys, into the dialog they were made for.
+    Keys(Plan, Dialog),
+    /// Not at all: the dialog is gone.
+    Gone(Gone),
+}
+
 /// How `answer` is given to question `q`, filed from `meta`'s dialog:
-/// read from its screen again, refused when the dialog is gone or
-/// changed, before anything is recorded or typed. Returns the plan and
-/// the dialog it was made for.
+/// read from its screen again, before anything is recorded or typed.
 ///
 /// # Errors
-/// When the screen cannot be read, the dialog is gone or changed, or the
-/// answer fits none of its options ([`Dialog::plan`]).
-pub fn plan_answer(
-    rex: &impl Rex,
-    meta: &TaskMeta,
-    q: u32,
-    answer: &str,
-) -> Result<(Plan, Dialog)> {
+/// When the screen cannot be read or does not say whether the dialog is
+/// there, or the answer fits none of its options ([`Dialog::plan`]).
+pub fn plan_answer(rex: &impl Rex, meta: &TaskMeta, q: u32, answer: &str) -> Result<Planned> {
     let id = &meta.id;
     let block = meta.block.as_ref().context("the task has no tab")?;
     let filed = Filed::of(meta).context("the task's record names no dialog")?;
     let screen = rex
         .screen_tail(block, SCREEN_LINES)?
         .with_context(|| format!("{id}'s tab is closed: nothing typed"))?;
-    let Some(dialog) = parse(&screen) else {
-        bail!(
-            "Q{q}'s dialog is no longer on {id}'s screen: nothing typed; tell it instead (kitchn tell {id} \"…\")"
-        );
-    };
-    if dialog.key() != filed.key {
-        bail!(
-            "the dialog on {id}'s screen changed since Q{q} was asked: nothing typed; it shows: {} ({})",
-            dialog.question,
-            dialog.numbered()
-        );
+    match filed.on(&screen) {
+        Shown::Same(dialog) => Ok(Planned::Keys(dialog.plan(answer)?, dialog)),
+        Shown::Other => Ok(Planned::Gone(Gone::Replaced)),
+        Shown::Nothing => Ok(Planned::Gone(Gone::NotShown)),
+        Shown::Unread => bail!(
+            "kitchn cannot tell whether Q{q}'s dialog is still on {id}'s screen, or text is typed in it: nothing typed; look at it (kitchn peek {id})"
+        ),
     }
-    let plan = dialog.plan(answer)?;
-    Ok((plan, dialog))
+}
+
+/// [`plan_answer`] under the locks an answer is typed under. An answer that
+/// finds the dialog gone withdraws the question.
+///
+/// # Errors
+/// As [`plan_answer`]; when the question was closed meanwhile; and when the
+/// dialog is gone, saying so and that nothing was typed.
+pub fn keys_for(
+    home: &Home,
+    rex: &impl Rex,
+    (lines, held): (&LineLock, &HouseLock),
+    meta: &TaskMeta,
+    q: u32,
+    answer: &str,
+) -> Result<(Plan, Dialog)> {
+    let id = &meta.id;
+    kitchn_core::not_answered(home, id, q)?;
+    let gone = match plan_answer(rex, meta, q, answer)? {
+        Planned::Keys(plan, dialog) => return Ok((plan, dialog)),
+        Planned::Gone(gone) => gone,
+    };
+    let said = withdraw_held(home, held, lines, meta, q, gone)
+        .with_context(|| format!("Q{q}'s prompt is gone from {id}'s screen: nothing typed"))?;
+    note_withdrawn(home, meta, said.as_deref());
+    let next = if gone == Gone::Replaced {
+        "; the prompt there now comes as its own question"
+    } else {
+        ""
+    };
+    bail!(
+        "Q{q}'s prompt is gone from {id}'s screen: nothing was typed, and the question is withdrawn{next}"
+    )
 }
 
 /// Types `plan` into the pane: the option's number (Codex confirms it

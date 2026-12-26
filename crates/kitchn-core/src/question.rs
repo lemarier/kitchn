@@ -31,7 +31,8 @@ pub struct Question {
     /// The answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
-    /// Who answered: `sous-chef` or `owner`.
+    /// Who answered: `sous-chef` or `owner`; [`WITHDRAWN_BY`] when kitchn
+    /// withdrew it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
     /// The answers the asker offers, in order: each the pick itself.
@@ -190,6 +191,28 @@ impl Question {
     #[must_use]
     pub fn delivered(&self) -> Option<&str> {
         self.answer.as_deref().filter(|_| !self.is_open())
+    }
+
+    /// Why kitchn withdrew it ([`withdraw`]), if it did.
+    #[must_use]
+    pub fn withdrawn(&self) -> Option<&str> {
+        let by_kitchn = self.answered_by.as_deref() == Some(WITHDRAWN_BY);
+        self.delivered()
+            .filter(|_| by_kitchn)?
+            .strip_prefix(WITHDRAWN)
+    }
+
+    /// Why it takes no answer, once it is closed.
+    fn closed(&self) -> Option<Error> {
+        let n = self.n;
+        if let Some(why) = self.withdrawn() {
+            return Some(Error::Withdrawn {
+                n,
+                why: why.to_owned(),
+            });
+        }
+        let answer = self.delivered()?.to_owned();
+        Some(Error::AlreadyAnswered { n, answer })
     }
 }
 
@@ -457,6 +480,7 @@ pub fn answer(
 ///
 /// # Errors
 /// [`Error::AlreadyAnswered`] for a question whose answer was delivered,
+/// [`Error::Withdrawn`] for one kitchn withdrew,
 /// [`Error::NoQuestion`] for a number never asked, [`Error::NothingOpen`]
 /// when no question is open for [`Pick::Sole`],
 /// [`Error::SeveralOpen`] when several are for [`Pick::Sole`];
@@ -480,11 +504,8 @@ pub fn claim(
                         task: id.to_string(),
                         n,
                     })?;
-                if let Some(given) = q.delivered() {
-                    return Err(Error::AlreadyAnswered {
-                        n,
-                        answer: given.to_owned(),
-                    });
+                if let Some(closed) = q.closed() {
+                    return Err(closed);
                 }
                 vec![n]
             }
@@ -594,19 +615,14 @@ pub fn withdraw(
 /// else stands in the way. [`claim`] checks again under the lock.
 ///
 /// # Errors
-/// [`Error::AlreadyAnswered`] with the answer it has.
+/// [`Error::AlreadyAnswered`] with the answer it has, [`Error::Withdrawn`]
+/// when kitchn withdrew it.
 pub fn not_answered(home: &Home, id: &TaskId, n: u32) -> Result<()> {
-    match questions(home, id)
+    questions(home, id)
         .iter()
         .find(|q| q.n == n)
-        .and_then(Question::delivered)
-    {
-        Some(given) => Err(Error::AlreadyAnswered {
-            n,
-            answer: given.to_owned(),
-        }),
-        None => Ok(()),
-    }
+        .and_then(Question::closed)
+        .map_or(Ok(()), Err)
 }
 
 /// Every open question of the open tasks, oldest first.
@@ -1005,6 +1021,16 @@ mod tests {
                 ),
             ]
         );
+        // An answer after it is told why it takes none.
+        let late = claim(&home, &held, &id, Pick::One(2), "yes", "owner", "t4");
+        assert_eq!(
+            late.map_err(|e| e.to_string()),
+            Err("Q2 was withdrawn: settled elsewhere".to_owned())
+        );
+        assert!(matches!(
+            not_answered(&home, &id, 2),
+            Err(Error::Withdrawn { n: 2, .. })
+        ));
         // A record that does not read whole is refused, not rewritten.
         fs::write(path(&home, &id), "not json\n").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(withdraw(&home, &held, &id, 2, "again", "t4").is_err());

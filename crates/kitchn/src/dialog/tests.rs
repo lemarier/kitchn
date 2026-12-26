@@ -372,19 +372,18 @@ fn a_failed_announcement_is_retried_until_the_sous_chef_takes_it() {
     };
     let look = |announce: &Announce<'_>| {
         let now = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
-        follow_in(&home, &rex, &now, Some(Prompt::Question), announce)
+        follow_in(&home, &rex, &now, Says::Asks(Prompt::Question), announce)
     };
     assert!(look(&down).is_err(), "the failure is reported");
     let filed = Filed::of(&home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}")));
     assert_eq!(filed.map(|f| (f.q, f.announced)), Some((1, false)));
-    // The next look tells it again, without reading the screen again.
+    // The next look finds it still there and tells it again.
     assert!(look(&up).is_ok());
     let filed = Filed::of(&home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}")));
     assert_eq!(filed.map(|f| f.announced), Some(true));
     // Told: later looks say nothing more, and nothing is filed twice.
     assert!(look(&up).is_ok());
     assert_eq!(*told.borrow(), [("down", 1), ("up", 1)]);
-    assert_eq!(captures(tmp.path()), 1);
     assert_eq!(kitchn_core::questions(&home, &meta.id).len(), 1);
 }
 
@@ -394,28 +393,35 @@ fn a_sous_chef_that_is_off_leaves_the_question_to_tell_again() {
     let (home, meta) = house(tmp.path(), "claude");
     let rex = rex_showing(tmp.path(), ASKING, CLAUDE);
     let off = |_: &TaskMeta, _: &Question, _: &str| -> Result<bool> { Ok(false) };
-    assert!(follow_in(&home, &rex, &meta, Some(Prompt::Question), &off).is_ok());
+    assert!(follow_in(&home, &rex, &meta, Says::Asks(Prompt::Question), &off).is_ok());
     let filed = Filed::of(&home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}")));
     assert_eq!(filed.map(|f| f.announced), Some(false));
 }
 
 #[test]
-fn the_watcher_reads_a_dialogs_screen_once() {
+fn the_watcher_files_a_dialog_once_and_reads_it_while_its_question_is_open() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
     let (home, meta) = house(tmp.path(), "claude");
     let rex = rex_showing(tmp.path(), ASKING, CLAUDE);
     let ok = |_: &TaskMeta, _: &Question, _: &str| -> Result<bool> { Ok(true) };
     for _ in 0..3 {
         let now = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(follow_in(&home, &rex, &now, Some(Prompt::Question), &ok).is_ok());
+        assert!(follow_in(&home, &rex, &now, Says::Asks(Prompt::Question), &ok).is_ok());
     }
-    assert_eq!(captures(tmp.path()), 1);
+    assert_eq!(captures(tmp.path()), 3, "one a look");
     assert_eq!(kitchn_core::questions(&home, &meta.id).len(), 1);
+    // Answered, and the agent's status not caught up: not read again.
+    let one = kitchn_core::Pick::One(1);
+    kitchn_core::answer_open_questions(&home, &meta.id, one, "red", "owner", "t")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let now = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(follow_in(&home, &rex, &now, Says::Asks(Prompt::Question), &ok).is_ok());
+    assert_eq!(captures(tmp.path()), 3);
     // A permission prompt is filed as one, whatever its options say.
     let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
     let (home, meta) = house(tmp.path(), "claude");
     let rex = rex_showing(tmp.path(), ASKING, CLAUDE);
-    assert!(follow_in(&home, &rex, &meta, Some(Prompt::Permission), &ok).is_ok());
+    assert!(follow_in(&home, &rex, &meta, Says::Asks(Prompt::Permission), &ok).is_ok());
     let filed = Filed::of(&home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}")));
     assert_eq!(filed.map(|f| f.prompt), Some(Prompt::Permission));
 }
@@ -495,4 +501,370 @@ fn another_dialog_with_the_same_question_gets_no_enter() {
     let order = deliver(&rex, Agent::Claude, &block, &plan, &parsed(CLAUDE));
     assert_eq!(order.ok(), Some(None));
     assert_eq!(enters(tmp.path()), 1, "its options changed: another dialog");
+}
+
+const PERMITTING: &str =
+    r#"{"records":[{"state":"blocked","kind":"permission","msg":"permission: Bash"}]}"#;
+const WORKING: &str = r#"{"records":[{"state":"working"}]}"#;
+const IDLE: &str = r#"{"records":[{"state":"idle"}]}"#;
+
+/// What the pane of [`rex_live`] shows from now on: its agent's status and
+/// its screen; no `screen` makes Rex refuse to read it.
+fn show(dir: &std::path::Path, status: &str, screen: Option<&str>) {
+    std::fs::write(dir.join("status"), status).unwrap_or_else(|e| unreachable!("{e}"));
+    let path = dir.join("screen");
+    match screen {
+        Some(text) => std::fs::write(path, text),
+        None if path.exists() => std::fs::remove_file(path),
+        None => Ok(()),
+    }
+    .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+/// A fake `rex` whose pane shows what [`show`] says.
+fn rex_live(dir: &std::path::Path) -> RexCli {
+    let d = dir.display();
+    crate::test_rex::script(
+        dir,
+        &format!(
+            "  'block call'*program_status) cat '{d}/status'; exit 0 ;;\n  capture*) [ -e '{d}/screen' ] || {{ echo 'rex: no answer' >&2; exit 1; }}; cat '{d}/screen'; exit 0 ;;"
+        ),
+    )
+}
+
+fn load(home: &Home) -> TaskMeta {
+    let id = TaskId::new("acme-c1").unwrap_or_else(|e| unreachable!("{e}"));
+    home.load(&id).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+/// The watcher's look at the cook as it is recorded now.
+fn look(home: &Home, rex: &RexCli) {
+    let meta = load(home);
+    let seen = kitchn_core::observe_why(home, &meta, rex).unwrap_or_else(|e| unreachable!("{e}"));
+    let state = seen.state.clone();
+    follow(home, rex, &meta, &seen, &state);
+}
+
+/// The cook's permission prompt, filed as Q1 by the watcher's look.
+fn permission_filed(dir: &std::path::Path) -> (Home, RexCli) {
+    let (home, _) = house(dir, "claude");
+    let rex = rex_live(dir);
+    show(dir, PERMITTING, Some(CLAUDE_PERMISSION));
+    look(&home, &rex);
+    assert_eq!(open(&home), [1]);
+    (home, rex)
+}
+
+fn open(home: &Home) -> Vec<u32> {
+    kitchn_core::questions(home, &load(home).id)
+        .iter()
+        .filter(|q| q.is_open())
+        .map(|q| q.n)
+        .collect()
+}
+
+/// What Q1 was closed with, and by whom.
+fn closed_as(home: &Home) -> (Option<String>, Option<String>) {
+    kitchn_core::questions(home, &load(home).id)
+        .into_iter()
+        .find(|q| q.n == 1 && !q.is_open())
+        .map_or((None, None), |q| (q.answer, q.answered_by))
+}
+
+/// How a question withdrawn for `why` is recorded.
+fn withdrawn(why: &str) -> (Option<String>, Option<String>) {
+    (Some(format!("withdrawn: {why}")), Some("kitchn".into()))
+}
+
+#[test]
+fn a_prompt_answered_in_the_tab_leaves_no_question_once_the_worker_works_again() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    show(tmp.path(), WORKING, Some(crate::test_rex::PROMPT));
+    look(&home, &rex);
+    assert_eq!(open(&home), Vec::<u32>::new());
+    assert_eq!(
+        closed_as(&home),
+        withdrawn("its prompt is gone from acme-c1's screen; nothing was typed")
+    );
+    let meta = load(&home);
+    assert_eq!(meta.extra_str("question_at"), None, "nothing left waiting");
+    assert!(!relayed(&home, &meta));
+    // What the board lists.
+    assert_eq!(
+        kitchn_core::open_questions(&home, std::slice::from_ref(&meta)),
+        []
+    );
+    let feed = kitchn_core::recent_activity(&home, &meta.id, 1);
+    assert!(
+        feed.first()
+            .is_some_and(|a| a.text.starts_with("withdrew Q1: its prompt is gone")),
+        "{feed:?}"
+    );
+    assert!(!crate::test_rex::calls(tmp.path()).contains("send"));
+}
+
+#[test]
+fn a_cancelled_prompt_is_withdrawn_and_other_questions_keep_the_worker_waiting() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    let mut meta = load(&home);
+    kitchn_core::ask(&home, &mut meta, Asking::text("Which tax?"), "t")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    show(tmp.path(), IDLE, Some(crate::test_rex::PROMPT));
+    look(&home, &rex);
+    assert_eq!(open(&home), [2]);
+    assert_eq!(
+        closed_as(&home),
+        withdrawn("its prompt is gone from acme-c1's screen; nothing was typed")
+    );
+    assert!(load(&home).extra_str("question_at").is_some());
+}
+
+#[test]
+fn a_look_that_proves_nothing_withdraws_nothing() {
+    let unknown = "  Allow it?\n\n  esc to cancel · tab to amend";
+    // The owner is typing in the question's own field.
+    let typed = CLAUDE.replace("4. Type something else", "4. teal ple");
+    let none = r#"{"records":[{"state":"none"}]}"#;
+    let cases = [
+        ("unreadable", CLAUDE_PERMISSION, IDLE, None),
+        ("blank", CLAUDE_PERMISSION, IDLE, Some("\n \n")),
+        ("unknown dialog", CLAUDE_PERMISSION, IDLE, Some(unknown)),
+        ("no status, unreadable", CLAUDE_PERMISSION, none, Some("")),
+        (
+            "still shown",
+            CLAUDE_PERMISSION,
+            PERMITTING,
+            Some(CLAUDE_PERMISSION),
+        ),
+        // Its status is wrong: the prompt is there to be answered.
+        (
+            "shown at work",
+            CLAUDE_PERMISSION,
+            WORKING,
+            Some(CLAUDE_PERMISSION),
+        ),
+        ("typed in", CLAUDE, ASKING, Some(typed.as_str())),
+    ];
+    for (case, filed, status, screen) in cases {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, meta) = house(tmp.path(), "claude");
+        let rex = rex_live(tmp.path());
+        file(&home, &meta.id, &parsed(filed), "").unwrap_or_else(|e| unreachable!("{e}"));
+        show(tmp.path(), status, screen);
+        // As the watcher reads it, but for a screen nobody can read.
+        let seen = kitchn_core::observe_why(&home, &meta, &rex).unwrap_or(Observation {
+            state: TaskState::Working,
+            cause: Cause::RexStatus("idle".into()),
+            result: kitchn_core::Mark::Missing,
+        });
+        follow(&home, &rex, &load(&home), &seen, &seen.state.clone());
+        assert_eq!(open(&home), [1], "{case}");
+        assert_eq!(kitchn_core::questions(&home, &meta.id).len(), 1, "{case}");
+    }
+    // A pane Rex does not know: nothing to read, nothing withdrawn.
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, _) = permission_filed(tmp.path());
+    let meta = load(&home);
+    let q = open_question(&home, &meta.id, 1).unwrap_or_else(|| unreachable!("open"));
+    let filed = Filed::of(&meta).unwrap_or_else(|| unreachable!("filed"));
+    let proof = gone(&NoPane, &meta, (&filed, &q), Says::Nothing);
+    assert_eq!(proof.ok(), Some(None));
+}
+
+/// A Rex whose panes are all gone.
+struct NoPane;
+
+impl Rex for NoPane {
+    fn program_status(
+        &self,
+        _: &BlockId,
+    ) -> kitchn_core::Result<Option<kitchn_core::ProgramStatus>> {
+        Ok(None)
+    }
+    fn screen_tail(&self, _: &BlockId, _: usize) -> kitchn_core::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_worker_at_work_is_no_proof_until_its_screen_is_read() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    for screen in [None, Some("\n \n")] {
+        show(tmp.path(), WORKING, screen);
+        look(&home, &rex);
+        assert_eq!(open(&home), [1], "{screen:?}");
+    }
+    // The next look that reads it closes it.
+    show(tmp.path(), WORKING, Some(crate::test_rex::PROMPT));
+    look(&home, &rex);
+    assert_eq!(open(&home), Vec::<u32>::new());
+}
+
+#[test]
+fn another_dialog_in_its_place_is_filed_and_the_old_one_withdrawn() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    // The same status message: only the screen tells the two apart.
+    let next = CLAUDE_PERMISSION.replace("acme-branch", "acme-next");
+    show(tmp.path(), PERMITTING, Some(&next));
+    look(&home, &rex);
+    assert_eq!(open(&home), [2]);
+    assert_eq!(
+        closed_as(&home),
+        withdrawn("another prompt took its place on acme-c1's screen; nothing was typed")
+    );
+    let filed = Filed::of(&load(&home));
+    assert_eq!(
+        filed.map(|f| (f.q, f.prompt)),
+        Some((2, Prompt::Permission))
+    );
+}
+
+#[test]
+fn the_same_prompt_asked_again_after_a_withdrawal_is_a_new_question() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    show(tmp.path(), WORKING, Some(crate::test_rex::PROMPT));
+    look(&home, &rex);
+    show(tmp.path(), PERMITTING, Some(CLAUDE_PERMISSION));
+    look(&home, &rex);
+    assert_eq!(open(&home), [2]);
+}
+
+#[test]
+fn a_task_that_ended_leaves_no_question_whatever_its_pane_shows() {
+    type End = fn(&mut TaskMeta);
+    let ends: [(End, &str); 3] = [
+        (
+            |m| {
+                m.done = Some(kitchn_core::MarkedDone {
+                    at: "2099-01-01T00:00:00.000Z".into(),
+                    why: "merged".into(),
+                });
+            },
+            "acme-c1 is done; nothing was typed",
+        ),
+        (
+            |m| {
+                m.extra.insert("closed_at".into(), "t".into());
+            },
+            "acme-c1's tab was closed; nothing was typed",
+        ),
+        (
+            |m| m.released_at = Some("t".into()),
+            "acme-c1 was released; nothing was typed",
+        ),
+    ];
+    for (end, why) in ends {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = permission_filed(tmp.path());
+        let id = load(&home).id;
+        home.update(&id, end)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let before = captures(tmp.path());
+        look(&home, &rex);
+        assert_eq!(closed_as(&home), withdrawn(why));
+        assert_eq!(
+            captures(tmp.path()),
+            before,
+            "its record says enough: {why}"
+        );
+        // Its prompt still on the screen is not asked about again.
+        look(&home, &rex);
+        assert_eq!(kitchn_core::questions(&home, &id).len(), 1, "{why}");
+    }
+}
+
+#[test]
+fn marking_a_task_done_withdraws_its_dialogs_question_at_once() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, _) = permission_filed(tmp.path());
+    let id = load(&home).id;
+    crate::done::mark(&home, &id, "merged").unwrap_or_else(|e| unreachable!("{e:#}"));
+    assert_eq!(
+        closed_as(&home),
+        withdrawn("acme-c1 is done; nothing was typed")
+    );
+}
+
+#[test]
+fn a_question_asked_after_the_done_mark_stays() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    home.update(&load(&home).id, |m| {
+        m.done = Some(kitchn_core::MarkedDone {
+            at: "2001-01-01T00:00:00.000Z".into(),
+            why: "merged".into(),
+        });
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    look(&home, &rex);
+    assert_eq!(open(&home), [1]);
+}
+
+#[test]
+fn a_released_tasks_old_question_is_withdrawn_without_its_pane() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, _) = permission_filed(tmp.path());
+    let before = crate::test_rex::calls(tmp.path());
+    // Not released: not this one's to close.
+    released(&home, &[load(&home)]);
+    assert_eq!(open(&home), [1]);
+    home.update(&load(&home).id, |m| m.released_at = Some("t".into()))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    released(&home, &[load(&home)]);
+    assert_eq!(open(&home), Vec::<u32>::new());
+    assert_eq!(crate::test_rex::calls(tmp.path()), before);
+}
+
+#[test]
+fn a_task_without_an_open_dialog_question_costs_no_look_at_its_pane() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    show(tmp.path(), WORKING, Some(crate::test_rex::PROMPT));
+    look(&home, &rex);
+    let meta = load(&home);
+    let before = crate::test_rex::calls(tmp.path());
+    let ok = |_: &TaskMeta, _: &Question, _: &str| -> Result<bool> { Ok(true) };
+    for says in [Says::Done, Says::Nothing] {
+        assert!(follow_in(&home, &rex, &meta, says, &ok).is_ok());
+    }
+    assert_eq!(crate::test_rex::calls(tmp.path()), before);
+}
+
+#[test]
+fn a_question_is_not_withdrawn_while_a_line_is_typed_into_its_pane() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    show(tmp.path(), WORKING, Some(crate::test_rex::PROMPT));
+    let typing = LineLock::take(&home, &load(&home).id).unwrap_or_else(|e| unreachable!("{e}"));
+    look(&home, &rex);
+    assert_eq!(open(&home), [1]);
+    drop(typing);
+    look(&home, &rex);
+    assert_eq!(open(&home), Vec::<u32>::new());
+}
+
+#[test]
+fn an_answer_never_confirmed_is_named_when_its_dialog_is_gone() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let (home, rex) = permission_filed(tmp.path());
+    {
+        // Claimed, then Rex failed while its key was sent.
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let one = kitchn_core::Pick::One(1);
+        kitchn_core::claim_answer(&home, &held, &load(&home).id, one, "yes", "owner", "t")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    show(tmp.path(), WORKING, Some(crate::test_rex::PROMPT));
+    look(&home, &rex);
+    assert_eq!(
+        closed_as(&home),
+        withdrawn(
+            "its prompt is gone from acme-c1's screen; the owner's answer was not confirmed and may have reached it"
+        )
+    );
 }

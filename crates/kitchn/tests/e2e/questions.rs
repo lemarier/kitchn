@@ -4,7 +4,8 @@
 //! notice is the owner's alone to answer; an answer is delivered once, to
 //! the question it names, and one with nothing open is refused, as is one
 //! without a number while several are open; an answer
-//! the owner gives in the sous-chef's tab leaves the board.
+//! the owner gives in the sous-chef's tab leaves the board, as does a
+//! permission prompt answered in the cook's own tab.
 
 use serde_json::json;
 
@@ -446,4 +447,97 @@ fn a_relay_comes_only_from_the_projects_sous_chef() {
             .all(|q| q["answered_at"].is_null()),
         "a refused relay recorded an answer"
     );
+}
+
+/// Claude's permission prompt, as its pane shows it.
+const PROMPT: &str = include_str!("../fixtures/dialogs/claude-permission.txt");
+
+/// From the board's first view to its Questions view.
+const QUESTIONS_KEYS: &str = "]]";
+
+#[test]
+fn a_permission_prompt_that_is_gone_leaves_the_board() {
+    let k = Kitchen::new();
+    k.start();
+    let asks = |then: &str| {
+        json!([
+            {"status": "blocked:kind=permission"},
+            {"screen": PROMPT},
+            {"await": then},
+            {"status": "working"},
+            {"await": "the-end"}
+        ])
+    };
+    k.agents(&json!([
+        {"when": "opening hours", "do": asks("answered-in-tab")},
+        {"when": "holidays", "do": asks("the-end")}
+    ]));
+    let (worked, _, _) = k.cook("List the shop's opening hours on the page");
+    let (released, _, _) = k.cook("List the shop's holidays on the page");
+    let look = || {
+        k.watcher_kitchn(None, &["status", "--json", "--record"])
+            .ok("the watcher's look");
+    };
+    let open = |id: &str| {
+        k.questions(id)
+            .iter()
+            .filter(|q| q["answered_at"].is_null())
+            .count()
+    };
+    wait_for("both prompts filed", || {
+        look();
+        (open(&worked) == 1 && open(&released) == 1).then_some(())
+    });
+    let blocked = || -> Vec<bool> {
+        let status = k.kitchn(&["status"]).ok("kitchn status").stdout;
+        [&worked, &released]
+            .iter()
+            .map(|id| {
+                status
+                    .lines()
+                    .any(|l| l.contains(id.as_str()) && l.contains("blocked:"))
+            })
+            .collect()
+    };
+    assert_eq!(blocked(), [true, true]);
+    k.board_view_shows("shop", QUESTIONS_KEYS, "Do you want to proceed?");
+    // One left open by a kitchn that released its task without a look.
+    let record = k.kr_home().join("tasks").join(&released).join("meta.json");
+    let mut task = k.task(&released);
+    task["released_at"] = json!("2026-12-26T09:57:00Z");
+    std::fs::write(&record, task.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+    // The other answered in its own tab: the cook goes on.
+    k.let_go("answered-in-tab");
+    wait_for("both questions withdrawn", || {
+        look();
+        (open(&worked) == 0 && open(&released) == 0).then_some(())
+    });
+    for id in [&worked, &released] {
+        let qs = k.questions(id);
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        assert_eq!(qs[0]["answered_by"], "kitchn");
+    }
+    assert_eq!(
+        k.questions(&released)[0]["answer"],
+        format!("withdrawn: {released} was released; nothing was typed")
+    );
+    assert_eq!(
+        k.questions(&worked)[0]["answer"],
+        format!("withdrawn: its prompt is gone from {worked}'s screen; nothing was typed")
+    );
+    wait_for("status without either prompt", || {
+        (blocked() == [false, false]).then_some(())
+    });
+    k.board_view_shows("shop", QUESTIONS_KEYS, "No open questions.");
+    // The owner's answer from a board not redrawn yet.
+    let late = k.kitchn(&["answer", "--by", "owner", "--q", "1", &worked, "yes"]);
+    assert_eq!(late.code, Some(2), "{}", late.stdout);
+    assert!(
+        late.stderr.contains("Q1 was withdrawn: "),
+        "{}",
+        late.stderr
+    );
+    let calls = k.rex_calls();
+    assert!(!calls.iter().any(|c| c.last().is_some_and(|w| w == "1")));
+    k.let_go("the-end");
 }

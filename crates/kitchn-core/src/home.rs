@@ -347,16 +347,26 @@ impl Home {
     /// # Errors
     /// [`Error::Read`] when the tasks folder cannot be listed.
     pub fn open_tasks(&self) -> Result<(Vec<TaskMeta>, Vec<Error>)> {
-        let mut open = Vec::new();
+        let (mut all, bad) = self.all_tasks()?;
+        all.retain(TaskMeta::is_open);
+        Ok((all, bad))
+    }
+
+    /// Every task, released ones too, with unreadable records apart as in
+    /// [`Self::open_tasks`].
+    ///
+    /// # Errors
+    /// [`Error::Read`] when the tasks folder cannot be listed.
+    pub fn all_tasks(&self) -> Result<(Vec<TaskMeta>, Vec<Error>)> {
+        let mut all = Vec::new();
         let mut bad = Vec::new();
         for id in self.task_ids()? {
             match self.load(&id) {
-                Ok(m) if m.is_open() => open.push(m),
-                Ok(_) => {}
+                Ok(m) => all.push(m),
                 Err(e) => bad.push(e),
             }
         }
-        Ok((open, bad))
+        Ok((all, bad))
     }
 }
 

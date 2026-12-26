@@ -1,9 +1,9 @@
-"""Runs `kitchn board <project>` in a terminal of its own, opens its System
-view (`u`) and waits until it draws `text`: exit 0, else 1 with what it drew.
+"""Runs `kitchn board <project>` in a terminal of its own, opens a view
+by its keys (System's, `u`, unless `key` names others) and waits until it draws `text`: exit 0, else 1 with what it drew.
 Spaces are left out on both sides: the board draws only the cells that
 changed, so a blank is often a cursor move.
 
-usage: board.py <kitchn> <project> <text>
+usage: board.py <kitchn> <project> <text> [key]
 """
 
 import fcntl
@@ -18,6 +18,7 @@ import termios
 import time
 
 kitchn, project, text = sys.argv[1:4]
+key = sys.argv[4] if len(sys.argv) > 4 else "u"
 want = "".join(text.split())
 pid, tty = pty.fork()
 if pid == 0:
@@ -40,7 +41,7 @@ while time.monotonic() < until and want not in shown:
     raw += got
     # It reads keys once it has drawn something.
     if not asked:
-        os.write(tty, b"u")
+        os.write(tty, key.encode())
         asked = True
     plain = re.sub(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))", "", raw.decode("utf-8", "replace"))
     shown = "".join(plain.split())

@@ -59,8 +59,9 @@ what its System view draws (`Kitchen::board_shows`).
 
 **`rex`** keeps sessions, tabs and panes in `state.json` and logs each call,
 with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
-`new`, `window new`, `split`, `session ls`, `window ls`, `block ls`,
-`block inspect`, `block close`, `block call … program_status`, `process` and `size`,
+`new`, `window new`, `split`, `session ls`, `session inspect` (no app shows a
+tab, so no pane is owned), `window ls`, `block ls`, `block inspect`,
+`block close`, `block call … program_status` and `process`,
 `capture`, `send`, `send-key`, `focus` and `do`, and the tests' own
 `fake-restore` (`Kitchen::restore_as_shell`), which leaves a pane a bare
 login shell as Rex restores one after a restart; a line typed into it runs

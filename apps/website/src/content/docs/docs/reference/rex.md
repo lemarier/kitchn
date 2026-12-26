@@ -67,9 +67,11 @@ the pane stays when its program ends, and with its working directory and
 environment set (below).
 
 The board's share is the `boardShare` setting, held between 20 and 90 percent.
-Rex sometimes splits a new pane evenly whatever share was asked. kitchn then
-closes the board once, only after the board has said it runs there, and
-opens it again.
+Rex keeps that share in the tab's layout, so a board opened in a tab you are
+not looking at has it when you open the tab. In a tab the Rex app is showing,
+the app's Autobalance splits setting (on by default) may even a new split out.
+kitchn then closes the board once, only after the board has said it runs
+there, and opens it again.
 
 If Rex's answer to an open names no pane, kitchn lists the session's panes and
 takes the one new pane with that label. If it finds none or several, it stops

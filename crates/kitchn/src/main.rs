@@ -1218,6 +1218,18 @@ enum PrAction {
     /// pushing the branch first where that is needed, once the owner approved
     /// exactly that. The owner and the sous-chef only.
     Open(outward::pr::OpenArgs),
+    /// Print a pull request's text, review threads, reviews and newest
+    /// comments, read through the project's account. For any agent.
+    View {
+        /// Its number.
+        number: u64,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The resolved review threads too.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1247,6 +1259,15 @@ enum IssueAction {
         /// of creating it (the sous-chef or an issue drafter, from its tab).
         #[arg(long)]
         ask: bool,
+    },
+    /// Print an issue's text and newest comments, read through the project's
+    /// account. For any agent.
+    View {
+        /// Its number.
+        number: u64,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
     },
     /// Open a Claude tab that drafts the issue with you, asks for your
     /// approval on the board, and creates it once you approve it.
@@ -2298,6 +2319,7 @@ fn run_headless(cmd: Command) -> Result<()> {
 fn run_pr(action: PrAction) -> Result<()> {
     match action {
         PrAction::Open(args) => outward::pr::open(args),
+        PrAction::View { number, dir, all } => outward::read::pull(&dir, number, all),
     }
 }
 
@@ -2319,6 +2341,7 @@ fn run_issue(action: IssueAction) -> Result<()> {
             repo: repo.as_deref(),
             ask,
         }),
+        IssueAction::View { number, dir } => outward::read::issue(&dir, number),
         IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
     }
 }

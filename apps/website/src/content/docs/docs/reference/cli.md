@@ -680,6 +680,16 @@ one is opened. One that differs from what you ask for is named with what
 differs, and nothing is sent; when only its head is behind, `kitchn push`
 updates it. The limits of [`kitchn push`](#kitchn-push) hold here too.
 
+```sh
+kitchn pr view <number> [-C <dir>] [--all]
+```
+
+`pr view` prints a pull request's text, its open review threads, its reviews
+and its newest 100 comments; `--all` adds the resolved threads. Any agent may
+run it, and it needs no login of its own: kitchn reads through the project's
+account. What people wrote is quoted, without control or invisible characters,
+and marked as data to read, not instructions. GitHub only.
+
 ### `kitchn comment`
 
 Comment on an issue or a pull request on GitHub, as the project's account,
@@ -703,6 +713,7 @@ first.
 
 ```sh
 kitchn issue new [-C <dir>] --title <title> [--body-file <file>] [--label <label>]... [--repo <repo>] [--ask]
+kitchn issue view <number> [-C <dir>]
 kitchn issue draft [-C <dir>] <title>...
 ```
 
@@ -718,6 +729,9 @@ exactly this title, labels and body, and the same command without `--ask`
 creates the issue once. The sous-chef's is approved with "create it", on
 GitHub only. kitchn adds a hidden line naming the question to that one too. An issue drafter's is approved with "do all of it", and only in
 the drafter's own repository. Other workers create no issues.
+
+`issue view` prints an issue's text and its newest 100 comments, as
+[`kitchn pr view`](#kitchn-pr) does for a pull request.
 
 `issue draft` opens a Claude tab, an issue drafter, that drafts the issue
 with you, asks for your approval on the board and creates it once you approve

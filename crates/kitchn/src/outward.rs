@@ -8,13 +8,14 @@
 //!
 //! The account is the one the project's settings name, whatever the caller's
 //! environment holds. Only GitHub has named accounts: on another code host
-//! every operation here is refused by name.
+//! every operation here is refused by name. What is read goes through the same
+//! account ([`read`]) and needs no approval.
 
 mod api;
 pub mod post;
 pub mod pr;
 pub mod push;
-mod read;
+pub mod read;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -40,6 +41,10 @@ pub enum Operation {
     Comment,
     /// Creates an issue for an agent.
     NewIssue,
+    /// Reads an issue.
+    ViewIssue,
+    /// Reads a pull request.
+    ViewPr,
 }
 
 impl fmt::Display for Operation {
@@ -49,6 +54,8 @@ impl fmt::Display for Operation {
             Self::OpenPr => "kitchn pr open",
             Self::Comment => "kitchn comment",
             Self::NewIssue => "kitchn issue new from an agent",
+            Self::ViewIssue => "kitchn issue view",
+            Self::ViewPr => "kitchn pr view",
         })
     }
 }
@@ -380,6 +387,8 @@ mod tests {
         Operation::OpenPr,
         Operation::Comment,
         Operation::NewIssue,
+        Operation::ViewIssue,
+        Operation::ViewPr,
     ];
 
     #[test]

@@ -706,6 +706,13 @@ impl Kitchen {
         Run::from(&output_within(self.cmd().args(args)))
     }
 
+    /// Runs `kitchn args` with `env` added to the kitchen's environment.
+    pub fn kitchn_env(&self, env: &[(&str, &str)], args: &[&str]) -> Run {
+        Run::from(&output_within(
+            self.cmd().envs(env.iter().copied()).args(args),
+        ))
+    }
+
     /// Runs `kitchn args` as the owner with nobody reading its output or
     /// errors ([`unread`]): its exit code.
     pub fn kitchn_unread(&self, args: &[&str]) -> Option<i32> {

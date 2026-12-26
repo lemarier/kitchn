@@ -13,3 +13,7 @@
   very issue, asked with `--ask`, and works on GitHub only. From the owner's own
   terminal it still creates the issue at once. Cooks and other workers no longer
   create issues.
+- `kitchn issue view <number>` and `kitchn pr view <number>` print an issue, or
+  a pull request with its review threads, through the project's GitHub account:
+  agents need no login to read them. What people wrote is quoted and marked as
+  data.

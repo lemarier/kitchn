@@ -580,3 +580,75 @@ fn a_sous_chefs_issue_waits_for_a_yes_and_the_owners_own_does_not() {
     k.kitchn(&args).ok("the owner's issue");
     assert_eq!(k.gh_writes().len(), 2);
 }
+
+#[test]
+fn an_agent_without_a_login_reads_an_issue_and_a_pull_requests_threads() {
+    let (k, _, _) = desk();
+    k.gh_pulls(
+        &json!([{"number": 8, "title": "Euros", "body": "Shows euros.", "state": "OPEN",
+        "headRefOid": "a".repeat(40), "headRefName": "dana/euro"}]),
+    );
+    let comments: Vec<_> = (1..=130)
+        .map(|n| json!({"id": n.to_string(), "body": format!("comment {n}."), "author": {"login": "dana"}}))
+        .collect();
+    std::fs::write(
+        k.fakes().join("reviews.json"),
+        json!({"7": {"comments": comments}}).to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    let threads = json!([{"isResolved": false, "path": "euro.txt", "line": 3,
+        "comments": {"nodes": [{"author": {"login": "dana"}, "body": "Round it."}]}}]);
+    k.gh_answer(&["graphql"], &threads.to_string());
+    let dir = k.repo.display().to_string();
+    // A worker, whose own gh is signed in as nobody.
+    let nobody = k.root().join("nobody").display().to_string();
+    let env = [
+        ("KR_TASK", "shop-i7"),
+        ("GH_CONFIG_DIR", nobody.as_str()),
+        ("GH_TOKEN", ""),
+    ];
+    let read = |args: &[&str]| k.kitchn_env(&env, args);
+    let issue = read(&["issue", "view", "7", "-C", &dir]).ok("the issue");
+    has(&issue.stdout, "> Title: Euro [31mprices");
+    has(&issue.stdout, "## Comments (100, 30 older not shown)");
+    has(&issue.stdout, "> comment 130.");
+    has(&issue.stdout, "> comment 31.");
+    assert!(!issue.stdout.contains("> comment 30."), "{}", issue.stdout);
+    let pull = read(&["pr", "view", "8", "-C", &dir]).ok("the pull request");
+    has(&pull.stdout, "Pull request #8 in acme/shop: open");
+    has(&pull.stdout, "### euro.txt:3\n\ndana:\n\n> Round it.");
+    has(
+        &read(&["issue", "view", "9", "-C", &dir]).stderr,
+        "Not Found",
+    );
+    assert_eq!(k.gh_writes().len(), 0);
+}
+
+#[test]
+fn gitlab_and_azure_devops_refuse_every_command_by_name_before_any_call() {
+    let (k, _, text) = desk();
+    // A glab that is signed in, for kitchn to know a GitLab by.
+    test_exe::write(&k.fakes().join("glab"), "#!/bin/sh\nexit 0\n");
+    let dir = k.repo.display().to_string();
+    let before = k.gh_calls().len();
+    for (origin, host) in [
+        ("git@gitlab.com:acme/shop.git", "GitLab"),
+        ("https://dev.azure.com/acme/web/_git/shop", "Azure DevOps"),
+    ] {
+        k.git(&k.repo, &["remote", "set-url", "origin", origin]);
+        for (args, name) in [
+            (vec!["issue", "view", "7", "-C", &dir], "kitchn issue view"),
+            (vec!["pr", "view", "8", "-C", &dir], "kitchn pr view"),
+            (
+                vec!["comment", "7", "-C", &dir, "--body-file", &text, "--ask"],
+                "kitchn comment",
+            ),
+        ] {
+            let run = k.kitchn(&args);
+            assert_ne!(run.code, Some(0), "{name}");
+            has(&run.stderr, &format!("{name} is not supported on"));
+            has(&run.stderr, host);
+        }
+    }
+    assert_eq!(k.gh_calls().len(), before);
+}

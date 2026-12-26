@@ -740,17 +740,9 @@ fn run_bounded(
             let _ = tx.send(read);
         });
     }
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            kill_group(&mut child);
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    if let Ok(read) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let mut out = None;
+    let ended = kitchn_core::child::wait_with(&mut child, &rx, deadline, |r| out = Some(r))?;
+    if let (Some(status), Some(read)) = (ended, out) {
         Ok(Some((status.code(), read?)))
     } else {
         kill_group(&mut child);

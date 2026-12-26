@@ -357,6 +357,7 @@ pub fn wait_for<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
 fn poll<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let start = Instant::now();
     let mut bound = Bound::default();
+    let mut pause = Duration::from_millis(1);
     loop {
         if let Some(v) = check() {
             return Some(v);
@@ -364,7 +365,8 @@ fn poll<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
         if start.elapsed() >= bound.now() {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause);
+        pause = pause.saturating_mul(2).min(Duration::from_millis(50));
     }
 }
 
@@ -1486,28 +1488,25 @@ fn run_until(
             load1().map_or("unknown".into(), |l| l.to_string()),
         )
     };
+    drop(tx);
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap_or_else(|e| unreachable!("{e}")) {
+        let limit = bound();
+        // The bound is read again as the command runs.
+        let until = (start + limit).min(Instant::now() + Duration::from_millis(250));
+        let ended = kitchn_core::child::wait_with(&mut child, &rx, until, |()| open -= 1)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        if let Some(status) = ended {
             break status;
         }
-        let limit = bound();
         if start.elapsed() > limit {
-            give_up(&mut child, "did not end in", limit, open);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    loop {
-        open -= rx.try_iter().count();
-        if open == 0 {
-            break;
-        }
-        let limit = bound();
-        if start.elapsed() > limit {
-            let what = "ended, but something it started kept its output open past";
+            let what = if matches!(child.try_wait(), Ok(None)) {
+                "did not end in"
+            } else {
+                "ended, but something it started kept its output open past"
+            };
             give_up(&mut child, what, limit, open);
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     let [stdout, stderr] = said.map(|s| std::mem::take(&mut *held(&s)));
     Output {
         status,

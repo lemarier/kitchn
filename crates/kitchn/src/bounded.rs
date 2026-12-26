@@ -5,12 +5,9 @@ use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
-
-/// How often a running command is looked at.
-const POLL: Duration = Duration::from_millis(50);
 
 /// The most of a log's end [`tail`] reads, in bytes.
 const TAIL_BYTES: u64 = 16 * 1024;
@@ -34,16 +31,11 @@ pub enum Ended {
 /// # Errors
 /// When it cannot be waited for.
 pub fn wait(child: &mut Child, until: Instant) -> io::Result<Ended> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Ended::Exited(status));
-        }
-        if Instant::now() >= until {
-            stop(child);
-            return Ok(Ended::OutOfTime);
-        }
-        std::thread::sleep(POLL);
+    if let Some(status) = kitchn_core::child::wait_until(child, until)? {
+        return Ok(Ended::Exited(status));
     }
+    stop(child);
+    Ok(Ended::OutOfTime)
 }
 
 /// Kills `child` and everything it started, and reaps it. The child stays
@@ -124,6 +116,8 @@ pub fn tail(log: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn dir() -> tempfile::TempDir {
@@ -181,7 +175,7 @@ mod tests {
                 break t.trim().to_owned();
             }
             assert!(Instant::now() < started, "the child never started");
-            std::thread::sleep(POLL);
+            std::thread::sleep(Duration::from_millis(10));
         };
         stop(&mut child);
         loop {
@@ -194,7 +188,7 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < started, "{kid} still runs: {stat}");
-            std::thread::sleep(POLL);
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

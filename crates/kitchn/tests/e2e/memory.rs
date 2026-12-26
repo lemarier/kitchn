@@ -286,8 +286,9 @@ fn the_board_in_its_own_pane_decides_memory() {
     wait_for("the board to draw", || {
         (!pane.drawn().is_empty()).then_some(())
     });
-    // Back past Setup to Memory.
-    pane.type_keys("[[");
+    // Back past Setup to Memory, by Shift-Tab: Setup's first field takes a
+    // `[` as text once its settings are read.
+    pane.type_keys("\x1b[Z\x1b[Z");
     // Its Memory tab decides: the keys it offers are an approver's.
     wait_for("the board's Memory tab to offer edits", || {
         let drawn = pane.drawn();

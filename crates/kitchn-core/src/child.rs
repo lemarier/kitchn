@@ -12,14 +12,19 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How often a running child is looked at.
-const POLL: Duration = Duration::from_millis(10);
+/// The first pause between two looks at a running child; each next one is
+/// twice as long, up to [`LONGEST_PAUSE`]. macOS stretches the sleeps of a
+/// process at utility priority, as kitchn's agents are, about eight times.
+const FIRST_PAUSE: Duration = Duration::from_micros(50);
+
+/// The longest pause between two looks at a running child.
+const LONGEST_PAUSE: Duration = Duration::from_millis(50);
 
 thread_local! {
     static CURRENT: std::cell::RefCell<Option<Scope>> = const { std::cell::RefCell::new(None) };
@@ -180,35 +185,89 @@ fn finish(
             format!("no answer within {} s", limit.as_secs_f32()),
         )
     };
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            kill(child);
-            let _ = child.wait();
-            return Err(timed_out());
-        }
-        thread::sleep(POLL);
-    };
-    // A child it left behind may hold the pipes open: the group goes too.
     let mut out = [Vec::new(), Vec::new()];
-    for _ in 0..2 {
-        let Ok((i, buf)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        else {
-            kill(child);
-            return Err(timed_out());
-        };
+    // A child it left behind may hold the pipes open: the group goes too.
+    let Some(status) = wait_with(child, &rx, deadline, |(i, buf)| {
         if let Some(slot) = out.get_mut(i) {
             *slot = buf;
         }
-    }
+    })?
+    else {
+        kill(child);
+        let _ = child.wait();
+        return Err(timed_out());
+    };
     let [stdout, stderr] = out;
     Ok(Output {
         status,
         stdout,
         stderr,
     })
+}
+
+/// Waits for `child` to end until `deadline`; `None` when it still runs then.
+///
+/// # Errors
+/// When it cannot be waited for.
+pub fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    // No output to read: closed from the start.
+    let (_, rx) = mpsc::channel::<()>();
+    wait_with(child, &rx, deadline, |()| {})
+}
+
+/// Waits until `deadline` for `child` to end and for every sender of `rx`,
+/// the threads that read its output, to be gone, giving `got` what they
+/// send; `None` when either is still to come then.
+///
+/// The end of the output wakes the caller at once, and a child ends right
+/// after it. The child is collected as soon as it is seen ended, whatever
+/// still holds its output open.
+///
+/// # Errors
+/// When it cannot be waited for.
+pub fn wait_with<T>(
+    child: &mut Child,
+    rx: &mpsc::Receiver<T>,
+    deadline: Instant,
+    mut got: impl FnMut(T),
+) -> io::Result<Option<ExitStatus>> {
+    let mut pause = FIRST_PAUSE;
+    let mut closed = false;
+    loop {
+        // Read before the looks below, so that the last of them comes after
+        // the deadline: what ended or closed by then counts, even when this
+        // is the first look.
+        let left = deadline.saturating_duration_since(Instant::now());
+        while !closed {
+            match rx.try_recv() {
+                Ok(read) => got(read),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    // The child ends right after its output.
+                    pause = FIRST_PAUSE;
+                }
+            }
+        }
+        let status = child.try_wait()?;
+        if closed && status.is_some() {
+            return Ok(status);
+        }
+        if left.is_zero() {
+            return Ok(None);
+        }
+        let now = pause.min(left);
+        pause = pause.saturating_mul(2).min(LONGEST_PAUSE);
+        if closed {
+            thread::sleep(now);
+            continue;
+        }
+        match rx.recv_timeout(now) {
+            Ok(read) => got(read),
+            // The next look notices a disconnect.
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
 }
 
 /// Kills process group `group`, every process in it.
@@ -255,7 +314,7 @@ mod tests {
                 return t.trim().to_owned();
             }
             assert!(Instant::now() < deadline, "no pid in {}", path.display());
-            thread::sleep(POLL);
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -321,6 +380,106 @@ mod tests {
         let kid = read_pid(&dir.path().join("kid"));
         thread::sleep(Duration::from_millis(100));
         assert!(!alive(&kid), "its child runs on");
+    }
+
+    #[test]
+    fn a_child_that_closes_its_output_first_is_still_waited_for() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(script);
+            cmd
+        };
+        let closes = "echo out; exec >&- 2>&-";
+        let out = output(
+            &mut sh(&format!("{closes}; sleep 0.2; exit 3")),
+            Duration::from_secs(60),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((out.status.code(), &*out.stdout), (Some(3), &b"out\n"[..]));
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let pid = dir.path().join("pid");
+        let err = output(
+            &mut sh(&format!(
+                "echo $$ > '{}'; {closes}; exec sleep 30",
+                pid.display()
+            )),
+            Duration::from_millis(500),
+        )
+        .err()
+        .map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::TimedOut));
+        assert!(!alive(&read_pid(&pid)), "it runs on");
+    }
+
+    /// `script` run by a shell, and what reads its output to the end.
+    fn started(script: &str) -> (Child, thread::JoinHandle<Vec<u8>>) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let pipe = child.stdout.take();
+        let read = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                p.read_to_end(&mut buf)
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+            }
+            buf
+        });
+        (child, read)
+    }
+
+    #[test]
+    fn an_ended_child_first_looked_at_past_the_deadline_gives_its_status() {
+        let (mut child, read) = started("exit 3");
+        assert!(read.join().is_ok());
+        child.wait().unwrap_or_else(|e| unreachable!("{e}"));
+        let status = wait_until(&mut child, Instant::now()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
+    }
+
+    #[test]
+    fn output_delivered_before_a_past_deadline_is_taken_with_the_status() {
+        let (mut child, read) = started("echo out; exit 3");
+        let out = read.join().unwrap_or_else(|_| unreachable!("panicked"));
+        child.wait().unwrap_or_else(|e| unreachable!("{e}"));
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(out).is_ok());
+        let mut got = Vec::new();
+        let mut look = |rx: &mpsc::Receiver<Vec<u8>>| {
+            wait_with(&mut child, rx, Instant::now(), |b| got.extend(b))
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .and_then(|s| s.code())
+        };
+        // Ended, but something still holds its output open.
+        assert_eq!(look(&rx), None);
+        drop(tx);
+        assert_eq!(look(&rx), Some(3));
+        assert_eq!(got, b"out\n");
+    }
+
+    #[test]
+    fn a_child_that_runs_past_the_deadline_gives_no_status() {
+        let (mut child, read) = started("exec sleep 30");
+        let status = wait_until(&mut child, Instant::now());
+        child.kill().unwrap_or_else(|e| unreachable!("{e}"));
+        child.wait().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(read.join().is_ok());
+        assert!(matches!(status, Ok(None)), "{status:?}");
+    }
+
+    #[test]
+    fn an_ended_child_is_collected_while_its_output_is_still_open() {
+        // The one left behind lets go once the shell is over and collected:
+        // until then the shell still takes signals.
+        let script = "echo out; (while kill -0 $$ 2>/dev/null; do sleep 0.05; done) &";
+        let out = output(
+            Command::new("/bin/sh").args(["-c", script]),
+            Duration::from_secs(60),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((out.status.code(), &*out.stdout), (Some(0), &b"out\n"[..]));
     }
 
     #[test]

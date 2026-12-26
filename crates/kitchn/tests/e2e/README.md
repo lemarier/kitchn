@@ -40,7 +40,12 @@ in the background then opens nothing), stops every pane's process group, then
 kills whatever still runs with the kitchen's path in its command line or
 environment, the watcher included, and fails the test if something survives.
 A test process that is killed drops nothing: the fake watcher and the boards'
-stand-ins end by themselves once that process is gone.
+stand-ins end by themselves once that process is gone, and a guard
+(`fakes/guard.py`), which the first kitchen starts in a session of its own,
+kills everything else of its kitchens. It knows them by the tests' pid in their
+environment (`E2E_HARNESS_PID`), or as a program or a job of a folder
+`e2e-<pid of the tests>-…`; a process that only names the folder is left alone.
+The folders themselves stay.
 
 ## The fakes
 
@@ -99,7 +104,7 @@ draw a screen over its prompt, ask first whether to trust its folder (a rule's
 in the worktree, report a status, or give a headless run its result; see the
 script's header. An
 interactive agent then reports idle and waits, as a `sleep` whose name is the
-agent's, since kitchn tells an agent from what it launched by its program's
+agent's path, since kitchn tells an agent from what it launched by its program's
 name. A headless agent (`claude -p`, `codex exec`) prints or writes its result
 and exits; with no rule it approves.
 

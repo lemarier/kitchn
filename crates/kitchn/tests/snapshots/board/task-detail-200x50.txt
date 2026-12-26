@@ -3,25 +3,25 @@
  NEEDS YOU                                                    3 │ ● #37  Fix the flaky login-redirect test: it races the session cookie                                    acme · claude · heard 2m ago
   ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
   ✗ #39   dark mode for the settings page                    2h │
-  ↑ #35   Paginate the audit log endpoint, cursor-based     25m │ said      fixing finding 2: the redirect waits on the session cookie now                                                           9m
-                                                                │ next      rerun the e2e suite three times
- WORKING                                                      5 │ brief     Fix the flaky login-redirect test: it races the session cookie                                                            b
-  ? #44   export invoices as csv                            12m │ running   Rerun the e2e suite three times                                                                                          2m
+  ↑ #35   Paginate the audit log endpoint, cursor-based     25m │ said       fixing finding 2: the redirect waits on the session cookie now                                                          9m
+                                                                │ next       rerun the e2e suite three times
+ WORKING                                                      5 │ brief      Fix the flaky login-redirect test: it races the session cookie                                                           b
+  ? #44   export invoices as csv                            12m │ running    Rerun the e2e suite three times                                                                                         2m
  ▌● #37   Fix the flaky login-redirect test: it races th…    2m │
-  ● #41   Add a rate limiter to the API gateway (100 req…    1m │ report    done                                                                                                 at c0ffee12 · 41 lines
-  ● #42   move billing webhooks onto the job queue           6m │           The redirect test waited on a fixed sleep; it now waits on the cookie.
-  ● PR #118 review                                           3m │ inspected revise (2)
-                                                                │ branch    dana/fix-the-flaky-login-redirect-test                                                                   +64 −41 in 4 files
- WAITING                                                      1 │ commits   c0ffee1 fix(auth): wait for the session cookie
-  ○ Rename the export settings page to "Exports"; keep t…   38m │           b4d2e91 test(auth): drop the fixed sleep
-                                                                │ answered  Q1 Keep the old redirect helper for the admin app?                                                          → no, remove it
+  ● #41   Add a rate limiter to the API gateway (100 req…    1m │ report     done                                                                                                at c0ffee12 · 41 lines
+  ● #42   move billing webhooks onto the job queue           6m │            The redirect test waited on a fixed sleep; it now waits on the cookie.
+  ● PR #118 review                                           3m │ inspected  revise (2)
+                                                                │ branch     dana/fix-the-flaky-login-redirect-test                                                                  +64 −41 in 4 files
+ WAITING                                                      1 │ commits    c0ffee1 fix(auth): wait for the session cookie
+  ○ Rename the export settings page to "Exports"; keep t…   38m │            b4d2e91 test(auth): drop the fixed sleep
+                                                                │ answered   Q1 Keep the old redirect helper for the admin app?                                                         → no, remove it
  SETTLED  f shows                                             2 │
-                                                                │ activity    2m › Running pnpm e2e --repeat 3
-                                                                │             9m ● fixing finding 2: the redirect waits on the session cookie now
-                                                                │            38m ◆ fix round 2 started
-                                                                │            40m ◆ inspection: revise · 2 findings
-                                                                │             1h ? Q1 answered by owner: no, remove it
-                                                                │             1h ? Q1: Keep the old redirect helper for the admin app?
+                                                                │ activity     2m › Running pnpm e2e --repeat 3
+                                                                │              9m ● fixing finding 2: the redirect waits on the session cookie now
+                                                                │             38m ◆ fix round 2 started
+                                                                │             40m ◆ inspection: revise · 2 findings
+                                                                │              1h ? Q1 answered by owner: no, remove it
+                                                                │              1h ? Q1: Keep the old redirect helper for the admin app?
                                                                 │
                                                                 │
                                                                 │

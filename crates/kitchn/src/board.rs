@@ -5629,7 +5629,7 @@ mod tests {
         // The detail's brief row, and `b` on the bar.
         focus_task(&mut app, "acme-i41");
         let detail = screen(&app, 200, 50).join("\n");
-        assert!(detail.contains("brief     Add a rate limiter"), "{detail}");
+        assert!(detail.contains("brief      Add a rate limiter"), "{detail}");
         assert!(detail.contains("b brief"), "{detail}");
         // A task without one offers neither.
         focus_task(&mut app, "acme-i42");
@@ -5712,7 +5712,7 @@ mod tests {
         focus_task(&mut app, "acme-i42");
         let detail = screen(&app, 200, 50).join("\n");
         assert!(
-            detail.contains("brief     cannot read brief.md: permission denied"),
+            detail.contains("brief      cannot read brief.md: permission denied"),
             "{detail}"
         );
         assert!(detail.contains("b brief"), "{detail}");

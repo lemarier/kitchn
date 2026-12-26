@@ -3,7 +3,7 @@
 //! each asking came to.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -710,5 +710,110 @@ fn a_job_gone_without_an_end_line_holds_a_closed_cook_no_longer() {
     let all = results(&k, &id, 2);
     assert_eq!(all.len(), 2, "looked at again once: {all:?}");
     assert!(all[1].ends_with(": sous-chef told"), "{all:?}");
+    assert_eq!(told(&k, &id, &head), 1);
+}
+
+/// A cook that reported `first` while its sous-chef was closed: its notice
+/// waits in the outbox. The kitchen, the cook, its worktree and its head.
+fn noticed_while_closed(first: &str) -> (Kitchen, String, PathBuf, String) {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": first},
+        {"status": "idle"},
+        {"await": "stop-now"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    wait_for("the cook to show idle", || {
+        (state(&k, &id) == "done").then_some(())
+    });
+    k.close_pane(k.sous()["block"].as_str().unwrap_or_default());
+    signal(&k, "stop-now");
+    let kept = results(&k, &id, 1);
+    assert!(
+        kept[0].ends_with(": notice waits in the sous-chef's outbox"),
+        "{kept:?}"
+    );
+    let head = k.git(&wt, &["rev-parse", "HEAD"]);
+    (k, id, wt, head)
+}
+
+/// What the reopened sous-chef was told about `id`, once a line holding
+/// `last` is there: the lines typed, its opening message apart.
+fn heard(k: &Kitchen, id: &str, last: &str) -> Vec<String> {
+    k.watcher_kitchn(None, &["ready", id]).ok("kitchn ready");
+    let lines = wait_for("the newer notice in the reopened tab", || {
+        k.watcher_kitchn(None, &["souschef", "ensure", "--all"]);
+        let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+        let lines: Vec<String> = k
+            .pane(&block)
+            .map_or_default(|p| p.input())
+            .lines()
+            .filter(|l| l.contains(&format!("kitchn: {id} is ")))
+            .map(str::to_owned)
+            .collect();
+        lines.iter().any(|l| l.contains(last)).then_some(lines)
+    });
+    let opening = k.brief_of("shop-sous");
+    assert!(!opening.contains(&format!("kitchn: {id} is ")), "{opening}");
+    lines
+}
+
+/// Whether watch.log says a line about `id` was dropped for `why`.
+fn dropped(k: &Kitchen, id: &str, why: &str) -> bool {
+    fs::read_to_string(k.kr_home().join("watch.log"))
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.contains(&format!("about {id} is dropped, not typed: {why}")))
+}
+
+#[test]
+fn a_ready_notice_that_waited_is_dropped_once_its_cook_is_blocked() {
+    let (k, id, wt, _) = noticed_while_closed("done");
+    fs::write(wt.join(".kr-report.md"), "Outcome: blocked\n")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let lines = heard(&k, &id, "is blocked, its report says:");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(dropped(&k, &id, "its report says it is blocked"));
+}
+
+#[test]
+fn a_blocked_notice_that_waited_is_dropped_once_its_cook_is_done() {
+    let (k, id, wt, head) = noticed_while_closed("blocked");
+    fs::write(wt.join(".kr-report.md"), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+    let lines = heard(&k, &id, "is ready to land:");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(told(&k, &id, &head), 1);
+    assert!(dropped(&k, &id, "its report no longer says it is blocked"));
+}
+
+#[test]
+fn a_ready_notice_that_waited_is_dropped_once_its_branch_moved() {
+    let (k, id, wt, head) = noticed_while_closed("done");
+    k.git(&wt, &["commit", "-q", "--allow-empty", "-m", "fix: size"]);
+    let next = k.git(&wt, &["rev-parse", "HEAD"]);
+    let short: String = next.chars().take(8).collect();
+    let lines = heard(&k, &id, &short);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!((told(&k, &id, &head), told(&k, &id, &next)), (0, 1));
+    assert!(dropped(&k, &id, "its branch is at"));
+}
+
+#[test]
+fn a_ready_notice_dropped_for_a_draft_is_told_once_the_same_head_is_done() {
+    let (k, id, wt, head) = noticed_while_closed("done");
+    let report = wt.join(".kr-report.md");
+    fs::write(&report, "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+    wait_for("the notice to be dropped", || {
+        k.watcher_kitchn(None, &["souschef", "ensure", "--all"]);
+        dropped(&k, &id, "its report is a draft again").then_some(())
+    });
+    assert_eq!(told(&k, &id, &head), 0);
+
+    fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+    let lines = heard(&k, &id, "is ready to land:");
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(told(&k, &id, &head), 1);
 }

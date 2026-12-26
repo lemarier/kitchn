@@ -46,7 +46,9 @@ pub const LINES: usize = 80;
 /// The most lines of text under the prompt box: status lines and the like.
 const BELOW_PROMPT: usize = 8;
 
-/// The most lines a prompt box holds between its rules.
+/// The most lines between two rules read as a prompt box by the mark alone.
+/// Past them its other lines must be indented as a draft's are, or it is
+/// output that happens to stand between rules; and it is never empty.
 const BOX_LINES: usize = 40;
 
 /// How many of the last lines of text may hold a dialog's keys.
@@ -185,7 +187,7 @@ fn classify(rows: &[Row]) -> Showing {
     if let Some(field) = ruled(rows).or_else(|| shaded(rows)) {
         let empty =
             field.text.is_empty() || (field.dim && PLACEHOLDERS.contains(&field.text.as_str()));
-        return if empty && !field.cut {
+        return if empty && !field.long {
             Showing::Prompt
         } else {
             Showing::Draft(field.text)
@@ -202,9 +204,9 @@ struct Field {
     text: String,
     /// Whether all of it is drawn dim.
     dim: bool,
-    /// Whether its top is above the rows read: `text` may be only its end,
-    /// and it is never empty.
-    cut: bool,
+    /// Whether it takes more rows than an empty prompt does, or its top is
+    /// above the rows read and `text` may be only its end: it is never empty.
+    long: bool,
 }
 
 impl Field {
@@ -216,7 +218,7 @@ impl Field {
         Some(Self {
             text: squash(std::iter::once(text).chain(rest_text)),
             dim: rows.iter().filter(|r| !r.text.is_empty()).all(|r| r.dim),
-            cut: false,
+            long: false,
         })
     }
 }
@@ -235,18 +237,54 @@ fn status_lines(below: &[Row]) -> bool {
 }
 
 /// The prompt box between the last two rules of the screen; `None` when no
-/// box is there or a dialog's keys stand under it.
+/// box is there or a dialog's keys stand under it. A draft can be longer
+/// than [`BOX_LINES`], or than what is read: it is still not sent.
 fn ruled(rows: &[Row]) -> Option<Field> {
     let bottom = rows.iter().rposition(|r| is_rule(&r.text))?;
     if !status_lines(rows.get(bottom.saturating_add(1)..)?) {
         return None;
     }
-    let top = rows.get(..bottom)?.iter().rposition(|r| is_rule(&r.text))?;
-    let inside = rows.get(top.saturating_add(1)..bottom)?;
-    if inside.len() > BOX_LINES {
+    let above = rows.get(..bottom)?;
+    let Some(top) = above.iter().rposition(|r| is_rule(&r.text)) else {
+        return ruled_cut(rows, bottom);
+    };
+    let inside = above.get(top.saturating_add(1)..)?;
+    let long = inside.len() > BOX_LINES;
+    if long && !inside.iter().skip(1).all(indented) {
         return None;
     }
-    Field::of(inside)
+    Some(Field {
+        long,
+        ..Field::of(inside)?
+    })
+}
+
+/// The end of a prompt box whose top rule is above the rows read, its bottom
+/// one the only rule in them, at `bottom`. `None` unless the rows are as many
+/// as are read and nothing else stands at the pane's edge, under the box
+/// either: agents mark all they say there, and a shaded prompt too.
+fn ruled_cut(rows: &[Row], bottom: usize) -> Option<Field> {
+    let (first, rest) = rows.get(..bottom)?.split_first()?;
+    let below = rows.get(bottom.saturating_add(1)..)?;
+    let mark = after_mark(&first.text);
+    if rows.len() < LINES
+        || !(mark.is_some() || indented(first))
+        || !rest.iter().chain(below).all(indented)
+    {
+        return None;
+    }
+    let text = std::iter::once(mark.unwrap_or(&first.text));
+    Some(Field {
+        text: squash(text.chain(rest.iter().map(|r| r.text.as_str()))),
+        dim: false,
+        long: true,
+    })
+}
+
+/// Whether nothing stands at the pane's edge in a row, as in every row of a
+/// draft but its first.
+fn indented(row: &Row) -> bool {
+    row.text.is_empty() || row.text.starts_with(' ')
 }
 
 /// The prompt box drawn as the lowest band of rows on one background;
@@ -283,7 +321,7 @@ fn shaded(rows: &[Row]) -> Option<Field> {
     Some(Field {
         text: squash(std::iter::once(first).chain(rest)),
         dim: false,
-        cut: true,
+        long: true,
     })
 }
 
@@ -311,7 +349,6 @@ fn cut_draft(rows: &[Row]) -> bool {
     let Some((first, rest)) = rows.split_first() else {
         return false;
     };
-    let indented = |r: &Row| r.text.is_empty() || r.text.starts_with(' ');
     after_mark(&first.text).is_some()
         || (rows.len() >= LINES && indented(first) && rest.iter().all(indented))
 }

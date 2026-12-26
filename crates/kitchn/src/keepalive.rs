@@ -156,8 +156,8 @@ pub enum Keep {
     Off,
     /// Its pane and its board are there: nothing.
     Open,
-    /// Its pane is there, its board is not, or runs a replaced binary:
-    /// open the board again.
+    /// Its pane is there, its board is not, or runs a replaced binary: open
+    /// the board again. Or its board opened lately: look at its share.
     Board,
     /// Its pane is gone: reopen it.
     Reopen,
@@ -257,8 +257,8 @@ pub fn look(home: &Home, rex: &RexCli, sous: &Sous<'_>, meta: &SousMeta, now: u6
 
 /// Whether the board needs `souschef ensure`: gone or idle and past its
 /// back-off, unidentified past its grace, running a binary an install
-/// replaced, or with a retry record its reading changes (ensure updates it
-/// under the project's lock).
+/// replaced, with looks at its share left, or with a retry record its
+/// reading changes (ensure updates both records under the project's lock).
 fn board_needs_work(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &SousMeta, now: u64) -> bool {
     use crate::board_keep::{Relaunches, Running};
     // A damaged record is no fresh count: nothing is relaunched on it.
@@ -281,7 +281,8 @@ fn board_needs_work(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &SousMeta,
                 sous.name(),
                 meta.board_block.as_ref(),
                 meta.board_nonce.as_deref(),
-            ) || relaunches.clone().seen_running(now) != relaunches
+            ) || meta.share_looks > 0
+                || relaunches.clone().seen_running(now) != relaunches
         }
         Running::Unknown => relaunches.clone().seen_not_running() != relaunches,
         Running::Unidentified => {

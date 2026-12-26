@@ -1733,7 +1733,7 @@ fn chosen(home: &Home, args: &LandArgs, most: usize) -> Result<Vec<TaskMeta>> {
 
 /// The lock one landing (or fold) of `project` holds to its end: two at once
 /// would check the same worktrees and race for the same branch.
-fn landing_lock(home: &Home, project: &str) -> Result<fs::File> {
+fn landing_lock(home: &Home, project: &str) -> Result<kitchn_core::FileLock> {
     let dir = home.root().join("land");
     kitchn_core::private::create_dir_all(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
@@ -1745,7 +1745,7 @@ fn landing_lock(home: &Home, project: &str) -> Result<fs::File> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(kitchn_core::FileLock::of(file)),
         Err(fs::TryLockError::WouldBlock) => {
             bail!("another kitchn land or fold of {project} is running: try again once it is over")
         }
@@ -1934,6 +1934,20 @@ pub mod tests {
     use kitchn_core::{Agent, Role};
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_landing_that_ended_leaves_no_lock_to_a_child_that_shares_its_file() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let landing = landing_lock(&home, "app").unwrap_or_else(|e| unreachable!("{e:#}"));
+        let child = crate::test_fd::share(&home.root().join("land/app.lock"));
+        let busy = landing_lock(&home, "app").map_or_else(|e| format!("{e:#}"), |_| String::new());
+        assert!(busy.starts_with("another kitchn land or fold of app is running"));
+        drop(landing);
+        assert!(landing_lock(&home, "app").is_ok());
+        drop(child);
+    }
 
     #[test]
     fn a_checkout_waits_for_another_git_to_finish_its_worktree() {

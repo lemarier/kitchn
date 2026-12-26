@@ -464,6 +464,21 @@ fn keeping_again_replaces_the_seed() {
     assert!(leftovers(parent).is_empty(), "the old seed is gone");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_kept_seed_is_free_again_while_a_child_shares_the_locks_of_its_making() {
+    let fx = fixture();
+    let near = fx.source("near", 5, true);
+    let slot = fx.home.root().join("warm/shop/shop");
+    let child = std::cell::RefCell::new(None);
+    ok(keep(&fx.home, &near, |from, to| {
+        *child.borrow_mut() = Some(crate::test_fd::share(&slot.with_extension("lock")));
+        copy_tree(from, to)
+    }));
+    assert!(child.borrow().is_some(), "shared while it was kept");
+    assert_eq!(ok(keep(&fx.home, &near, copy_tree)), slot);
+}
+
 #[test]
 fn a_refused_source_leaves_no_mtime_for_the_next() {
     let fx = fixture();

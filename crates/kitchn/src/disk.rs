@@ -657,11 +657,11 @@ pub fn tend_in(
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    match pass_lock.try_lock() {
-        Ok(()) => {}
+    let _pass = match pass_lock.try_lock() {
+        Ok(()) => kitchn_core::FileLock::of(pass_lock),
         Err(fs::TryLockError::WouldBlock) => return Ok(Vec::new()),
         Err(fs::TryLockError::Error(e)) => bail!("locking {}: {e}", lock_path.display()),
-    }
+    };
     let mut passes = Passes::load(home);
     let disk = outside.disk(home);
     let pressure = Pressure::of(disk, &cfg);

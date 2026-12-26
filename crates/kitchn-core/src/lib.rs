@@ -10,6 +10,7 @@ mod brief;
 pub mod child;
 mod config;
 mod error;
+mod file_lock;
 mod home;
 mod identity;
 mod lines;
@@ -47,6 +48,7 @@ pub use config::{
     UsdBudget, WorkersGh, valid_login, valid_model,
 };
 pub use error::{Error, Result};
+pub use file_lock::FileLock;
 pub use home::{Home, HouseLock};
 pub use identity::{CommitIdentity, SignFormat, Signing};
 pub use lines::{Lines, read as read_lines};
@@ -77,8 +79,8 @@ pub use runs::{
 pub use self_check::{SELF_CHECK_FIELD, self_check_labels, self_check_missing};
 pub use state::{
     COOK_REPORT, Cause, INTERRUPTED, Mark, ORDER_AT, Observation, PAUSED, PLAN_DIR,
-    RESUME_GRACE_SECS, RESUMED_AT, Staged, TaskState, collect, cook_report, modified_secs,
-    new_work_at, observe, observe_why, output_path, stage, state_of, state_why,
+    RESUME_GRACE_SECS, RESUMED_AT, Staged, TaskState, collect, cook_report, modified_nanos,
+    modified_secs, new_work_at, observe, observe_why, output_path, stage, state_of, state_why,
 };
 pub use task::{
     AWAITING_START, Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, START, TaskId, TaskMeta,

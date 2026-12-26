@@ -222,6 +222,57 @@ fn work_that_goes_to_a_pull_request_is_never_sent_to_land() {
 }
 
 #[test]
+fn a_blocked_cook_is_told_once_as_blocked_and_ready_only_once_done() {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "blocked"},
+        {"stop": "I cannot go on."},
+        {"status": "idle"},
+        {"await": "unblocked"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let said = "blocked, its report says: sous-chef told";
+    assert_eq!(results(&k, &id, 1), [said]);
+    let head = k.git(&wt, &["rev-parse", "HEAD"]);
+    wait_for("the cook to show idle", || {
+        (state(&k, &id) == "done").then_some(())
+    });
+    // The watcher asks too: not said again.
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(results(&k, &id, 2)[1], format!("{said} before"));
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = k.pane(&block).map_or_default(|p| p.input());
+    let lines: Vec<&str> = input
+        .lines()
+        .filter(|l| l.contains(&format!("{id} is blocked, its report says:")))
+        .collect();
+    assert_eq!(lines.len(), 1, "{input}");
+    let report = wt.join(".kr-report.md");
+    assert!(lines[0].contains(&report.display().to_string()), "{input}");
+    assert!(!input.contains(&format!("{id} is ready ")), "{input}");
+    assert!(k.task(&id)["ready_head"].is_null());
+    let status = k.kitchn(&["status"]).ok("kitchn status").stdout;
+    let row = status.lines().find(|l| l.contains(&id)).unwrap_or_default();
+    assert!(
+        row.contains("blocked") && !status.contains("ready to land"),
+        "{status}"
+    );
+
+    // Unblocked, at the same head: ready as usual.
+    signal(&k, "unblocked");
+    let short: String = head.chars().take(8).collect();
+    assert_eq!(
+        results(&k, &id, 3)[2],
+        format!("ready to land at {short}: sous-chef told")
+    );
+    assert_eq!(told(&k, &id, &head), 1);
+}
+
+#[test]
 fn a_closed_sous_chef_hears_once_when_it_is_back() {
     let k = signing_kitchen();
     k.agents(&json!([{"when": TASK, "do": [

@@ -18,6 +18,7 @@ mod pane_server;
 pub mod private;
 mod question;
 mod redact;
+mod report;
 mod rex;
 mod runs;
 mod self_check;
@@ -63,6 +64,7 @@ pub use question::{
     record as record_question, record_held as record_question_held,
 };
 pub use redact::{REDACTED, redact};
+pub use report::{Report, ReportOutcome, outcome_line, outcome_said};
 pub use rex::{
     AgentProcess, Launch, Pane, PaneExit, PaneProcess, PaneProcessInfo, Place, ProgramStatus,
     Recorded, Rex, RexCli, SplitDirection, Standing, StatusRecord,
@@ -75,8 +77,8 @@ pub use runs::{
 pub use self_check::{SELF_CHECK_FIELD, self_check_labels, self_check_missing};
 pub use state::{
     COOK_REPORT, Cause, INTERRUPTED, Mark, ORDER_AT, Observation, PAUSED, PLAN_DIR,
-    RESUME_GRACE_SECS, RESUMED_AT, Staged, TaskState, collect, modified_secs, new_work_at, observe,
-    observe_why, output_path, stage, state_of, state_why,
+    RESUME_GRACE_SECS, RESUMED_AT, Staged, TaskState, collect, cook_report, modified_secs,
+    new_work_at, observe, observe_why, output_path, stage, state_of, state_why,
 };
 pub use task::{
     AWAITING_START, Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, START, TaskId, TaskMeta,

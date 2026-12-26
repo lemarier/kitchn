@@ -139,6 +139,8 @@ pub enum Waiting {
     Pr,
     /// A job of its own ([`crate::ready::waits`]): it has not finished.
     Job,
+    /// What its report says blocks it ([`crate::ready::blocked`]).
+    Blocked,
     /// Git could not read its branch or its base: what waits is unknown,
     /// so it is never taken for nothing.
     Unreadable,
@@ -177,7 +179,9 @@ pub fn lane(
         TaskState::Blocked(_) | TaskState::Working | TaskState::Starting => Lane::Working,
         TaskState::Done => match (step, waiting) {
             (Some(Stage::Inspecting), _) | (_, Some(Waiting::Job)) => Lane::Working,
-            (Some(Stage::ToInspect | Stage::Revise), _) => Lane::Waiting,
+            (Some(Stage::ToInspect | Stage::Revise), _) | (_, Some(Waiting::Blocked)) => {
+                Lane::Waiting
+            }
             (Some(Stage::Ready), Some(Waiting::Push(_) | Waiting::Pr))
             | (Some(Stage::InReview), Some(Waiting::Push(_)))
             | (_, Some(Waiting::Unreadable)) => Lane::NeedsYou,
@@ -218,7 +222,7 @@ pub fn cook_facts(
         .unwrap_or(0);
     CookFacts {
         step: step_of(record_settles(cook), state, &inspection, round, cook.pr),
-        waiting: waiting_of(cook, state),
+        waiting: waiting_of(home, cook, state),
         inspection,
     }
 }
@@ -263,12 +267,15 @@ pub fn of_task(
 /// locally. A cook with no worktree or branch has nothing to read; one whose
 /// branch git cannot read is [`Waiting::Unreadable`], unless its repository
 /// only lacks a remote to count against.
-fn waiting_of(m: &TaskMeta, state: &TaskState) -> Option<Waiting> {
+fn waiting_of(home: &Home, m: &TaskMeta, state: &TaskState) -> Option<Waiting> {
     if m.role != Role::Cook || *state != TaskState::Done || record_settles(m) {
         return None;
     }
     if crate::ready::waits(m).is_some() {
         return Some(Waiting::Job);
+    }
+    if crate::ready::blocked(home, m) {
+        return Some(Waiting::Blocked);
     }
     let nothing_to_read = m.worktree.is_none() || m.branch.is_none();
     let unpushed = match crate::push::preview(m, String::new()) {
@@ -419,6 +426,19 @@ mod tests {
             );
             assert_eq!(done_lane(true, step, Some(Waiting::Job)), Lane::Settled);
         }
+    }
+
+    #[test]
+    fn a_finished_cook_that_is_blocked_waits_for_its_sous_chef_until_settled() {
+        for step in [Stage::ToInspect, Stage::Ready, Stage::InReview] {
+            let blocked = Some(Waiting::Blocked);
+            assert_eq!(done_lane(false, step, blocked), Lane::Waiting, "{step:?}");
+            assert_eq!(done_lane(true, step, blocked), Lane::Settled);
+        }
+        assert_eq!(
+            done_lane(false, Stage::Inspecting, Some(Waiting::Blocked)),
+            Lane::Working
+        );
     }
 
     #[test]

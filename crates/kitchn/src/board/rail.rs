@@ -1528,7 +1528,8 @@ fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
             Vec::new(),
             room,
         )),
-        None => {}
+        // Its report's line says so.
+        Some(Waiting::Blocked) | None => {}
     }
     let commits = read.map_or_default(|d| d.commits.as_slice());
     for (i, (hash, subject)) in commits.iter().enumerate().take(4) {

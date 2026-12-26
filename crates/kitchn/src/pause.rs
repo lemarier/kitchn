@@ -429,6 +429,8 @@ fn facts(home: &Home, rex: &RexCli, open: &[TaskMeta], meta: &TaskMeta) -> Facts
                     | crate::lane::Waiting::Pr
                     // Its push comes after the job.
                     | crate::lane::Waiting::Job
+                    // And after what blocks it.
+                    | crate::lane::Waiting::Blocked
             )
         ),
         session: crate::hook::recorded_session(home, &meta.id),

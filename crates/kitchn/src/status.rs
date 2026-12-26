@@ -356,9 +356,10 @@ fn read_rows(home: &Home, rex: &RexCli, tasks: &[TaskMeta], open: &[TaskMeta]) -
                 .map(|a| a.at)
                 .or_else(|| meta.created_at.clone());
             Ok(Row {
+                blocked: lane == Lane::Waiting && crate::ready::blocked(home, meta),
                 output: output_path(home, meta),
                 meta: meta.clone(),
-                ready: lane.still_ready(crate::ready::shown(meta, &state)),
+                ready: lane.still_ready(crate::ready::shown(home, meta, &state)),
                 state,
                 heard,
                 lane,
@@ -442,6 +443,8 @@ struct Row {
     lane: Lane,
     /// What a finished cook's branch was found ready for.
     ready: Option<crate::ready::ReadyFor>,
+    /// Whether it waits, finished, on what its report says blocks it.
+    blocked: bool,
     /// Where a planner whose turn ended stands.
     stand: Option<Stand>,
 }
@@ -473,8 +476,8 @@ fn count(lane: Lane, n: usize) -> String {
 }
 
 /// Where a task stands: what a planner waits for, the job of its own it
-/// waits for, what its finished branch is ready for, its pull request in
-/// review, else its state.
+/// waits for, that its report says it is blocked, what its finished branch
+/// is ready for, its pull request in review, else its state.
 fn stands(r: &Row) -> String {
     if let Some(stand) = &r.stand {
         return stand.to_string();
@@ -489,6 +492,9 @@ fn stands(r: &Row) -> String {
         .flatten();
     if let Some(pending) = waits {
         return pending.to_string();
+    }
+    if r.blocked {
+        return "blocked".into();
     }
     match r.ready {
         Some(ready) => ready.to_string(),
@@ -932,6 +938,7 @@ mod tests {
             state,
             heard: Some(heard.into()),
             ready: None,
+            blocked: false,
             stand: None,
         }
     }
@@ -1044,6 +1051,15 @@ mod tests {
             );
         }
         assert!(!text.contains("working"), "{text}");
+        let mut blocked = row("shop-i8", Some(8), TaskState::Done, NOW);
+        blocked.lane = Lane::Waiting;
+        blocked.blocked = true;
+        let text = render(&look, &[blocked], &[], List::default());
+        assert!(
+            text.lines()
+                .any(|l| l.contains("shop-i8") && l.contains("blocked")),
+            "{text}"
+        );
         // Its own job runs: it is at work, and says on what.
         let mut held = row("shop-i7", Some(7), TaskState::Done, NOW);
         held.lane = Lane::Working;

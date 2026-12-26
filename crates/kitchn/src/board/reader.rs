@@ -72,7 +72,7 @@ pub(super) struct Look {
     pub(super) facts: Option<CookFacts>,
     /// What a finished cook's branch is ready for ([`crate::ready`]).
     pub(super) ready: Option<crate::ready::ReadyFor>,
-    /// Where a planner whose turn ended stands.
+    /// Where it stands by [`crate::planner::stand`], when that says.
     pub(super) stand: Option<crate::planner::Stand>,
     /// Why its state could not be read, when it could not.
     pub(super) error: Option<String>,

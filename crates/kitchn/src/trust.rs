@@ -253,11 +253,11 @@ fn answer(
                 }
             }
             None if entered => return Ok(Came::Accepted),
-            None => match crate::screen::classify(&screen) {
-                Showing::Prompt | Showing::Draft(_) | Showing::Dialog(_) => {
+            None => match crate::screen::read(rex, block, &screen)? {
+                Some(Showing::Prompt | Showing::Draft(_) | Showing::Dialog(_)) | None => {
                     return Ok(Came::NotAsked);
                 }
-                Showing::Unknown => {}
+                Some(Showing::Unknown) => {}
             },
         }
         if Instant::now() >= until {
@@ -619,6 +619,32 @@ mod tests {
             assert_eq!(s.accept(Agent::Claude, START_WAIT), None);
             assert!(s.keys().is_empty(), "{screen}");
         }
+    }
+
+    #[test]
+    fn a_shaded_prompt_ends_the_wait_for_a_question_at_the_first_look() {
+        let s = scene(
+            include_str!("../tests/fixtures/screens/codex-prompt-shaded.txt"),
+            "/work/repo",
+            None,
+            "",
+        );
+        ok(tell(&s.home, &[&s.shop]));
+        let vt = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/screens/codex-prompt-shaded.vt"
+        );
+        let rex = crate::test_rex::script(
+            s.tmp.path(),
+            &format!(
+                "  capture*vt) cat '{vt}'; exit 0 ;;\n  capture*) cat '{}'; exit 0 ;;",
+                s.tmp.path().join("screen").display()
+            ),
+        );
+        let s = Scene { rex, ..s };
+        assert_eq!(s.accept(Agent::Codex, Duration::from_secs(2)), None);
+        let looks = crate::test_rex::calls(s.tmp.path());
+        assert_eq!(looks.matches("capture").count(), 2, "{looks}");
     }
 
     #[test]

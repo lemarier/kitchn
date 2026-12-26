@@ -2,7 +2,8 @@
 //! as its plan is open, and ends its turn to wait for its inspection or an
 //! answer: [`stand`] tells that from work, by its hooks' records and what it
 //! runs. The lanes of `kitchn status` and the board, and the seats admission
-//! counts, all come from it.
+//! counts, all come from it. A cook waits here for one thing only: the
+//! answer to its question, given and not typed into its tab yet.
 
 use std::fmt;
 
@@ -10,9 +11,11 @@ use anyhow::{Context, Result};
 use kitchn_core::{Home, ORDER_AT, RESUMED_AT, Rex, Role, TaskId, TaskMeta, TaskState};
 
 use crate::lane::Lane;
+use crate::message::Waits;
 use crate::procs::Proc;
 
-/// Where a planner whose turn ended stands.
+/// Where a planner whose turn ended stands, or a cook that has not got the
+/// answer it asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stand {
     /// Something of its own still runs.
@@ -21,13 +24,15 @@ pub enum Stand {
     Waiting(On),
 }
 
-/// What a planner waits for.
+/// What a planner, or a cook, waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum On {
     /// The inspection of its plan.
     Inspection(TaskId),
     /// The answer to its question of this number.
     Answer(u32),
+    /// The answer to its question, given and not typed yet, and why not.
+    Delivery(Waits),
     /// Nothing kitchn knows of: it goes on when it is told to.
     Order,
 }
@@ -37,6 +42,7 @@ impl fmt::Display for On {
         match self {
             Self::Inspection(id) => write!(f, "its inspection {id}"),
             Self::Answer(n) => write!(f, "the answer to its Q{n}"),
+            Self::Delivery(waits) => write!(f, "its answer, not typed yet: {waits}"),
             Self::Order => f.write_str("its next order"),
         }
     }
@@ -46,7 +52,10 @@ impl fmt::Display for Stand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Working => f.write_str("working"),
-            Self::Waiting(on) => write!(f, "waiting for {on}"),
+            Self::Waiting(On::Delivery(waits)) => f.write_str(&crate::ask::waiting_line(*waits)),
+            Self::Waiting(on @ (On::Inspection(_) | On::Answer(_) | On::Order)) => {
+                write!(f, "waiting for {on}")
+            }
         }
     }
 }
@@ -76,6 +85,11 @@ impl Stand {
 /// middle of a turn, settled or set aside, or one whose turn or processes
 /// cannot be read, which may be busy. A planner with a plan and nothing
 /// kitchn knows of to wait for keeps `blocked:owner`: the owner looks at it.
+///
+/// A cook at its prompt whose answer still waits to be typed stands waiting
+/// for it: with its question answered it would read as working. A cook whose
+/// report says it is blocked has finished, and that stands first: the
+/// sous-chef reads the report, whatever waits to be typed.
 pub fn stand(home: &Home, rex: &impl Rex, meta: &TaskMeta, state: &TaskState) -> Option<Stand> {
     stand_with(home, rex, meta, state, &|| {
         crate::procs::own_work_of(home, rex, meta)
@@ -90,6 +104,15 @@ fn stand_with(
     state: &TaskState,
     work: &dyn Fn() -> Result<Vec<Proc>>,
 ) -> Option<Stand> {
+    if meta.role == Role::Cook {
+        return (*state == TaskState::Working
+            && !crate::lane::record_settles(meta)
+            && crate::lane::aside(meta).is_none())
+        .then(|| undelivered(home, meta))
+        .flatten()
+        .filter(|_| at_its_prompt(rex, meta))
+        .map(|waits| Stand::Waiting(On::Delivery(waits)));
+    }
     let open_ended = match state {
         TaskState::Working => true,
         TaskState::Blocked(kind) => kind == "owner" || kind == "question",
@@ -198,8 +221,17 @@ fn research_runs(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<bool> {
     Ok(false)
 }
 
+/// Why an answer given to `meta` is not typed yet, when one is not. A queue
+/// that cannot be read says nothing here: the sweep that types it does.
+fn undelivered(home: &Home, meta: &TaskMeta) -> Option<Waits> {
+    crate::orders::any_answer_waits(home, &meta.id).ok()?
+}
+
 /// What a planner with nothing running waits for.
 fn waits_on(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> On {
+    if let Some(waits) = undelivered(home, meta) {
+        return On::Delivery(waits);
+    }
     if let Some(inspection) = crate::heartbeat::running_inspection(home, rex, meta) {
         return On::Inspection(inspection.id);
     }
@@ -316,6 +348,105 @@ mod tests {
             quiet(&home, &meta, &blocked("owner")),
             Some(Stand::Waiting(On::Answer(1)))
         );
+    }
+
+    /// Queues for `meta` the answer to its Q1, behind an order no prompt was free for.
+    fn queue_answer(home: &Home, meta: &TaskMeta) {
+        write(
+            home,
+            &meta.id,
+            "orders.json",
+            r#"[{"text": "Order: rebase", "weight": "order", "busy": "no-prompt"},
+                {"text": "Answer (Q1): 5000", "weight": "news", "answers": 1}]"#,
+        );
+    }
+
+    #[test]
+    fn a_cook_at_its_prompt_waits_for_an_answer_not_typed_yet() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let mut cook = task(
+            &home,
+            serde_json::json!({
+                "id": "acme-i9", "role": "cook", "repo": "acme/shop", "root": "/r",
+                "agent": "codex", "block": "block:1",
+            }),
+        );
+        let working = TaskState::Working;
+        assert_eq!(quiet(&home, &cook, &working), None, "nothing waits");
+        // An order that waits is no answer it asked for.
+        write(
+            &home,
+            &cook.id,
+            "orders.json",
+            r#"[{"text": "Order: rebase", "weight": "order", "busy": "dialog"}]"#,
+        );
+        assert_eq!(quiet(&home, &cook, &working), None);
+
+        queue_answer(&home, &cook);
+        let seen = quiet(&home, &cook, &working);
+        assert_eq!(
+            seen.as_ref().map(ToString::to_string).as_deref(),
+            Some("waiting to deliver: the pane shows no empty prompt")
+        );
+        assert_eq!(seen.map(|s| s.lane()), Some(Lane::Waiting));
+        // In a turn it works, whatever waits; any other state is its own.
+        let none = || Ok(Vec::new());
+        assert_eq!(
+            stand_with(&home, &Says("working"), &cook, &working, &none),
+            None
+        );
+        for state in [TaskState::Done, TaskState::Failed, blocked("question")] {
+            assert_eq!(quiet(&home, &cook, &state), None, "{state}");
+        }
+        write(&home, &cook.id, "orders.json", "{");
+        assert_eq!(quiet(&home, &cook, &working), None, "unreadable");
+        queue_answer(&home, &cook);
+        cook.done = Some(kitchn_core::MarkedDone {
+            at: "2026-12-25T10:01:00Z".into(),
+            why: "merged".into(),
+        });
+        assert_eq!(quiet(&home, &cook, &working), None);
+    }
+
+    #[test]
+    fn a_blocked_report_stands_before_an_answer_not_typed_yet() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let wt = tmp.path().join("wt");
+        ok(fs::create_dir(&wt));
+        let cook = task(
+            &home,
+            serde_json::json!({
+                "id": "acme-i9", "role": "cook", "repo": "acme/shop", "root": wt,
+                "worktree": wt, "agent": "codex", "block": "block:1",
+            }),
+        );
+        queue_answer(&home, &cook);
+        let seen = || {
+            let state = ok(kitchn_core::state_of(&home, &cook, &Says("idle")));
+            let stand = quiet(&home, &cook, &state);
+            let lane =
+                crate::lane::of_task(&home, &Says("idle"), &[], &cook, &state, stand.as_ref());
+            (state, stand.is_some(), lane)
+        };
+        assert_eq!(seen(), (TaskState::Working, true, Lane::Waiting));
+        ok(fs::write(
+            wt.join(kitchn_core::COOK_REPORT),
+            "Outcome: blocked\n",
+        ));
+        assert!(crate::ready::blocked(&home, &cook));
+        assert_eq!(seen(), (TaskState::Done, false, Lane::Waiting));
+    }
+
+    #[test]
+    fn a_planner_waits_for_its_answer_to_be_typed_before_anything_else() {
+        let (_t, home, meta) = planner();
+        queue_answer(&home, &meta);
+        assert!(matches!(
+            quiet(&home, &meta, &TaskState::Working),
+            Some(Stand::Waiting(On::Delivery(_)))
+        ));
     }
 
     #[test]

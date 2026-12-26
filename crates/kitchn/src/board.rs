@@ -128,7 +128,7 @@ pub(crate) struct TaskRow {
     waiting: Option<Waiting>,
     /// What a finished cook's branch was found ready for.
     ready: Option<crate::ready::ReadyFor>,
-    /// Where a planner whose turn ended stands.
+    /// Where it stands by [`crate::planner::stand`], when that says.
     stand: Option<crate::planner::Stand>,
     /// Its record settles it: marked done, its pane closed, or released.
     settled: bool,
@@ -705,7 +705,8 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
         .filter(|_| row.aside.is_none() && !row.settled);
     row.ready = look::place(&row).lane.still_ready(look.ready);
     let (stage, stage_color) = match (&look.facts, &row.stand) {
-        (Some(f), _) => {
+        (_, Some(stand)) => (stand.to_string(), look::stand_mark(stand).1),
+        (Some(f), None) => {
             let round = m
                 .extra_str("fix_round")
                 .and_then(|r| r.parse().ok())
@@ -722,7 +723,6 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
                 (None, None) => (f.step.label(round, m.pr), f.step.color()),
             }
         }
-        (None, Some(stand)) => (stand.to_string(), look::stand_mark(stand).1),
         (None, None) => (
             look.state.to_string(),
             state_style(&look.state).fg.unwrap_or(crate::palette::TEXT),
@@ -6459,6 +6459,30 @@ mod tests {
             why: "merged".into(),
         });
         assert_eq!(shown(&done, stand).0, Lane::Settled);
+    }
+
+    #[test]
+    fn a_cook_whose_answer_is_not_typed_yet_is_not_shown_cooking() {
+        use crate::planner::{On, Stand};
+        let mut look = look_of(TaskState::Working, "2026-12-25T10:00:00Z");
+        look.facts = Some(crate::lane::CookFacts {
+            inspection: String::new(),
+            step: crate::board_detail::Stage::Cooking,
+            waiting: None,
+        });
+        let shown = |look: &reader::Look| {
+            let r = with_look(&task("/r/p"), row("p-i1", TaskState::Working, true), look);
+            let place = look::place(&r);
+            (place.lane, place.why, r.stage)
+        };
+        assert_eq!(
+            shown(&look),
+            (Lane::Working, "cooking".into(), "cooking".into())
+        );
+        let busy = crate::message::Waits::Busy(crate::screen::Busy::NoPrompt);
+        look.stand = Some(Stand::Waiting(On::Delivery(busy)));
+        let waits = "waiting to deliver: the pane shows no empty prompt";
+        assert_eq!(shown(&look), (Lane::Waiting, waits.into(), waits.into()));
     }
 
     #[test]

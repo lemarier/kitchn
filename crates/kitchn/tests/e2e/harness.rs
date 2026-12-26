@@ -1357,7 +1357,13 @@ impl Kitchen {
     /// `kitchn cook "<task>"`: the new task's id, its pane and worktree,
     /// once what the cook started in the background has ended.
     pub fn cook(&self, task: &str) -> (String, String, PathBuf) {
-        let run = self.kitchn(&["cook", task]).ok("kitchn cook");
+        self.cook_with(&[], task)
+    }
+
+    /// [`Kitchen::cook`] with more `options`, such as another agent.
+    pub fn cook_with(&self, options: &[&str], task: &str) -> (String, String, PathBuf) {
+        let args = [&["cook"], options, &[task]].concat();
+        let run = self.kitchn(&args).ok("kitchn cook");
         let line = run
             .stdout
             .lines()

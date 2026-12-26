@@ -18,7 +18,8 @@ pub enum Lane {
     Working,
     /// Finished, and nobody works on it: its next step (landing, its pull
     /// request, an inspection, a fix round) is its sous-chef's to start. Or
-    /// a planner that waits ([`crate::planner`]).
+    /// a planner that waits, or a cook whose answer is not typed yet
+    /// ([`crate::planner`]).
     Waiting,
     /// Ended, or with people outside kitchn (a pull request in review).
     Settled,
@@ -103,7 +104,8 @@ pub fn aside(meta: &TaskMeta) -> Option<Aside> {
 
 /// The lane of a task the record may set aside: parked whatever its
 /// state; a failure superseded or closed, or a held pane closed, settled;
-/// a planner whose turn ended where it `stand`s; else [`lane`].
+/// a planner whose turn ended, or a cook whose answer is not typed yet,
+/// where it `stand`s; else [`lane`].
 #[must_use]
 pub fn placed(
     aside: Option<Aside>,
@@ -113,7 +115,7 @@ pub fn placed(
     waiting: Option<Waiting>,
     stand: Option<&Stand>,
 ) -> Lane {
-    // Read only for a planner nothing sets aside or settles.
+    // Read only for a task nothing sets aside or settles.
     if let Some(stand) = stand {
         return stand.lane();
     }
@@ -245,7 +247,7 @@ pub fn step_of(
 }
 
 /// The lane of `meta` in `state`, reading a cook's inspections and branch
-/// only when its lane depends on them; `stand` is a planner's.
+/// only when its lane depends on them; `stand` is [`crate::planner::stand`]'s.
 pub fn of_task(
     home: &Home,
     rex: &impl Rex,

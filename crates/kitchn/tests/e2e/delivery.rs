@@ -121,6 +121,78 @@ fn an_order_and_an_answer_told_into_a_dialog_wait_until_it_closes() {
     );
 }
 
+/// A cook's step that asks its sous-chef how many cents.
+fn asks_cents() -> Value {
+    json!({"kitchn": ["ask", "How many cents?", "--option", "5000", "--option", "7500",
+                      "--recommend", "1", "--action", "decision"]})
+}
+
+#[test]
+fn an_answer_and_an_order_reach_a_cook_whose_prompt_is_shaded() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "shaded": true, "do": [asks_cents()]}]));
+    let (id, block, _) = k.cook_with(&["--agent", "codex"], TASK);
+    // Idle is reported last, once Q1 was asked and the prompt drawn again
+    // under it: before that, an answer would come too early.
+    wait_for("the cook to wait for its answer at its prompt", || {
+        let asked = k.questions(&id).len() == 1;
+        let status = k.kitchn(&["status", &id]).ok("kitchn status").stdout;
+        (asked && status.contains("blocked:question")).then_some(())
+    });
+    shows(&k, &block, "48;2;65;69;76");
+
+    let answered = k
+        .kitchn_as("shop-sous", &["answer", &id, "5000"])
+        .ok("kitchn answer");
+    assert!(
+        !answered.stdout.contains("waiting to deliver"),
+        "{}",
+        answered.stdout
+    );
+    assert_eq!(typed(&k, &block), "Answer from the sous-chef (Q1): 5000\n");
+    let told = k.kitchn(&["tell", &id, "rebase it"]).ok("kitchn tell");
+    assert_eq!(told.stdout, format!("told {id}\n"));
+}
+
+#[test]
+fn a_cook_whose_answer_is_not_typed_yet_is_not_said_working() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "do": [
+        asks_cents(),
+        {"status": "idle"},
+        {"screen": CARD},
+        {"await": "card-closed"}
+    ]}]));
+    let (id, block, _) = k.cook(TASK);
+    shows(&k, &block, "What's new in Claude Code");
+    k.kitchn_as("shop-sous", &["answer", &id, "5000"])
+        .ok("kitchn answer");
+
+    let status = || k.kitchn(&["status"]).ok("kitchn status").stdout;
+    let waits = status();
+    assert!(
+        waits.contains("WAITING\n") && !waits.contains("WORKING\n"),
+        "{waits}"
+    );
+    assert!(
+        waits.contains("waiting to deliver: the pane shows a dialog"),
+        "{waits}"
+    );
+
+    k.let_go("card-closed");
+    wait_for("the answer typed once the card closed", || {
+        sweep(&k);
+        typed(&k, &block).contains("(Q1): 5000\n").then_some(())
+    });
+    let works = status();
+    assert!(
+        works.contains("WORKING\n") && !works.contains("waiting to deliver"),
+        "{works}"
+    );
+}
+
 #[test]
 fn settling_waits_for_a_flush_that_names_the_kitchen_in_its_environment_only() {
     let k = Kitchen::new();

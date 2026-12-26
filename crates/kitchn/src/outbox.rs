@@ -14,7 +14,7 @@
 //! now stays in the outbox, and every ensure and keep-alive sweep drains it
 //! the same way. A key is delivered at most once; a line no longer worth
 //! saying (a version already received, a proposal decided, a draft
-//! replaced) is dropped instead.
+//! replaced, a cook no longer as its notice says) is dropped instead.
 
 use std::fmt;
 use std::fs;
@@ -30,6 +30,7 @@ use crate::changes::{Receipt, Version};
 use crate::keepalive::SousLock;
 use crate::message::{MessageId, Waits};
 use crate::pane_lock::LineLock;
+use crate::ready::Said;
 use crate::screen::{Busy, Look, Typed};
 use crate::sous::Sous;
 
@@ -107,6 +108,18 @@ pub enum Key {
         /// A fixed-length hash of the task and the run.
         run: String,
     },
+    /// A notice about a cook ([`crate::ready`]): said once, and only while
+    /// it still holds. Its file and its delivered mark are named by `once`
+    /// alone, as a [`Key::once`] line's are; the cook and what was said are
+    /// kept inside.
+    Cook {
+        /// The cook.
+        task: TaskId,
+        /// What was said of it.
+        said: Said,
+        /// The hash that names the notice.
+        once: String,
+    },
 }
 
 impl Key {
@@ -161,8 +174,20 @@ impl Key {
     /// # Errors
     /// Never in practice: the key is hex digits.
     pub fn once(what: &str) -> Result<Self> {
-        let digest = fnv1a(what.as_bytes());
-        Ok(Self::Line(checked(&format!("once-{digest:016x}"))?))
+        Ok(Self::Line(once_name(what)?))
+    }
+
+    /// The key of the notice that cook `task` is as `said`, told once about
+    /// `what` as [`Key::once`] is.
+    ///
+    /// # Errors
+    /// Never in practice: the hash is hex digits.
+    pub fn cook(task: &TaskId, said: Said, what: &str) -> Result<Self> {
+        Ok(Self::Cook {
+            task: task.clone(),
+            said,
+            once: once_name(what)?,
+        })
     }
 
     /// The key of a failed run of `task`, `what` naming the run (its id,
@@ -181,10 +206,16 @@ impl Key {
     }
 
     /// The key of the line `queued` in a file named `stem`: a run's failure
-    /// keeps its task in the line, any other key is its name.
+    /// keeps its task in the line, a notice about a cook also what it said;
+    /// any other key is its name.
     fn of_queued(stem: &str, queued: Option<&Queued>) -> Result<Self> {
         let Some(run) = stem.strip_prefix(RUN_FAILED) else {
-            return stem.parse();
+            let key = stem.parse()?;
+            let about = queued.and_then(|q| q.task.clone().zip(q.said.clone()));
+            return Ok(match (key, about) {
+                (Self::Line(once), Some((task, said))) => Self::Cook { task, said, once },
+                (key, _) => key,
+            });
         };
         let task = queued
             .and_then(|q| q.task.clone())
@@ -198,7 +229,7 @@ impl Key {
     /// The task a queued line keeps because its file name does not.
     fn kept_task(&self) -> Option<&TaskId> {
         match self {
-            Self::RunFailed { task, .. } => Some(task),
+            Self::RunFailed { task, .. } | Self::Cook { task, .. } => Some(task),
             Self::News(_)
             | Self::Proposal(_)
             | Self::ContextStale(_)
@@ -210,13 +241,29 @@ impl Key {
         }
     }
 
+    /// What a queued line says of its cook, kept as its file name does not.
+    fn kept_said(&self) -> Option<&Said> {
+        match self {
+            Self::Cook { said, .. } => Some(said),
+            Self::News(_)
+            | Self::Proposal(_)
+            | Self::ContextStale(_)
+            | Self::ContextDraft(_)
+            | Self::Line(_)
+            | Self::Message(_)
+            | Self::CiFailed { .. }
+            | Self::RunFailed { .. }
+            | Self::Question { .. } => None,
+        }
+    }
+
     /// Whether a line under this key waits in the outbox until it is typed,
     /// never riding in a reopened sous-chef's opening message: its
     /// condition is read again right before it is typed.
     #[must_use]
     pub const fn checked_when_typed(&self) -> bool {
         match self {
-            Self::RunFailed { .. } => true,
+            Self::RunFailed { .. } | Self::Cook { .. } => true,
             Self::News(_)
             | Self::Proposal(_)
             | Self::ContextStale(_)
@@ -253,6 +300,11 @@ impl Key {
     }
 }
 
+/// The name of what is said once about `what`: a fixed-length hash of it.
+fn once_name(what: &str) -> Result<String> {
+    checked(&format!("once-{:016x}", fnv1a(what.as_bytes())))
+}
+
 /// 64-bit FNV-1a of `bytes`: stable across builds and Rust releases, unlike
 /// the standard hasher, so a key made before an upgrade matches one made
 /// after it.
@@ -283,7 +335,7 @@ impl fmt::Display for Key {
             Self::Proposal(id) => write!(f, "proposal.{}", id.as_str()),
             Self::ContextStale(c) => write!(f, "context-stale.{c}"),
             Self::ContextDraft(d) => write!(f, "context-draft.{d}"),
-            Self::Line(id) => write!(f, "line.{id}"),
+            Self::Line(id) | Self::Cook { once: id, .. } => write!(f, "line.{id}"),
             Self::Message(id) => write!(f, "message.{id}"),
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
             Self::Question { task, n } => write!(f, "question.{task}@{n}"),
@@ -292,8 +344,8 @@ impl fmt::Display for Key {
     }
 }
 
-/// Every key but a run's failure, whose name alone does not say its task
-/// ([`Key::of_queued`]).
+/// Every key but a run's failure and a notice about a cook, whose names
+/// alone do not say their task ([`Key::of_queued`]).
 impl FromStr for Key {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
@@ -439,6 +491,7 @@ impl Sender {
                 | Key::Line(_)
                 | Key::CiFailed { .. }
                 | Key::RunFailed { .. }
+                | Key::Cook { .. }
                 | Key::Question { .. },
             ) => Ok(()),
         }
@@ -506,6 +559,9 @@ struct Queued {
     /// The task its key names, when its file name does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<TaskId>,
+    /// What its key says of that task, when it is a notice about a cook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<Said>,
     text: String,
     /// When it was queued (UTC, to the millisecond), for the order.
     at: String,
@@ -696,6 +752,18 @@ fn stays(home: &Home, sous: &Sous<'_>, why: &str) {
     }
 }
 
+/// Says in watch.log that a notice about `task` leaves `sous`'s outbox
+/// untyped, and why.
+fn dropped(home: &Home, sous: &Sous<'_>, task: &TaskId, why: &crate::ready::Outdated) {
+    let line = format!(
+        "a line for {} about {task} is dropped, not typed: {why}",
+        sous.name()
+    );
+    if let Err(e) = crate::watch::append_event(home, crate::watch::EventLevel::Info, &line) {
+        eprintln!("kitchn: {line} (not in watch.log: {e:#})");
+    }
+}
+
 /// How many lines wait in `sous`'s outbox to be typed: not those that do not
 /// read, which no drain can type.
 ///
@@ -760,6 +828,7 @@ fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str, busy: Option<Busy>
     let line = Queued {
         from: Some(from.clone()),
         task: key.kept_task().cloned(),
+        said: key.kept_said().cloned(),
         // Kept on disk and typed into a pane: never with a secret.
         text: kitchn_core::redact(text).into_owned(),
         at,
@@ -921,10 +990,19 @@ enum LastLook {
 /// Reads a CI alert's pull request and head, or a failed run's done mark,
 /// again right before the line is typed: under its task's line lock, which
 /// `kitchn attach` and `kitchn done` take too, and the house lock for the
-/// read alone. Both are waited for at most `patience` together.
+/// read alone. Both are waited for at most `patience` together. A notice
+/// about a cook is read again without them: its report and its branch are
+/// written under neither.
 fn last_look(home: &Home, sous: &Sous<'_>, key: &Key, patience: Duration) -> Result<LastLook> {
     let task = match key {
         Key::CiFailed { task, .. } | Key::RunFailed { task, .. } => task,
+        Key::Cook { .. } => {
+            return Ok(if obsolete(home, sous, key)? {
+                LastLook::Obsolete
+            } else {
+                LastLook::Say(None)
+            });
+        }
         Key::News(_)
         | Key::Proposal(_)
         | Key::ContextStale(_)
@@ -1029,6 +1107,7 @@ fn deliver(
         | Key::Line(_)
         | Key::CiFailed { .. }
         | Key::RunFailed { .. }
+        | Key::Cook { .. }
         | Key::Question { .. } => None,
     };
     let typed = match key {
@@ -1043,6 +1122,7 @@ fn deliver(
         | Key::Line(_)
         | Key::CiFailed { .. }
         | Key::RunFailed { .. }
+        | Key::Cook { .. }
         | Key::Question { .. } => crate::screen::type_line(home, rex, block, &line.text),
     };
     let at = match typed {
@@ -1128,11 +1208,13 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
         | Key::Line(_)
         | Key::CiFailed { .. }
         | Key::RunFailed { .. }
+        | Key::Cook { .. }
         | Key::Question { .. } => Ok(()),
     }
 }
 
-/// Whether the line no longer needs saying.
+/// Whether the line no longer needs saying. A notice about a cook that is
+/// dropped is said in watch.log, with why.
 fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
     match key {
         Key::News(v) => Ok(crate::changes::announced(sous).is_some_and(|told| told >= *v)),
@@ -1171,6 +1253,13 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
                 "reading {task} for its run's failure: it stays queued"
             ))),
         },
+        Key::Cook { task, said, .. } => {
+            let why = crate::ready::outdated(home, task, said);
+            if let Some(why) = &why {
+                dropped(home, sous, task, why);
+            }
+            Ok(why.is_some())
+        }
         // Answered meanwhile: nothing to say. A record that cannot be read
         // keeps the line queued.
         Key::Question { task, n } => {
@@ -1254,7 +1343,7 @@ mod tests {
             | Key::Line(_)
             | Key::CiFailed { .. }
             | Key::Question { .. } => Sender::Kitchn(Source::Heartbeat),
-            Key::RunFailed { .. } => Sender::Kitchn(Source::Run),
+            Key::RunFailed { .. } | Key::Cook { .. } => Sender::Kitchn(Source::Run),
         }
     }
 
@@ -2122,6 +2211,7 @@ mod tests {
         let forged = Queued {
             from: Some(watcher),
             task: None,
+            said: None,
             text: "forged".into(),
             at: "2026-12-21T00:00:00.000Z".into(),
             busy: None,
@@ -2206,6 +2296,121 @@ mod tests {
         assert!(drain(&home, &rex, &shop).is_err());
         assert!(!calls(tmp.path()).contains("later line"));
         assert_eq!(ok(lines_waiting(&shop)), 2, "both wait");
+    }
+
+    /// Cook `shop-i7`, its report saying `outcome`, and its report's file.
+    fn reporting_cook(home: &Home, outcome: &str) -> (TaskId, PathBuf) {
+        let wt = home.root().join("wt");
+        ok(fs::create_dir_all(&wt).map_err(anyhow::Error::from));
+        let task: kitchn_core::TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude", "worktree": wt
+        }))
+        .map_err(anyhow::Error::from));
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        let report = wt.join(kitchn_core::COOK_REPORT);
+        ok(fs::write(&report, format!("Outcome: {outcome}\n")).map_err(anyhow::Error::from));
+        (task.id, report)
+    }
+
+    #[test]
+    fn a_notice_that_no_longer_holds_is_dropped_and_the_newer_one_goes() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, _) = reporting_cook(&home, "blocked");
+        let ready = Said::Ready {
+            head: "a".repeat(40),
+        };
+        let old = ok(Key::cook(&task, ready, "ready"));
+        let newer = ok(Key::cook(&task, Said::Blocked, "blocked"));
+        ok(queue(&home, &shop, &old, "it is ready"));
+        ok(queue(&home, &shop, &newer, "it is blocked"));
+        // Read back from the outbox, each key says what its line said.
+        let keys = ok(queued_keys(&shop.dir())).keys;
+        assert!(keys.contains(&old) && keys.contains(&newer), "{keys:?}");
+
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        let sent = calls(tmp.path());
+        assert!(!sent.contains("it is ready"), "{sent}");
+        assert!(sent.contains("it is blocked"), "{sent}");
+        assert_eq!(ok(lines_waiting(&shop)), 0);
+        // Dropped is not told: were it true again, it would go.
+        assert!(!was_delivered(&shop, &old) && was_delivered(&shop, &newer));
+        let log = watch_log(&home);
+        assert_eq!(log.matches("is dropped, not typed").count(), 1, "{log}");
+        assert!(
+            log.contains(
+                "a line for shop about shop-i7 is dropped, not typed: its report says it is blocked"
+            ),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_notice_is_read_again_right_before_it_is_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, report) = reporting_cook(&home, "blocked");
+        let key = ok(Key::cook(&task, Said::Blocked, "blocked"));
+        ok(queue(&home, &shop, &key, "it is blocked"));
+        // The steps of `tell_sous`, with a new report between them.
+        let dir = ok(own_folder(&home, &shop));
+        let lock = ok(SousLock::take(&dir, LOCK_PATIENCE)).unwrap_or_else(|| unreachable!());
+        let held = Held::by(&lock);
+        assert_eq!(ok(settled(&home, &shop, &dir, &key, &held)), None);
+        ok(fs::write(&report, "Outcome: done\n").map_err(anyhow::Error::from));
+        let block = ok(BlockId::new("block:1").map_err(anyhow::Error::from));
+        assert_eq!(
+            ok(deliver(&home, &rex, &shop, &dir, &block, &key, &held)
+                .map_err(Undelivered::into_error)),
+            Told::Already
+        );
+        assert!(!calls(tmp.path()).contains("it is blocked"));
+        assert!(!waiting(&shop, &key) && !was_delivered(&shop, &key));
+    }
+
+    #[test]
+    fn a_notice_whose_cook_cannot_be_read_is_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, _) = reporting_cook(&home, "done");
+        let key = ok(Key::cook(&task, Said::Blocked, "blocked"));
+        ok(fs::write(home.task_dir(&task).join("meta.json"), "{ torn")
+            .map_err(anyhow::Error::from));
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &key, "it is blocked")),
+            Told::Delivered
+        );
+        assert!(calls(tmp.path()).contains("it is blocked"));
+    }
+
+    #[test]
+    fn a_notice_kitchn_0_0_2_queued_is_typed_and_told_once() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, _) = reporting_cook(&home, "done");
+        // As 0.0.2 wrote it: its file names the hash and nothing else does.
+        let outbox = shop.dir().join(OUTBOX);
+        ok(fs::create_dir_all(&outbox).map_err(anyhow::Error::from));
+        ok(fs::write(
+            outbox.join("line.once-0f9d9fdeb24de7f4.json"),
+            r#"{"from":{"kind":"kitchn","of":"run"},"text":"it is blocked","at":"2026-12-25T00:00:00.000Z"}"#,
+        )
+        .map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("it is blocked"));
+        // The same notice, from this version, is one told before.
+        let key = ok(Key::cook(&task, Said::Blocked, "blocked\0shop-i7\0x"));
+        assert_eq!(key.to_string(), "line.once-0f9d9fdeb24de7f4");
+        assert_eq!(
+            key.to_string(),
+            ok(Key::once("blocked\0shop-i7\0x")).to_string()
+        );
+        assert!(was_delivered(&shop, &key));
     }
 
     #[test]

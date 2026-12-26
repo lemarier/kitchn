@@ -11,6 +11,9 @@
 //! A cook whose report says it is blocked is ready for nothing: its
 //! sous-chef is told that instead, once per report ([`blocked_line`]).
 //!
+//! Either notice may wait in the outbox for a closed or busy sous-chef; it
+//! is dropped there once it no longer holds ([`outdated`]).
+//!
 //! A cook whose own job (`kitchn job`) runs has not finished: its record
 //! says which one it waits for ([`waits`]), and the job sweep asks again
 //! once that job has ended ([`look_again`]). The board and
@@ -28,6 +31,7 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -81,6 +85,60 @@ impl fmt::Display for ReadyFor {
         })
     }
 }
+
+/// What a notice said of its cook: kept with the line while it waits, for
+/// [`outdated`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Said {
+    /// Its branch is ready at this head, or is once rebased.
+    Ready {
+        /// Full SHA.
+        head: String,
+    },
+    /// Its report says it is blocked.
+    Blocked,
+}
+
+/// Why a notice no longer holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outdated {
+    /// The task has no record any more.
+    Gone,
+    /// It is marked done.
+    Done,
+    /// It is released.
+    Released,
+    /// Said ready, and its report says it is blocked.
+    Blocked,
+    /// Said blocked, and its report says so no longer.
+    Unblocked,
+    /// Said ready, and its report is a draft: its work goes on.
+    Draft,
+    /// Said ready, and its branch is at this head now.
+    Moved(String),
+}
+
+impl fmt::Display for Outdated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gone => f.write_str("it has no record any more"),
+            Self::Done => f.write_str("it is marked done"),
+            Self::Released => f.write_str("it is released"),
+            Self::Blocked => f.write_str("its report says it is blocked"),
+            Self::Unblocked => f.write_str("its report no longer says it is blocked"),
+            Self::Draft => f.write_str("its report is a draft again"),
+            Self::Moved(head) => {
+                let short: String = head.chars().take(8).collect();
+                write!(f, "its branch is at {short} now")
+            }
+        }
+    }
+}
+
+/// The longest [`outdated`] waits for git: it runs under the sous-chef's
+/// lock, right before a line is typed.
+const HEAD_LIMIT: Duration = Duration::from_secs(5);
 
 /// The most commits a branch ready to land may add: a longer one is never
 /// called ready, since not all of it would be checked.
@@ -516,7 +574,11 @@ fn blocked_line(id: &TaskId, report: &Report) -> String {
 
 /// The key a blocked `report` is told under: once per task and report.
 fn blocked_key(id: &TaskId, report: &Report) -> Result<Key> {
-    Key::once(&format!("blocked\0{id}\0{}", report.text))
+    Key::cook(
+        id,
+        Said::Blocked,
+        &format!("blocked\0{id}\0{}", report.text),
+    )
 }
 
 /// Whether cook `meta`'s report says it is blocked. One that cannot be read
@@ -526,6 +588,46 @@ pub fn blocked(home: &Home, meta: &TaskMeta) -> bool {
     meta.role == Role::Cook
         && kitchn_core::cook_report(home, meta)
             .is_ok_and(|r| r.is_some_and(|r| r.outcome() == Some(ReportOutcome::Blocked)))
+}
+
+/// Why what was `said` of cook `id` no longer holds, from its record, its
+/// report and its branch's head as they are now; `None` while it holds. What
+/// cannot be read decides nothing: a notice too many is better than one
+/// lost. Nor does a tab tidy closed, as the work may still have to go on, or
+/// a target that moved on: `kitchn land` rebases a branch only behind it. It reads two files and, for a ready head, runs one
+/// `git rev-parse`.
+#[must_use]
+pub fn outdated(home: &Home, id: &TaskId, said: &Said) -> Option<Outdated> {
+    let meta = match home.load(id) {
+        Ok(meta) => meta,
+        Err(kitchn_core::Error::NoTask(_)) => return Some(Outdated::Gone),
+        Err(_) => return None,
+    };
+    if meta.done.is_some() {
+        return Some(Outdated::Done);
+    }
+    if !meta.is_open() {
+        return Some(Outdated::Released);
+    }
+    let report = kitchn_core::cook_report(home, &meta).ok().flatten();
+    let outcome = report.as_ref().and_then(kitchn_core::Report::outcome);
+    match said {
+        Said::Blocked => (report.is_some() && outcome != Some(ReportOutcome::Blocked))
+            .then_some(Outdated::Unblocked),
+        Said::Ready { head } => {
+            match outcome {
+                Some(ReportOutcome::Blocked) => return Some(Outdated::Blocked),
+                Some(ReportOutcome::Draft) => return Some(Outdated::Draft),
+                Some(ReportOutcome::Done | ReportOutcome::Partial | ReportOutcome::Other)
+                | None => {}
+            }
+            let wt = meta.worktree.as_deref()?;
+            kitchn_core::child::Scope::new(HEAD_LIMIT)
+                .enter(|| crate::pipeline::branch_head(wt, meta.branch.as_deref()))
+                .filter(|now| now != head)
+                .map(Outdated::Moved)
+        }
+    }
 }
 
 /// The key a ready head is told under: once per task, head and the `pulls`
@@ -553,7 +655,7 @@ pub fn key(
     if let Some(report) = blocked {
         let _ = write!(of, "\0blocked\0{report}");
     }
-    Key::once(&of)
+    Key::cook(task, Said::Ready { head: head.into() }, &of)
 }
 
 /// What the board shows `meta` ready for in `state`: only when finished, not
@@ -639,6 +741,9 @@ pub(crate) enum Notice {
     Already,
     /// In its outbox, typed once it can take it.
     Queued,
+    /// Gone from its outbox, and not seen typed: it no longer held
+    /// ([`outdated`]), as watch.log then says.
+    Dropped,
     /// The sous-chef is off.
     Off,
     /// Nothing to tell: its pull request holds the work.
@@ -651,6 +756,7 @@ impl fmt::Display for Notice {
             Self::Told => "sous-chef told",
             Self::Already => "sous-chef told before",
             Self::Queued => "notice waits in the sous-chef's outbox",
+            Self::Dropped => "notice left the sous-chef's outbox, not seen typed",
             Self::Off => "nobody told: the sous-chef is off",
             Self::Needless => "nobody told",
         })
@@ -700,8 +806,10 @@ pub(crate) fn tell(
     crate::sous::deliver_queued(&meta.root).context("the notice waits in the outbox")?;
     Ok(if crate::outbox::waiting(&sous, key) {
         Notice::Queued
-    } else {
+    } else if crate::outbox::was_delivered(&sous, key) {
         Notice::Told
+    } else {
+        Notice::Dropped
     })
 }
 
@@ -824,7 +932,9 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     let key = match &way {
         Way::Rebase(_) => {
             let after = after.map_or_default(|r| format!("\0blocked\0{r}"));
-            Key::once(&format!("ready-rebase\0{id}\0{}{after}", ready.head))?
+            let head = ready.head.clone();
+            let what = format!("ready-rebase\0{id}\0{head}{after}");
+            Key::cook(id, Said::Ready { head }, &what)?
         }
         Way::Change(Pull::OnClosed { below }) => key(id, &ready.head, &pulls, Some(*below), after)?,
         Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => {
@@ -996,7 +1106,6 @@ pub fn start(home: &Home, id: &TaskId) {
 mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use super::*;
     use crate::test_git::run as git_in;
@@ -1445,6 +1554,76 @@ mod tests {
             blocked_line(&id, &report("Outcome: blocked")),
             "kitchn: acme-1 is blocked, its report says: nothing of it is ready. Read /w/.kr-report.md, then give it its next order (kitchn tell acme-1) or bring it to the owner with kitchn ask."
         );
+    }
+
+    #[test]
+    fn a_notice_holds_only_while_its_cook_is_as_it_said() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook, look) = reporting(tmp.path());
+        let id = &cook.id;
+        let wt = cook.worktree.clone().unwrap_or_default();
+        let head = look("Outcome: done\n")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .head;
+        let ready = Said::Ready { head: head.clone() };
+        let now = |said: &Said| outdated(&home, id, said);
+        assert_eq!(now(&ready), None);
+        assert_eq!(now(&Said::Blocked), Some(Outdated::Unblocked));
+
+        // A tab tidy closed says nothing of the work.
+        let set = |change: &dyn Fn(&mut TaskMeta)| {
+            home.update(id, |m| change(m))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        set(&|m| {
+            m.extra
+                .insert("closed_at".into(), "2026-12-25T10:00:00Z".into());
+        });
+        assert_eq!(now(&ready), None);
+
+        let report = wt.join(kitchn_core::COOK_REPORT);
+        std::fs::write(&report, "Outcome: blocked\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(now(&ready), Some(Outdated::Blocked));
+        assert_eq!(now(&Said::Blocked), None);
+        // At work again, at the same head.
+        std::fs::write(&report, "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(now(&ready), Some(Outdated::Draft));
+        assert_eq!(now(&Said::Blocked), Some(Outdated::Unblocked));
+
+        // No report, or one that does not read, decides nothing.
+        std::fs::remove_file(&report).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((now(&ready), now(&Said::Blocked)), (None, None));
+        let collected = home.task_dir(id).join(Role::Cook.output_file());
+        std::fs::create_dir(&collected).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(kitchn_core::cook_report(&home, &cook).is_err());
+        assert_eq!((now(&ready), now(&Said::Blocked)), (None, None));
+
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "fix: size"]);
+        let next = git_in(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(now(&ready), Some(Outdated::Moved(next)));
+        // A branch git cannot read decides nothing.
+        set(&|m| m.branch = Some("dana/none".into()));
+        assert_eq!(now(&ready), None);
+
+        set(&|m| {
+            m.done = Some(kitchn_core::MarkedDone {
+                at: "2026-12-25T10:00:00Z".into(),
+                why: "landed".into(),
+            });
+        });
+        for said in [&ready, &Said::Blocked] {
+            assert_eq!(now(said), Some(Outdated::Done));
+        }
+        set(&|m| {
+            m.done = None;
+            m.released_at = Some("2026-12-25T10:00:00Z".into());
+        });
+        assert_eq!(now(&ready), Some(Outdated::Released));
+        let gone = TaskId::new("acme-2").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(outdated(&home, &gone, &ready), Some(Outdated::Gone));
+        std::fs::write(home.task_dir(id).join("meta.json"), "{ torn")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(now(&ready), None, "an unreadable record");
     }
 
     #[test]

@@ -222,6 +222,9 @@ pub struct Form {
     /// under its row while it is set to load.
     palette_change: Vec<String>,
     focus: usize,
+    /// The owner is at the form, not passing through the board's tabs: they
+    /// moved, changed a value or tapped a field since the tab was last shown.
+    editing: bool,
     error: Option<String>,
     tools: Vec<Tool>,
     home: String,
@@ -309,6 +312,7 @@ impl Form {
             },
             palette_change: Vec::new(),
             focus: 0,
+            editing: false,
             error: None,
             tools: tools.to_vec(),
             home: home.display().to_string(),
@@ -675,6 +679,7 @@ impl Form {
             self.picker = None;
         }
         let last = self.fields.len().saturating_sub(1);
+        let focused = self.focus;
         match k.code {
             KeyCode::Esc => return Outcome::Cancel,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -693,12 +698,19 @@ impl Form {
                 self.focus = (self.focus + 1).min(last);
             }
             KeyCode::Up | KeyCode::BackTab => self.focus = self.focus.saturating_sub(1),
-            KeyCode::Left if !self.field().is_text() => self.toggle(false),
-            KeyCode::Right | KeyCode::Char(' ') if !self.field().is_text() => self.toggle(true),
+            KeyCode::Left if !self.field().is_text() => {
+                self.toggle(false);
+                self.editing = true;
+            }
+            KeyCode::Right | KeyCode::Char(' ') if !self.field().is_text() => {
+                self.toggle(true);
+                self.editing = true;
+            }
             KeyCode::Backspace => {
                 if let Some(t) = self.text_mut() {
-                    t.pop();
+                    let erased = t.pop().is_some();
                     self.after_edit();
+                    self.editing |= erased;
                 }
             }
             KeyCode::Char(ch) => {
@@ -708,10 +720,12 @@ impl Form {
                 {
                     t.push(ch);
                     self.after_edit();
+                    self.editing = true;
                 }
             }
             _ => {}
         }
+        self.editing |= self.focus != focused;
         Outcome::Continue
     }
 
@@ -856,6 +870,20 @@ impl Form {
         (f.is_text() || typed_model, !f.is_text())
     }
 
+    /// Whether the owner has begun editing: until then the board's letter
+    /// keys (`[`, `]`, `u`) are not typed into the focused text field.
+    #[must_use]
+    pub const fn editing(&self) -> bool {
+        self.editing
+    }
+
+    /// The board left the tab: what was changed stays, but the open picker
+    /// shuts and the next visit starts as the first did.
+    pub fn leave(&mut self) {
+        self.picker = None;
+        self.editing = false;
+    }
+
     /// A tap at a cell of the board's Setup tab: focuses the field drawn
     /// there and changes nothing. True when a field was focused.
     pub fn tap(&mut self, column: u16, row: u16) -> bool {
@@ -871,6 +899,7 @@ impl Form {
             .map(|(_, i)| *i);
         hit.is_some_and(|i| {
             self.focus = i;
+            self.editing = true;
             true
         })
     }

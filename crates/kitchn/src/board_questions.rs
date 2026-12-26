@@ -713,6 +713,18 @@ impl Inbox {
                 .is_some_and(|q| self.at(q).is_some_and(|at| at >= q.options.len()))
     }
 
+    /// Whether the owner picked a row of `q` or has a draft for it. A
+    /// question without options shows its own-answer row selected before
+    /// either: `[` and `]` still change views there.
+    #[must_use]
+    pub fn begun(&self, q: &QuestionRow) -> bool {
+        !self.draft(q).is_empty()
+            || self
+                .picked
+                .as_ref()
+                .is_some_and(|((task, n), _)| *task == q.task && *n == q.n)
+    }
+
     /// A key on the tab: ↑↓ pick a row, Enter opens the confirm box for
     /// the highlighted row, ←→ change question. On an option, letters are
     /// keys (`a` answered, `o` its tab, `q` quit) and the digit after the
@@ -775,6 +787,9 @@ impl Inbox {
             KeyCode::PageUp => self.scroll(&q, false),
             KeyCode::Down if shift => self.scroll(&q, true),
             KeyCode::Up if shift => self.scroll(&q, false),
+            // Nowhere to move and nothing to erase: the answer is not begun.
+            KeyCode::Up | KeyCode::Down | KeyCode::Backspace
+                if at == Some(typed) && !self.begun(&q) => {}
             KeyCode::Up => self.choose(&q, at.map_or(0, |at| at.saturating_sub(1))),
             KeyCode::Down => {
                 self.choose(&q, at.map_or(0, |at| at.saturating_add(1).min(typed)));

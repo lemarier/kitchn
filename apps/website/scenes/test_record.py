@@ -1,7 +1,11 @@
-"""Tests for record.py's pure parts; recording itself needs rex and kitchn."""
+"""Tests for record.py; a whole recording runs on fake_rex.py, never on rex."""
 
+import fcntl
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,16 +26,21 @@ from record import (
     make_home,
     masked,
     needs_codex_login,
+    paced,
     pacer,
     prepare,
     printable,
     problems,
     retime,
+    scene_end,
     scene_env,
     screen_unless_closed,
     shown_spans,
+    stops_held,
     thin,
     trim_hidden,
+    unlinked_message,
+    write_scene,
 )
 
 
@@ -230,6 +239,23 @@ class MakeHome(unittest.TestCase):
         (self.root / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
         self.assertTrue(login_unlinked(self.root))
 
+    def test_the_login_message_tells_which_file_is_newer(self):
+        root, own = self.root / "scene root", self.root / "own" / "auth.json"
+        left = root / ".codex" / "auth.json"
+        for path in (left, own):
+            path.parent.mkdir(parents=True)
+            path.write_text("{}", encoding="utf-8")
+        said = unlinked_message(root, own)
+        command = said.split("listed first by: ")[1].splitlines()[0]
+        for newer, older in ((left, own), (own, left)):
+            os.utime(older, (1_000_000, 1_000_000))
+            os.utime(newer, (2_000_000, 2_000_000))
+            listed = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
+            self.assertTrue(listed.splitlines()[0].endswith(str(newer)), listed)
+        self.assertIn(f"If yours is missing, put {left} in its place.", said)
+        self.assertIn(f"If {left} is newer, keep a copy of yours first, then", said)
+        self.assertIn("If yours is newer, you signed in again since: leave it as it is.", said)
+
     def test_agents_work_in_their_workspace_without_asking(self):
         text = codex_config(Path("/tmp/ks-test"))
         self.assertIn('approval_policy = "on-request"', text)
@@ -327,6 +353,48 @@ class Retime(unittest.TestCase):
         self.assertEqual([played(-1), played(4.0), played(10.0), played(30.0)], [0.0, 2.0, 3.0, 6.0])
 
 
+class Paced(unittest.TestCase):
+    PACE = {"speed": 2, "maxGap": 3, "minGap": 0.5}
+
+    def test_panes_and_switches_share_the_clock_and_the_last_frame_ends_it(self):
+        frames = {"board": [[0.0, "a"], [4.0, "b"]], "cook": [[0.0, "x"], [6.0, "y"]]}
+        self.assertEqual(
+            paced(frames, [[5.0, 1]], self.PACE, {"board": 0, "cook": 1}),
+            ({"board": [[0.0, "a"], [2.0, "b"]], "cook": [[0.0, "x"], [3.0, "y"]]}, [[2.5, 1]], 3.0),
+        )
+
+    def test_a_tab_opens_on_the_screen_its_pane_showed_then(self):
+        # "asked" comes 0.2 s after "working", too close to keep by minGap,
+        # but it is what the cook shows when its tab comes to the front.
+        cook = [[0.0, "start"], [2.0, "working"], [2.4, "asked"], [6.0, "done"]]
+        frames, switched, seconds = paced({"cook": cook}, [[3.0, 1]], self.PACE, {"cook": 1})
+        shown = trim_hidden(frames["cook"], shown_spans([[0.0, 0], *switched], 1, seconds))
+        self.assertEqual(shown, [[0.0, "asked"], [3.0, "done"]])
+
+    def test_a_switch_after_the_last_frame_plays_before_the_loop(self):
+        frames = {"board": [[0.0, "a"], [2.0, "b"]], "cook": [[0.0, "x"]]}
+        _, switched, seconds = paced(frames, [[6.0, 1]], self.PACE, {"board": 0, "cook": 1})
+        self.assertEqual((switched, seconds), ([[3.0, 1]], 6.0))
+        self.assertEqual(shown_spans([[0.0, 0], *switched], 1, seconds), [(3.0, 6.0)])
+
+    def test_a_switch_to_another_tab_keeps_no_extra_frame(self):
+        board = [[0.0, "a"], [2.0, "b"], [2.4, "c"], [6.0, "d"]]
+        frames, _, _ = paced({"board": board}, [[3.0, 1]], self.PACE, {"board": 0})
+        self.assertEqual(frames["board"], [[0.0, "a"], [1.0, "b"], [3.0, "d"]])
+
+
+class SceneEnd(unittest.TestCase):
+    def test_a_switch_before_the_end_leaves_the_length(self):
+        self.assertEqual(scene_end(18.14, [[3.0, 1], [16.24, 0]], 1.0), 18.14)
+
+    def test_no_switch_leaves_the_length(self):
+        self.assertEqual(scene_end(0.0, [], 1.0), 0.0)
+
+    def test_a_switch_at_the_end_or_later_is_held(self):
+        self.assertEqual(scene_end(10.0, [[10.0, 1]], 1.0), 11.0)
+        self.assertEqual(scene_end(10.0, [[4.0, 0], [12.5, 1]], 1.0), 13.5)
+
+
 class ClosedRex:
     """A rex whose blocks are all gone."""
 
@@ -373,22 +441,198 @@ class Prepare(unittest.TestCase):
         self.root = Path(self.tmp.name) / "root"
         self.kitchn = Path(self.tmp.name) / "kitchn"
         self.kitchn.write_text("")
-
-    def test_a_server_that_does_not_start_leaves_no_root(self):
-        with mock.patch("record.start_server", side_effect=SystemExit("no server")):
-            with self.assertRaises(SystemExit):
-                prepare(self.root, str(self.kitchn), {}, "brigade")
-        self.assertFalse(self.root.exists())
-
-    def test_a_missing_kitchn_leaves_no_root(self):
-        with self.assertRaises(FileNotFoundError):
-            prepare(self.root, str(self.kitchn) + "-gone", {}, "brigade")
-        self.assertFalse(self.root.exists())
+        self.root.mkdir()
 
     def test_a_started_scene_keeps_its_root(self):
-        with mock.patch("record.start_server", return_value=("proc", "unix:///x")):
-            self.assertEqual(prepare(self.root, str(self.kitchn), {}, "brigade"), ("proc", "unix:///x"))
+        with (
+            mock.patch("record.start_server", return_value="proc"),
+            mock.patch.dict(os.environ, {"CODEX_HOME": self.tmp.name}),
+        ):
+            self.assertEqual(prepare(self.root, str(self.kitchn), {}, "brigade", "unix:///x"), "proc")
         self.assertTrue((self.root / "bin" / "kitchn").exists())
+
+
+class StopsHeld(unittest.TestCase):
+    def setUp(self):
+        def stopped(*_):
+            raise SystemExit("stopped")
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, stopped))
+        self.handler = stopped
+
+    def test_a_stop_acts_once_the_block_is_done(self):
+        done = []
+        with self.assertRaises(SystemExit):
+            with stops_held():
+                signal.raise_signal(signal.SIGTERM)
+                done.append("cleaned")
+        self.assertEqual(done, ["cleaned"])
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.handler)
+
+    def test_no_stop_changes_nothing(self):
+        with stops_held():
+            pass
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.handler)
+
+    def test_an_error_in_the_block_is_kept(self):
+        with self.assertRaises(RexError):
+            with stops_held():
+                raise RexError("gone")
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.handler)
+
+
+class WriteScene(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "acme.json"
+        self.path.write_text("old", encoding="utf-8")
+
+    def assert_only(self, text):
+        self.assertEqual(self.path.read_text(encoding="utf-8"), text)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def cut_short(self, error):
+        def write(path, text, encoding):
+            with open(path, "w", encoding=encoding) as f:
+                f.write(text[:2])
+            raise error
+
+        with mock.patch.object(Path, "write_text", write), self.assertRaises(type(error)):
+            write_scene(self.path, "new scene")
+
+    def test_replaces_the_scene(self):
+        write_scene(self.path, "new scene")
+        self.assert_only("new scene")
+
+    def test_a_stop_half_way_keeps_the_old_scene(self):
+        self.cut_short(SystemExit("stopped"))
+        self.assert_only("old")
+
+    def test_a_full_disk_keeps_the_old_scene(self):
+        self.cut_short(OSError("no space left on device"))
+        self.assert_only("old")
+
+
+# Runs record.py's main with its folders in the test's own.
+RUN = """
+import os, sys
+from pathlib import Path
+import record
+at = Path(os.environ["TEST_FOLDER"])
+record.HERE, record.OUT, record.ROOT, record.SETTLE = at / "scenes", at / "out", at / "root", 0
+record.START = 120  # a busy machine starts the fake server late
+sys.argv = ["record.py", str(at / "bin" / "kitchn"), "acme"]
+record.main()
+"""
+
+
+class Recording(unittest.TestCase):
+    """The whole recorder, in a process of its own, on a fake rex."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.at = Path(tmp.name)
+        self.root = self.at / "root"
+        self.login = self.at / "codex" / "auth.json"
+        for folder in ("bin", "scenes", "out", "codex", "recorder-home"):
+            (self.at / folder).mkdir()
+        self.login.write_text("{}", encoding="utf-8")
+        self.program("rex", f"#!{sys.executable}\n" + (HERE / "fake_rex.py").read_text(encoding="utf-8"))
+        self.program("kitchn", "#!/bin/sh\n")
+        (self.at / "scenes" / "demo-repo.sh").write_text('mkdir "$1"\n', encoding="utf-8")
+        spec = scene()
+        spec["record"]["seconds"] = 0.3
+        spec["record"]["panes"]["board"]["steps"] = []
+        (self.at / "scenes" / "acme.json").write_text(json.dumps(spec), encoding="utf-8")
+        self.scene_file = self.at / "out" / "acme.json"
+        self.scene_file.write_text("the last recording", encoding="utf-8")
+        self.addCleanup(self.stop_server)
+
+    def program(self, name, text):
+        path = self.at / "bin" / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+    def server_lives(self):
+        with open(self.at / "bin" / "server.lock", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def stop_server(self):
+        if (self.at / "bin" / "server.lock").exists() and self.server_lives():
+            os.kill(int((self.at / "bin" / "server.pid").read_text(encoding="utf-8")), signal.SIGKILL)
+
+    def record(self, **does):
+        (self.at / "bin" / "does.json").write_text(json.dumps(does), encoding="utf-8")
+        env = {
+            "PATH": f"{self.at / 'bin'}:/usr/bin:/bin",
+            "HOME": str(self.at / "recorder-home"),
+            "CODEX_HOME": str(self.login.parent),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "TEST_FOLDER": str(self.at),
+        }
+        return subprocess.run(
+            [sys.executable, "-c", RUN], cwd=HERE, env=env, capture_output=True, text=True, timeout=240, check=False
+        )
+
+    def assert_nothing_left(self):
+        self.assertEqual(self.scene_file.read_text(encoding="utf-8"), "the last recording")
+        self.assertFalse(self.server_lives())
+
+    def test_a_recording_writes_its_scene_and_cleans_up(self):
+        done = self.record(screen="ready")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        written = json.loads(self.scene_file.read_text(encoding="utf-8"))
+        self.assertEqual(written["panes"]["board"]["frames"], [[0.0, "ready"]])
+        self.assertFalse(self.server_lives())
+        self.assertFalse(self.root.exists())
+
+    def test_a_pane_without_a_screen_writes_nothing(self):
+        done = self.record(screen="")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("acme: no screen of pane board", done.stderr)
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def assert_stopped(self, done):
+        self.assertEqual((done.returncode, done.stderr), (1, "stopped: an unfinished recording writes nothing\n"))
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def test_a_stop_while_the_server_starts_leaves_no_server(self):
+        self.assert_stopped(self.record(listens=False, on={"server run": "stop"}))
+
+    def test_a_stop_while_recording_leaves_no_server(self):
+        self.assert_stopped(self.record(screen="ready", on={"capture": "stop"}))
+
+    def test_a_stop_while_cleaning_up_leaves_no_server(self):
+        self.assert_stopped(self.record(screen="ready", on={"kill": "stop"}))
+
+    def test_a_failed_start_leaves_no_root(self):
+        (self.at / "scenes" / "demo-repo.sh").write_text("exit 3\n", encoding="utf-8")
+        self.assertNotEqual(self.record().returncode, 0)
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def test_a_server_that_ends_at_once_leaves_no_root(self):
+        done = self.record(on={"server run": "exit"})
+        self.assertIn("the scratch Rex server did not start", done.stderr)
+        self.assert_nothing_left()
+        self.assertFalse(self.root.exists())
+
+    def test_a_recording_that_fails_while_it_cleans_up_writes_nothing(self):
+        done = self.record(screen="ready", on={"new": "replace login"})
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Codex replaced the login link", done.stderr)
+        self.assertIn(f"your own {self.login} may be", done.stderr)
+        self.assert_nothing_left()
+        self.assertTrue((self.root / ".codex" / "auth.json").is_file())
 
 
 class ScreenUnlessClosed(unittest.TestCase):
@@ -491,17 +735,21 @@ class Tabs(unittest.TestCase):
 class Thin(unittest.TestCase):
     def test_drops_frames_too_close_together(self):
         frames = [[0.0, "a"], [0.2, "b"], [0.5, "c"], [0.6, "d"], [1.2, "e"]]
-        self.assertEqual(thin(frames, 0.5), [[0.0, "a"], [0.5, "c"], [1.2, "e"]])
+        self.assertEqual(thin(frames, 0.5, []), [[0.0, "a"], [0.5, "c"], [1.2, "e"]])
 
     def test_keeps_the_final_frame(self):
         frames = [[0.0, "a"], [0.6, "b"], [0.7, "c"]]
-        self.assertEqual(thin(frames, 0.5), [[0.0, "a"], [0.7, "c"]])
-        self.assertEqual(thin([[0.0, "a"], [0.1, "b"]], 0.5), [[0.0, "a"], [0.1, "b"]])
+        self.assertEqual(thin(frames, 0.5, []), [[0.0, "a"], [0.7, "c"]])
+        self.assertEqual(thin([[0.0, "a"], [0.1, "b"]], 0.5, []), [[0.0, "a"], [0.1, "b"]])
+
+    def test_the_final_frame_never_replaces_the_one_a_tab_opens_on(self):
+        frames = [[0.0, "a"], [0.6, "b"], [0.8, "c"]]
+        self.assertEqual(thin(frames, 0.5, [0.7]), frames)
 
     def test_zero_keeps_everything(self):
         frames = [[0.0, "a"], [0.1, "b"]]
-        self.assertEqual(thin(frames, 0), frames)
-        self.assertEqual(thin([], 0.5), [])
+        self.assertEqual(thin(frames, 0, []), frames)
+        self.assertEqual(thin([], 0.5, [1.0]), [])
 
 
 class Tokens(unittest.TestCase):

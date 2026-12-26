@@ -14,6 +14,10 @@ main checkout, a path names that folder instead. It waits for the keys, logs
 the option taken to `trusted.jsonl`, saves a yes in the agent's own settings
 under HOME (and does not ask again), and exits on a no.
 
+A rule with "shaded" draws an interactive agent's prompt as Codex does on a
+terminal that tells it its background colour: on a band of its own, with no
+rules, under a sent message drawn the same way.
+
 Steps of a rule's `do` list, in order:
   {"commit": "<file>"}            write the file and commit it; "message"
                                   replaces the usual one
@@ -164,9 +168,24 @@ def parse(argv):
 PROMPT = "\n{rule}\n{mark}\u00a0\n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 
 
+# Whether the rule followed is "shaded".
+SHADED = False
+
+
+def band(row):
+    """`row` across the pane, on the background Codex shades its box with."""
+    return f"\x1b[0m\x1b[48;2;65;69;76m{row}{' ' * 40}\x1b[0m\n"
+
+
 def draw_prompt():
     """The agent's empty prompt, as it draws it at the bottom of its pane."""
     mark = "❯" if NAME == "claude" else "›"
+    if SHADED:
+        sent = band("") + band(f"{mark} an earlier message") + band("")
+        field = f"\x1b[1m{mark}\x1b[22m \x1b[2mAsk Codex to do anything\x1b[22m"
+        print("\n" + sent + "\n• Done.\n\n" + band("") + band(field) + band("")
+              + "  GPT-6-Sol high · /work/acme", flush=True)
+        return
     print(PROMPT.format(rule="─" * 60, mark=mark), flush=True)
 
 
@@ -426,6 +445,8 @@ def main():
             "brief": brief,
         }
     )
+    global SHADED
+    SHADED = bool(rule and rule.get("shaded"))
     if mode == "interactive":
         if rule and rule.get("trust") and not trust_question(rule["trust"], cwd):
             return 1

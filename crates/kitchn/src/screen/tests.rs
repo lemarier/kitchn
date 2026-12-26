@@ -2,6 +2,8 @@ use std::path::Path;
 
 use super::*;
 
+mod shaded;
+
 /// Captured from Claude Code 2.1.355: idle at its prompt.
 const PROMPT: &str = include_str!("../../tests/fixtures/screens/claude-prompt.txt");
 /// Captured: text typed, not sent.
@@ -37,6 +39,11 @@ fn ok<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> T {
     r.unwrap_or_else(|e| unreachable!("{e}"))
 }
 
+/// What `screen` shows, read as plain text only.
+fn classify(screen: &str) -> Showing {
+    super::classify(&rows::plain(screen))
+}
+
 fn block() -> BlockId {
     ok(BlockId::new("block:1"))
 }
@@ -68,7 +75,12 @@ fn an_empty_prompt_is_free_idle_or_mid_turn() {
         ] {
             let tmp = ok(tempfile::tempdir());
             let vt = tmp.path().join("vt");
-            ok(std::fs::write(&vt, format!("{before}{text}\u{1b}[0m\r\n")));
+            let mark = screen
+                .lines()
+                .find(|l| l.contains(text))
+                .unwrap_or_else(|| unreachable!("{text}"));
+            let drawn = screen.replace(mark, &format!("{before}{text}\u{1b}[0m"));
+            ok(std::fs::write(&vt, drawn.replace('\n', "\r\n")));
             ok(std::fs::write(tmp.path().join("screen"), screen));
             let styled = crate::test_rex::script(
                 tmp.path(),

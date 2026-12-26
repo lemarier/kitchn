@@ -220,6 +220,8 @@ pub enum Mode {
         ready: bool,
         /// The focused field takes typing.
         text: bool,
+        /// The owner has begun editing: moved, typed, or tapped a field.
+        editing: bool,
         /// The focused field takes ←/→ to choose.
         choose: bool,
         /// The focused station's model picker.
@@ -302,7 +304,10 @@ impl Mode {
     /// Whether `[` and `]` change views here: wherever no text input
     /// takes keys. While one does (a new cook, a search, a reason, an
     /// answer on the Questions view, a Setup text field) every printable
-    /// key goes to it, and the tabs, which take taps, change views.
+    /// key goes to it, and the tabs, which take taps, change views. Setup
+    /// opens on a field that may be text, once its settings are read: that
+    /// field takes `[`, `]` and `u` only once the owner has begun editing,
+    /// so these keys never depend on how fast the settings were read.
     #[must_use]
     pub const fn views_by_letter(self) -> bool {
         match self {
@@ -323,8 +328,14 @@ impl Mode {
             } => history || shown == 0 || !typing,
             // The open picker takes typing too (a model's name).
             Self::Setup {
-                ready, text, pick, ..
-            } => !ready || (!text && matches!(pick, PickState::None | PickState::Shut)),
+                ready,
+                text,
+                editing,
+                pick,
+                ..
+            } => {
+                !ready || (!(text && editing) && matches!(pick, PickState::None | PickState::Shut))
+            }
             Self::Memory { confirming, .. } => confirming.is_none(),
             Self::NewCook | Self::NewTodo | Self::Search | Self::ConfirmAnswer => false,
         }
@@ -402,6 +413,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             ready: true,
             text,
             choose,
+            editing: _,
             pick: pick @ (PickState::None | PickState::Shut),
         } => vec![
             only(pick == PickState::Shut, key("⏎", "models", 0)),
@@ -1177,6 +1189,7 @@ mod tests {
         let setup = |ready, text, choose| Mode::Setup {
             ready,
             text,
+            editing: true,
             choose,
             pick: PickState::None,
         };
@@ -1194,6 +1207,18 @@ mod tests {
             "↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views   u system"
         );
         assert_eq!(line(setup(false, true, true)), "[ ] views   u system");
+        // Just shown: the text field is not being edited yet.
+        let shown = Mode::Setup {
+            ready: true,
+            text: true,
+            editing: false,
+            choose: false,
+            pick: PickState::None,
+        };
+        assert_eq!(
+            line(shown),
+            "↑↓ move   type to edit   ⌃s save   esc discard   [ ] views   u system"
+        );
     }
 
     #[test]
@@ -1201,6 +1226,7 @@ mod tests {
         let setup = |pick| Mode::Setup {
             ready: true,
             text: false,
+            editing: true,
             choose: true,
             pick,
         };
@@ -1251,12 +1277,14 @@ mod tests {
             Mode::Setup {
                 ready: true,
                 text: true,
+                editing: true,
                 choose: true,
                 pick: PickState::Shut,
             },
             Mode::Setup {
                 ready: true,
                 text: false,
+                editing: true,
                 choose: false,
                 pick: PickState::Typing,
             },
@@ -1396,6 +1424,7 @@ mod tests {
         let setup = |text| Mode::Setup {
             ready: true,
             text,
+            editing: true,
             choose: true,
             pick: PickState::None,
         };
@@ -1431,6 +1460,7 @@ mod tests {
         let setup = Mode::Setup {
             ready: true,
             text: false,
+            editing: true,
             choose: true,
             pick: PickState::None,
         };

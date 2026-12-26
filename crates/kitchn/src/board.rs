@@ -1472,6 +1472,10 @@ impl App {
                 Mode::Setup {
                     ready: self.setup.is_some(),
                     text,
+                    editing: self
+                        .setup
+                        .as_ref()
+                        .is_some_and(crate::setup_tui::Form::editing),
                     choose,
                     pick: self.setup.as_ref().map_or(
                         crate::model_picker::PickState::None,
@@ -2294,6 +2298,11 @@ impl App {
         self.inbox.cancel();
         self.memory.cancel();
         self.todo.cancel();
+        if self.view != view
+            && let Some(form) = self.setup.as_mut()
+        {
+            form.leave();
+        }
         self.view = view;
         if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
             self.setup_rx = Some(load_setup(self.project.clone()));
@@ -4190,6 +4199,7 @@ mod tests {
             crate::board_keys::Mode::Setup {
                 ready: true,
                 text: false,
+                editing: true,
                 choose: true,
                 pick: crate::model_picker::PickState::List,
             }
@@ -5036,6 +5046,176 @@ mod tests {
             (app.view, app.new_cook.as_deref()),
             (View::Tasks, Some("["))
         );
+        crate::util::freeze_clock(None);
+    }
+
+    /// The board of every project, on Setup: its first field, "Your name",
+    /// takes typing. With `loaded` false, its settings are still being read;
+    /// the sender hands them over.
+    fn board_on_setup(loaded: bool) -> (App, Option<mpsc::Sender<crate::setup_tui::Form>>) {
+        let (_house, mut app) = demo_board(true);
+        let reading = (!loaded).then(|| {
+            let (tx, rx) = mpsc::channel();
+            app.setup = None;
+            app.setup_rx = Some(rx);
+            tx
+        });
+        app.switch(View::Setup);
+        (app, reading)
+    }
+
+    /// The row of Setup's "Your name".
+    fn name_row(app: &App) -> String {
+        screen(app, 120, 36)
+            .into_iter()
+            .find(|l| l.contains("Your name"))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_letter_key_on_setup_does_the_same_before_and_after_it_has_loaded() {
+        for (code, view, overlay) in [
+            (KeyCode::Char('['), View::Memory, Overlay::Shut),
+            (KeyCode::Char(']'), View::Tasks, Overlay::Shut),
+            (KeyCode::Char('u'), View::Setup, Overlay::System),
+        ] {
+            for loaded in [false, true] {
+                let (mut app, _reading) = board_on_setup(loaded);
+                press(&mut app, code);
+                assert_eq!(
+                    (app.view, app.overlay),
+                    (view, overlay),
+                    "{code:?}, loaded: {loaded}"
+                );
+            }
+        }
+        // The settings arrive while Setup shows: the key still moves on.
+        let (mut app, reading) = board_on_setup(false);
+        let form = app
+            .demo
+            .as_ref()
+            .map_or_else(|| unreachable!("a demo board"), |d| d.setup_form(None));
+        assert!(reading.is_some_and(|tx| tx.send(form).is_ok()));
+        app.receive();
+        assert!(app.setup.is_some());
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Memory);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_key_that_does_nothing_on_setup_does_not_begin_an_edit() {
+        for idle in [KeyCode::Left, KeyCode::Up, KeyCode::Home] {
+            for loaded in [false, true] {
+                let (mut app, _reading) = board_on_setup(loaded);
+                press(&mut app, idle);
+                press(&mut app, KeyCode::Char('['));
+                assert_eq!(app.view, View::Memory, "{idle:?}, loaded: {loaded}");
+            }
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_tap_on_setup_s_own_tab_keeps_the_edit() {
+        let (mut app, _) = board_on_setup(true);
+        press(&mut app, KeyCode::Char('x'));
+        screen(&app, 120, 36);
+        let tab = app
+            .hits
+            .borrow()
+            .iter()
+            .find(|(_, h)| *h == Hit::View(View::Setup))
+            .map_or_else(|| unreachable!("the tab is drawn"), |(r, _)| *r);
+        assert_eq!(app.mouse(click(tab.x + 1, tab.y)), None);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        assert!(name_row(&app).contains("x[▏"), "{:?}", name_row(&app));
+        // An open model picker stays open too.
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        let open = app.mode();
+        assert!(!open.views_by_letter());
+        app.go(Hit::View(View::Setup));
+        assert_eq!(app.mode(), open);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn passing_through_setup_changes_no_setting() {
+        let (mut app, _) = board_on_setup(true);
+        let before = name_row(&app);
+        assert!(before.contains("Your name"), "{before:?}");
+        for code in [KeyCode::Char('['), KeyCode::Char(']')] {
+            for _ in 0..14 {
+                press(&mut app, code);
+            }
+        }
+        app.switch(View::Setup);
+        assert_eq!(name_row(&app), before);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_setup_field_being_edited_takes_the_brackets_until_the_tab_is_left() {
+        // Typing begins the edit.
+        let (mut app, _) = board_on_setup(true);
+        for c in "x[u]".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!((app.view, app.overlay), (View::Setup, Overlay::Shut));
+        let typed = name_row(&app);
+        assert!(typed.contains("x[u]▏"), "{typed:?}");
+        // So does moving to a field.
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Char('[')] {
+            press(&mut app, code);
+        }
+        let typed = name_row(&app);
+        assert!(typed.contains("x[u][▏"), "{typed:?}");
+        // Left and shown again, the brackets change views, and what was
+        // typed is kept.
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Memory);
+        app.switch(View::Setup);
+        assert_eq!(name_row(&app), typed);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_tap_on_a_setup_field_begins_editing_it() {
+        let (mut app, _) = board_on_setup(true);
+        let y = screen(&app, 120, 36)
+            .iter()
+            .position(|l| l.contains("Your name"))
+            .and_then(|y| u16::try_from(y).ok())
+            .unwrap_or_else(|| unreachable!("Your name drawn"));
+        assert_eq!(app.mouse(click(6, y)), None);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        assert!(name_row(&app).contains("[▏"), "{:?}", name_row(&app));
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn leaving_setup_shuts_its_model_picker() {
+        let (_house, mut app) = demo_board(false);
+        app.switch(View::Setup);
+        // Down to the sous-chef's station.
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.mode().views_by_letter());
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Memory);
         crate::util::freeze_clock(None);
     }
 

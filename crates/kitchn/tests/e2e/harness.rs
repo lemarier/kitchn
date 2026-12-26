@@ -176,7 +176,8 @@ fn all_processes() -> Option<Vec<Process>> {
             (!stat.starts_with('Z')).then_some(Process {
                 pid: pid.parse().ok()?,
                 group: group.parse().ok()?,
-                command: command.to_owned(),
+                // The state before it is padded.
+                command: command.trim_start().to_owned(),
             })
         })
         .collect();
@@ -1276,28 +1277,24 @@ impl Kitchen {
     }
 
     /// Waits for the kitchn processes a command left in the background (such
-    /// as the `kitchn souschef` a cook starts) to end: the `kitchn` binary
-    /// running with this kitchen's paths, other than in a pane.
+    /// as the `kitchn souschef` a cook starts, or a `kitchn flush`) to end:
+    /// the `kitchn` binary running for this kitchen, other than as a pane's
+    /// program or as the watcher, which stays.
     pub fn settle(&self) {
         let exe = env!("CARGO_BIN_EXE_kitchn");
-        let root = self.root().display().to_string();
-        let panes: Vec<String> = self.rex_state()["blocks"]
+        let watcher = format!("{exe} watch --relay");
+        let root = self.root();
+        let panes: Vec<i64> = self.rex_state()["blocks"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|b| b["pid"].as_i64())
-            .map(|p| p.to_string())
             .collect();
         wait_for("kitchn's background processes to end", || {
-            let ps = Command::new("ps")
-                .args(["-axo", "pid=,command="])
-                .output()
-                .unwrap_or_else(|e| unreachable!("ps: {e}"));
-            let busy = String::from_utf8_lossy(&ps.stdout).lines().any(|l| {
-                let (pid, command) = l.trim().split_once(' ').unwrap_or_default();
-                command.starts_with(exe)
-                    && command.contains(&root)
-                    && !panes.iter().any(|p| p == pid)
+            let busy = processes_of(&root).iter().any(|p| {
+                p.command.starts_with(exe)
+                    && !p.command.starts_with(&watcher)
+                    && !panes.contains(&p.pid)
             });
             (!busy).then_some(())
         });

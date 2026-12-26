@@ -3,6 +3,8 @@
 //! "told" is said only when the agent started a turn, and a reopened cook's
 //! question about how to resume is answered before anything is typed.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::harness::{Kitchen, wait_for};
@@ -117,6 +119,35 @@ fn an_order_and_an_answer_told_into_a_dialog_wait_until_it_closes() {
             "Answer from the sous-chef (Q1): yes"
         ]
     );
+}
+
+#[test]
+fn settling_waits_for_a_flush_that_names_the_kitchen_in_its_environment_only() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "do": [{"screen": CARD}, {"await": "card-closed"}]}]));
+    let (id, block, _) = k.cook(TASK);
+    shows(&k, &block, "What's new in Claude Code");
+    k.kitchn(&["tell", &id, "rebase it"]).ok("kitchn tell");
+    // As a hook starts it: it waits for the card to close.
+    let mut flush = k
+        .cmd()
+        .args(["flush", &id])
+        .current_dir(k.kr_home())
+        .spawn()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let ended = std::thread::scope(|s| {
+        // The card holds the flush: a settle that misses it returns before
+        // this lets go.
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            k.let_go("card-closed");
+        });
+        k.settle();
+        flush.try_wait().unwrap_or_else(|e| unreachable!("{e}"))
+    });
+    assert!(ended.is_some_and(|s| s.success()), "{ended:?}");
+    assert_eq!(typed(&k, &block).matches("rebase it").count(), 1);
 }
 
 #[test]

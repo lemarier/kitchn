@@ -449,6 +449,11 @@ enum Command {
         #[arg(long)]
         ask: bool,
     },
+    /// Pull requests on GitHub.
+    Pr {
+        #[command(subcommand)]
+        action: PrAction,
+    },
     /// The points of the review on a cook's pull request, from people and
     /// bots: list them, record what became of each, ask to post the replies.
     /// GitHub only.
@@ -1201,6 +1206,14 @@ enum StatsWhat {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum PrAction {
+    /// Open a pull request for a cook's branch as the project's account,
+    /// pushing the branch first where that is needed, once the owner approved
+    /// exactly that. The owner and the sous-chef only.
+    Open(outward::pr::OpenArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -2019,6 +2032,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Command::Fix { args, .. } => fix::run_fix(&args, kitchn_core::FixTaker::Fresh),
         Command::Push { task, ask } => outward::push::run(&task, ask),
+        Command::Pr { action } => run_pr(action),
         Command::Review { task, action } => review::command::run(task.as_deref(), action),
         Command::Rebase { task, stack } => {
             let stacking = if stack {
@@ -2274,6 +2288,12 @@ fn run_headless(cmd: Command) -> Result<()> {
         budget: max_budget_usd,
         extra,
     })
+}
+
+fn run_pr(action: PrAction) -> Result<()> {
+    match action {
+        PrAction::Open(args) => outward::pr::open(args),
+    }
 }
 
 /// `kitchn issue new` and `kitchn issue draft`.

@@ -48,6 +48,19 @@ pub enum Effect {
         /// Which, and to what.
         to: BranchMove,
     },
+    /// Opens a pull request, after pushing its branch where that is needed.
+    OpenPr {
+        /// The branch it is of.
+        to: BranchMove,
+        /// The branch it goes into.
+        base: String,
+        /// Its title.
+        title: String,
+        /// Its text.
+        body: String,
+        /// Whether it opens as a draft.
+        draft: bool,
+    },
 }
 
 impl Effect {
@@ -56,6 +69,7 @@ impl Effect {
     pub const fn yes(&self) -> &'static str {
         match self {
             Self::Push { .. } => "push it",
+            Self::OpenPr { .. } => "open it",
         }
     }
 
@@ -63,6 +77,7 @@ impl Effect {
     const fn action(&self) -> AskAction {
         match self {
             Self::Push { .. } => AskAction::Push,
+            Self::OpenPr { .. } => AskAction::Pr,
         }
     }
 
@@ -71,6 +86,9 @@ impl Effect {
     pub fn named(&self) -> String {
         match self {
             Self::Push { to } => format!("a push of {} to {}", short(&to.head), to.branch),
+            Self::OpenPr { to, base, .. } => {
+                format!("a pull request of {} into {base}", to.branch)
+            }
         }
     }
 
@@ -78,7 +96,10 @@ impl Effect {
     /// asked for the same task.
     const fn replaces(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Push { .. }, Self::Push { .. }) => true,
+            (Self::Push { .. }, Self::Push { .. }) | (Self::OpenPr { .. }, Self::OpenPr { .. }) => {
+                true
+            }
+            (Self::Push { .. } | Self::OpenPr { .. }, _) => false,
         }
     }
 
@@ -88,6 +109,23 @@ impl Effect {
     pub fn same_write(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Push { to: a }, Self::Push { to: b }) => a.same_end(b),
+            (
+                Self::OpenPr {
+                    to: a,
+                    base,
+                    title,
+                    body,
+                    draft,
+                },
+                Self::OpenPr {
+                    to: b,
+                    base: into,
+                    title: named,
+                    body: text,
+                    draft: drafted,
+                },
+            ) => a.same_end(b) && (base, title, body, draft) == (into, named, text, drafted),
+            (Self::Push { .. } | Self::OpenPr { .. }, _) => false,
         }
     }
 
@@ -95,6 +133,23 @@ impl Effect {
     fn differs(&self, now: &Self) -> String {
         match (self, now) {
             (Self::Push { to }, Self::Push { to: now }) => to.differs(now),
+            (
+                Self::OpenPr { to, base, .. },
+                Self::OpenPr {
+                    to: now,
+                    base: into,
+                    ..
+                },
+            ) => {
+                if to != now {
+                    to.differs(now)
+                } else if base != into {
+                    format!("a pull request into {base}, not {into}")
+                } else {
+                    "another title, text or draft state".to_owned()
+                }
+            }
+            (Self::Push { .. } | Self::OpenPr { .. }, _) => self.named(),
         }
     }
 }
@@ -222,6 +277,11 @@ pub enum Stage {
         /// Why.
         why: String,
     },
+    /// Its answer was lost, and the code host showed no trace of it later.
+    Lost {
+        /// When it was looked for.
+        at: String,
+    },
     /// The code host did not say.
     Unknown {
         /// When it was asked.
@@ -265,7 +325,7 @@ impl Approval {
     pub const fn unsettled(&self) -> bool {
         match self.stage {
             Stage::Sending { .. } | Stage::Unknown { .. } => true,
-            Stage::Asked | Stage::Done { .. } | Stage::Refused { .. } => false,
+            Stage::Asked | Stage::Done { .. } | Stage::Refused { .. } | Stage::Lost { .. } => false,
         }
     }
 }
@@ -380,6 +440,22 @@ impl<'a> Approvals<'a> {
             .filter(|a| a.unsettled() && a.change.task == change.task)
             .filter(|a| std::mem::discriminant(&a.change.effect) == kind)
             .collect())
+    }
+
+    /// The question whose approval of this very write was last used without
+    /// an answer or a trace, if that is what became of it last.
+    ///
+    /// # Errors
+    /// When the approvals cannot be read.
+    pub fn lost(&self, change: &Change) -> Result<Option<u32>> {
+        let last = self.all()?.into_iter().rfind(|a| {
+            a.change.task == change.task
+                && a.change.effect.same_write(&change.effect)
+                && a.stage != Stage::Asked
+        });
+        Ok(last
+            .filter(|a| matches!(a.stage, Stage::Lost { .. }))
+            .map(|a| a.question))
     }
 
     /// Asks the owner for `change` in the words of `text`; the question's
@@ -516,7 +592,8 @@ impl<'a> Approvals<'a> {
             );
         };
         let n = a.question;
-        if a.change != *change {
+        // A lost write moved nothing it could tell of: that is what to say.
+        if a.change != *change && !matches!(a.stage, Stage::Lost { .. }) {
             bail!(
                 "Q{n} approves {}: ask again with --ask; nothing was sent",
                 a.change.differs(change)
@@ -529,6 +606,9 @@ impl<'a> Approvals<'a> {
             }
             Stage::Refused { why, .. } => bail!(
                 "the approval in Q{n} was used and nothing went out ({why}): ask again with --ask"
+            ),
+            Stage::Lost { .. } => bail!(
+                "the approval in Q{n} was used, and the code host shows no trace of its write: ask again with --ask"
             ),
             Stage::Sending { .. } | Stage::Unknown { .. } => {
                 bail!("the write Q{n} approved may have been made: nothing was sent again")

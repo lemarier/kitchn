@@ -661,6 +661,25 @@ does that. When GitHub's answer is lost, kitchn says it does not know, keeps
 the record, and looks on GitHub before it does anything else. GitLab, Azure
 DevOps and an adopted request from a fork are refused: push those yourself.
 
+### `kitchn pr`
+
+Open a pull request on GitHub for a cook's branch, as the project's account,
+once you approved it. For the sous-chef and you.
+
+```sh
+kitchn pr open <task> --title <title> [--body-file <path>] [--base <branch>] [--draft] [--ask]
+```
+
+`--ask` puts the title, the text, the target branch and the commits on the
+board. "open it" approves exactly that, once, with the push of the branch when
+GitHub does not have its head yet. The same command without `--ask` then opens
+it and attaches its number to the cook.
+
+When the branch has an open pull request into that target already, no second
+one is opened. One that differs from what you ask for is named with what
+differs, and nothing is sent; when only its head is behind, `kitchn push`
+updates it. The limits of [`kitchn push`](#kitchn-push) hold here too.
+
 ### `kitchn issue`
 
 Create an issue on the repository's code host, or draft one with an agent

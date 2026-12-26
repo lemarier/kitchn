@@ -256,3 +256,152 @@ fn what_was_pushed_is_never_rewritten_and_the_landing_branch_not_pushed() {
     std::fs::write(&record, meta.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
     has(&s.refused(&["push", &s.id, "--ask"]), "kitchn land");
 }
+
+#[test]
+fn one_approval_pushes_the_branch_and_opens_its_pull_request() {
+    let s = Shop::new();
+    let body = s.k.root().join("body.md");
+    std::fs::write(&body, "Prices were in dollars.\n\nCloses #7\n")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let body = body.display().to_string();
+    let open = |more: &[&str]| {
+        let mut args = vec!["pr", "open", &s.id, "--body-file", &body];
+        args.extend(more);
+        s.sous(&args)
+    };
+    let title = ["--title", "feat: show euros"];
+    open(&["--title", "feat: show euros", "--ask"]).ok("the sous-chef asks");
+    let q = s.k.questions("shop-sous").remove(0);
+    assert_eq!((&q["action"], &q["about"]), (&json!("pr"), &json!(s.id)));
+    let text = q["text"].as_str().unwrap_or_default();
+    for want in [
+        "Title: feat: show euros",
+        "Prices were in dollars.\n\nCloses #7",
+        "with the push of its branch",
+    ] {
+        has(text, want);
+    }
+    s.answer("1", "open it");
+    // Another text or title is another pull request.
+    has(
+        &open(&["--title", "feat: show yen"]).stderr,
+        "another title, text or draft state",
+    );
+    has(
+        &open(&["--title", "feat: show euros", "--draft"]).stderr,
+        "draft state",
+    );
+    // An approval to open is none to push alone.
+    has(&s.refused(&["push", &s.id]), "with --ask first");
+    assert_eq!((s.on_origin().as_str(), s.k.gh_writes().len()), ("", 0));
+
+    let run = open(&title).ok("the approved pull request");
+    has(&run.stdout, "https://github.com/acme/shop/pull/1001");
+    assert_eq!(s.on_origin(), s.head());
+    let writes = s.k.gh_writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["input"],
+        json!({"title": "feat: show euros", "body": "Prices were in dollars.\n\nCloses #7",
+               "head": s.branch, "base": "main", "draft": false})
+    );
+    let meta =
+        crate::harness::read_json(&s.k.kr_home().join("tasks").join(&s.id).join("meta.json"));
+    assert_eq!(meta["pr"], 1001);
+    has(
+        &open(&title).ok("the same again").stdout,
+        "is there already",
+    );
+    // Another request is not taken for the one that is open.
+    let other = open(&["--title", "feat: show yen", "--ask"]);
+    assert_ne!(other.code, Some(0), "{}", other.stdout);
+    has(
+        &other.stderr,
+        "pull/1001, with another title than asked for",
+    );
+    s.k.git(
+        &s.wt,
+        &["commit", "-q", "--allow-empty", "-m", "feat: more"],
+    );
+    let behind = open(&title);
+    assert_ne!(behind.code, Some(0), "{}", behind.stdout);
+    has(
+        &behind.stderr,
+        &format!(
+            "with another head than asked for: kitchn push {} updates it",
+            s.id
+        ),
+    );
+    assert_eq!(s.k.gh_writes().len(), 1);
+}
+
+#[test]
+fn a_pull_request_whose_answer_was_lost_is_looked_up_and_not_opened_twice() {
+    let s = Shop::new();
+    let args = ["pr", "open", s.id.as_str(), "--title", "feat: show euros"];
+    let ask = [&args[..], &["--ask"]].concat();
+    s.k.kitchn(&ask).ok("the owner asks");
+    s.answer("1", "open it");
+    s.k.hand("gh-lose", "");
+    has(&s.refused(&args), "unknown whether");
+    assert_eq!(s.k.gh_writes().len(), 1);
+    std::fs::remove_file(s.k.fakes().join("gh-lose")).unwrap_or_else(|e| unreachable!("{e}"));
+    has(
+        &s.k.kitchn(&args).ok("the same command").stdout,
+        "/pull/1001",
+    );
+    assert_eq!(s.k.gh_writes().len(), 1);
+}
+
+#[test]
+fn a_lost_pull_request_with_another_in_its_place_ends_and_frees_the_branch() {
+    let s = Shop::new();
+    let args = ["pr", "open", s.id.as_str(), "--title", "feat: show euros"];
+    let ask = [&args[..], &["--ask"]].concat();
+    s.k.kitchn(&ask).ok("the owner asks");
+    s.answer("1", "open it");
+    s.k.hand("gh-refuse", "");
+    has(&s.refused(&args), "unknown whether");
+    std::fs::remove_file(s.k.fakes().join("gh-refuse")).unwrap_or_else(|e| unreachable!("{e}"));
+    // Someone opened their own from the same branch meanwhile.
+    s.k.gh_pulls(
+        &json!([{"number": 8, "title": "Euros", "body": "", "state": "OPEN",
+        "headRefOid": s.head(), "headRefName": s.branch, "baseRefName": "main"}]),
+    );
+    has(
+        &s.refused(&args),
+        "/pull/8, with another title than asked for",
+    );
+    let tasks = s.k.kr_home().join("tasks");
+    let record = crate::harness::read_json(&tasks.join("shop-sous/writes/q1.json"));
+    assert_eq!(record["stage"]["state"], "lost");
+    let meta = crate::harness::read_json(&tasks.join(&s.id).join("meta.json"));
+    assert!(meta["pr"].is_null(), "{meta}");
+    // Theirs is closed: the branch is free for a new yes.
+    s.k.gh_pulls(&json!([]));
+    s.k.kitchn(&ask).ok("asked again");
+    s.answer("2", "open it");
+    s.k.kitchn(&args).ok("the new approval");
+    assert_eq!(s.k.gh_writes().len(), 1);
+}
+
+#[test]
+fn a_pull_request_that_never_arrived_needs_a_new_yes_that_says_so() {
+    let s = Shop::new();
+    let args = ["pr", "open", s.id.as_str(), "--title", "feat: show euros"];
+    let ask = [&args[..], &["--ask"]].concat();
+    s.k.kitchn(&ask).ok("the owner asks");
+    s.answer("1", "open it");
+    s.k.hand("gh-refuse", "");
+    has(&s.refused(&args), "unknown whether");
+    std::fs::remove_file(s.k.fakes().join("gh-refuse")).unwrap_or_else(|e| unreachable!("{e}"));
+    // GitHub has none: the used approval does not send a second one.
+    has(&s.refused(&args), "no trace of its write");
+    assert_eq!(s.k.gh_writes().len(), 0);
+    s.k.kitchn(&ask).ok("asked again");
+    let text = s.k.questions("shop-sous").remove(1)["text"].to_string();
+    has(&text, "An earlier try (Q1) got no answer");
+    s.answer("2", "open it");
+    s.k.kitchn(&args).ok("the new approval");
+    assert_eq!(s.k.gh_writes().len(), 1);
+}

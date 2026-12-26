@@ -49,7 +49,7 @@ impl BodySource {
     }
 
     /// The text, with `stdin` standing for standard input.
-    fn read(&self, mut stdin: impl Read) -> Result<String> {
+    pub(crate) fn read(&self, mut stdin: impl Read) -> Result<String> {
         match self {
             Self::Empty => Ok(String::new()),
             Self::Stdin => {

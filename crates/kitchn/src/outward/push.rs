@@ -46,7 +46,7 @@ pub fn run(task: &str, ask: bool) -> Result<()> {
         to: going.to.clone(),
     };
     let change = Change::of_cook(&home, &cook, (&project, &out.account), effect);
-    println!("{}", out.run(change, &text, ask)?.trim_end());
+    println!("{}", out.run(change, &text, ask)?.said());
     Ok(())
 }
 
@@ -117,10 +117,10 @@ impl Going {
             }
         }
         let base = cook.extra_str("base");
-        let seen: Vec<&str> = [from.as_deref(), base.as_deref()]
-            .into_iter()
-            .flatten()
-            .collect();
+        // A branch that is there already sends nothing: its pull request
+        // still shows what it holds.
+        let sent = from.as_deref().filter(|f| *f != head);
+        let seen: Vec<&str> = [sent, base.as_deref()].into_iter().flatten().collect();
         let mut log = vec!["log", "--format=%h %s", head.as_str(), "--not"];
         log.extend(&seen);
         let commits = land::git(&wt, &[], &log)?
@@ -149,12 +149,23 @@ impl Going {
         })
     }
 
+    /// Whether the branch has yet to be pushed.
+    pub(super) fn pushes(&self) -> bool {
+        self.to.from.as_deref() != Some(self.to.head.as_str())
+    }
+
     /// What it sends, for the owner.
     pub(super) fn shown(&self) -> String {
         let n = self.commits.len();
         let from = self.to.from.as_deref().map_or_else(
             || "a new branch".to_owned(),
-            |f| format!("on top of {}", short(f)),
+            |f| {
+                if self.pushes() {
+                    format!("on top of {}", short(f))
+                } else {
+                    "pushed already".to_owned()
+                }
+            },
         );
         let mut lines = vec![format!(
             "{n} commit{}, {from}:",

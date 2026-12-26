@@ -682,3 +682,41 @@ fn the_projects_warm_build_is_never_trimmed() {
     assert!(wt(&warm).join("target/debug/app").is_file());
     assert!(!wt(&other).join("target").exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pass_that_ended_leaves_no_lock_to_a_child_that_shares_its_file() {
+    let h = House::new();
+    h.cook(89, 1000);
+    let child = std::rc::Rc::new(RefCell::new(None));
+    let fake = Fake {
+        disk: Some(ROOMY),
+        at_recheck: RefCell::new(Some(Box::new({
+            let (child, lock) = (child.clone(), h.home.root().join("disk.lock"));
+            move || *child.borrow_mut() = Some(crate::test_fd::share(&lock))
+        }))),
+        ..Fake::default()
+    };
+    assert_eq!(h.tend(&fake, 3 * H).len(), 1);
+    assert!(child.borrow().is_some(), "shared while the pass ran");
+    h.cook(91, 1000);
+    let next: Vec<String> = h.tend(&fake, 3 * H).into_iter().map(|t| t.label).collect();
+    assert_eq!(next, ["#91"]);
+}
+
+#[test]
+fn a_pass_leaves_the_trim_to_the_one_still_running() {
+    let h = House::new();
+    h.cook(89, 1000);
+    let fake = Fake {
+        disk: Some(ROOMY),
+        ..Fake::default()
+    };
+    let running =
+        fs::File::create(h.home.root().join("disk.lock")).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(running.try_lock().is_ok());
+    assert_eq!(h.tend(&fake, 3 * H), [] as [Trimmed; 0]);
+    assert_eq!(h.cleaned(), "");
+    drop(kitchn_core::FileLock::of(running));
+    assert_eq!(h.tend(&fake, 3 * H).len(), 1);
+}

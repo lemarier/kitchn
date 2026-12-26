@@ -27,7 +27,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{ActivityKind, Config, Home, TaskId};
+use kitchn_core::{ActivityKind, Config, FileLock, Home, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::repo::{probe, run};
@@ -114,7 +114,7 @@ impl Source {
 
     /// Shared hold on it, so no build changes it while it is read: `None`
     /// when one is running.
-    fn hold(&self) -> Result<Option<Vec<File>>> {
+    fn hold(&self) -> Result<Option<Vec<FileLock>>> {
         match &self.origin {
             Origin::Kept(slot) => Ok(slot_lock(slot, Lock::Shared)?.map(|f| vec![f])),
             Origin::Worktree(_) => hold_target(&self.target()),
@@ -196,7 +196,7 @@ enum Lock {
 
 /// A hold on a kept seed folder's lock file (beside it): `None` when the
 /// other kind is held.
-fn slot_lock(slot: &Path, kind: Lock) -> Result<Option<File>> {
+fn slot_lock(slot: &Path, kind: Lock) -> Result<Option<FileLock>> {
     let mut path = slot.as_os_str().to_owned();
     path.push(".lock");
     let path = PathBuf::from(path);
@@ -215,7 +215,7 @@ fn slot_lock(slot: &Path, kind: Lock) -> Result<Option<File>> {
         Lock::Exclusive => file.try_lock(),
     };
     match held {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(FileLock::of(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", path.display()))
@@ -225,7 +225,7 @@ fn slot_lock(slot: &Path, kind: Lock) -> Result<Option<File>> {
 
 /// Shared holds on every Cargo lock in `target`'s profile folders: `None`
 /// when a build holds one.
-fn hold_target(target: &Path) -> Result<Option<Vec<File>>> {
+fn hold_target(target: &Path) -> Result<Option<Vec<FileLock>>> {
     let mut held = Vec::new();
     let profiles = fs::read_dir(target).with_context(|| format!("reading {}", target.display()))?;
     for profile in profiles.filter_map(std::result::Result::ok) {
@@ -236,7 +236,7 @@ fn hold_target(target: &Path) -> Result<Option<Vec<File>>> {
             }
             let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             match file.try_lock_shared() {
-                Ok(()) => held.push(file),
+                Ok(()) => held.push(FileLock::of(file)),
                 Err(TryLockError::WouldBlock) => return Ok(None),
                 Err(TryLockError::Error(e)) => {
                     return Err(e).with_context(|| format!("locking {}", path.display()));

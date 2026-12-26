@@ -680,6 +680,22 @@ one is opened. One that differs from what you ask for is named with what
 differs, and nothing is sent; when only its head is behind, `kitchn push`
 updates it. The limits of [`kitchn push`](#kitchn-push) hold here too.
 
+### `kitchn comment`
+
+Comment on an issue or a pull request on GitHub, as the project's account,
+once you approved the text. For the sous-chef and you.
+
+```sh
+kitchn comment <number> --body-file <path> [-C <dir>] [--ask]
+```
+
+`--ask` puts the whole comment on the board. "post it" approves that text on
+that number, once, and only from you: the sous-chef cannot hand on your
+answer. The same command without `--ask` then posts it. kitchn adds a
+hidden line that names the question, so that it can find the post again when
+GitHub's answer was lost. Text that
+holds invisible characters or looks like it holds a secret is refused.
+
 ### `kitchn issue`
 
 Create an issue on the repository's code host, or draft one with an agent
@@ -691,17 +707,17 @@ kitchn issue draft [-C <dir>] <title>...
 ```
 
 `issue new` creates one issue (a work item on Azure DevOps) and prints
-`<number>` and `<url>`, separated by a tab. Run it only once the owner
-approved it. `--body-file -` reads the body from standard input. `--repo` is
+`<number>` and `<url>`, separated by a tab. From your own terminal it does so
+at once. `--body-file -` reads the body from standard input. `--repo` is
 the repository it was approved for (`owner/name`, `host/group/name` or
 `dev.azure.com/org/project/repo`): refused when origin no longer resolves to
 it.
 
-`--ask` is the issue drafter's: instead of creating the issue, it asks you on
-the board's Questions tab to approve exactly this title, labels and body. The
-drafter then runs the same command without `--ask`, which creates the issue
-only after your "do all of it" to that question, once, and only in the
-drafter's own repository.
+An agent asks first: `--ask` asks you on the board's Questions tab to approve
+exactly this title, labels and body, and the same command without `--ask`
+creates the issue once. The sous-chef's is approved with "create it", on
+GitHub only. kitchn adds a hidden line naming the question to that one too. An issue drafter's is approved with "do all of it", and only in
+the drafter's own repository. Other workers create no issues.
 
 `issue draft` opens a Claude tab, an issue drafter, that drafts the issue
 with you, asks for your approval on the board and creates it once you approve

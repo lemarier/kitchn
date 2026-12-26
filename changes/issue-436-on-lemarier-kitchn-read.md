@@ -7,3 +7,9 @@
 - `kitchn pr open <task> --title … --body-file …` opens a pull request the same
   way: `--ask` shows the owner its text, target and commits, and one "open it"
   covers the push and the pull request.
+- `kitchn comment <number> --body-file …` posts a comment on an issue or pull
+  request once the owner approved its text with "post it".
+- `kitchn issue new` from the sous-chef now needs the owner's approval of that
+  very issue, asked with `--ask`, and works on GitHub only. From the owner's own
+  terminal it still creates the issue at once. Cooks and other workers no longer
+  create issues.

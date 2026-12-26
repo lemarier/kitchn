@@ -61,6 +61,22 @@ pub enum Effect {
         /// Whether it opens as a draft.
         draft: bool,
     },
+    /// Comments on an issue or a pull request.
+    Comment {
+        /// Which.
+        number: u64,
+        /// The comment.
+        body: String,
+    },
+    /// Creates an issue.
+    CreateIssue {
+        /// Its title.
+        title: String,
+        /// Its text.
+        body: String,
+        /// Its labels.
+        labels: Vec<String>,
+    },
 }
 
 impl Effect {
@@ -70,6 +86,8 @@ impl Effect {
         match self {
             Self::Push { .. } => "push it",
             Self::OpenPr { .. } => "open it",
+            Self::Comment { .. } => "post it",
+            Self::CreateIssue { .. } => "create it",
         }
     }
 
@@ -78,6 +96,17 @@ impl Effect {
         match self {
             Self::Push { .. } => AskAction::Push,
             Self::OpenPr { .. } => AskAction::Pr,
+            Self::Comment { .. } | Self::CreateIssue { .. } => AskAction::Post,
+        }
+    }
+
+    /// Whether the sous-chef may hand on the owner's words for it: never
+    /// for a comment, as for every reply kitchn posts.
+    #[must_use]
+    pub const fn relayed(&self) -> bool {
+        match self {
+            Self::Push { .. } | Self::OpenPr { .. } | Self::CreateIssue { .. } => true,
+            Self::Comment { .. } => false,
         }
     }
 
@@ -89,6 +118,8 @@ impl Effect {
             Self::OpenPr { to, base, .. } => {
                 format!("a pull request of {} into {base}", to.branch)
             }
+            Self::Comment { number, .. } => format!("a comment on #{number}"),
+            Self::CreateIssue { title, .. } => format!("the issue {title:?}"),
         }
     }
 
@@ -99,7 +130,13 @@ impl Effect {
             (Self::Push { .. }, Self::Push { .. }) | (Self::OpenPr { .. }, Self::OpenPr { .. }) => {
                 true
             }
-            (Self::Push { .. } | Self::OpenPr { .. }, _) => false,
+            (
+                Self::Push { .. }
+                | Self::OpenPr { .. }
+                | Self::Comment { .. }
+                | Self::CreateIssue { .. },
+                _,
+            ) => false,
         }
     }
 
@@ -125,7 +162,15 @@ impl Effect {
                     draft: drafted,
                 },
             ) => a.same_end(b) && (base, title, body, draft) == (into, named, text, drafted),
-            (Self::Push { .. } | Self::OpenPr { .. }, _) => false,
+            (Self::Comment { .. }, Self::Comment { .. })
+            | (Self::CreateIssue { .. }, Self::CreateIssue { .. }) => self == other,
+            (
+                Self::Push { .. }
+                | Self::OpenPr { .. }
+                | Self::Comment { .. }
+                | Self::CreateIssue { .. },
+                _,
+            ) => false,
         }
     }
 
@@ -149,7 +194,21 @@ impl Effect {
                     "another title, text or draft state".to_owned()
                 }
             }
-            (Self::Push { .. } | Self::OpenPr { .. }, _) => self.named(),
+            (Self::Comment { number, .. }, Self::Comment { number: now, .. }) if number == now => {
+                format!("another text on #{number}")
+            }
+            (Self::CreateIssue { title, .. }, Self::CreateIssue { title: now, .. })
+                if title == now =>
+            {
+                "another text or other labels".to_owned()
+            }
+            (
+                Self::Push { .. }
+                | Self::OpenPr { .. }
+                | Self::Comment { .. }
+                | Self::CreateIssue { .. },
+                _,
+            ) => self.named(),
         }
     }
 }

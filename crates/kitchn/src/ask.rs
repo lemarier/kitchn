@@ -520,6 +520,14 @@ fn owner_approves(
     let Some(a) = writes.guarded(held, only)? else {
         return Ok(());
     };
+    if by == AnswerBy::OwnerInChat && !a.change.effect.relayed() {
+        bail!(
+            "{} is never relayed: {} answers Q{} on the board or in their own terminal",
+            a.change.effect.named(),
+            owner(home),
+            a.question
+        );
+    }
     owner_answers(home, sous, caller, by).with_context(|| {
         format!(
             "only the owner answers Q{}, the approval of {}",

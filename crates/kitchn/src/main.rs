@@ -449,6 +449,10 @@ enum Command {
         #[arg(long)]
         ask: bool,
     },
+    /// Comment on an issue or a pull request on GitHub as the project's
+    /// account, once the owner approved exactly that text. The owner and the
+    /// sous-chef only.
+    Comment(outward::post::CommentArgs),
     /// Pull requests on GitHub.
     Pr {
         #[command(subcommand)]
@@ -1219,8 +1223,8 @@ enum PrAction {
 #[derive(Debug, Subcommand)]
 enum IssueAction {
     /// Create one issue (Azure DevOps: a work item) and print
-    /// "<number>\t<url>". From an issue drafter's tab, only once the owner
-    /// answered "do all of it" to its --ask for this very issue.
+    /// "<number>\t<url>". From the sous-chef's or an issue drafter's tab, only
+    /// once the owner approved this very issue, asked with --ask.
     New {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -1240,7 +1244,7 @@ enum IssueAction {
         #[arg(long)]
         repo: Option<String>,
         /// Ask the owner, on the board's Questions tab, to approve it instead
-        /// of creating it (an issue drafter, from its tab).
+        /// of creating it (the sous-chef or an issue drafter, from its tab).
         #[arg(long)]
         ask: bool,
     },
@@ -2032,6 +2036,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Command::Fix { args, .. } => fix::run_fix(&args, kitchn_core::FixTaker::Fresh),
         Command::Push { task, ask } => outward::push::run(&task, ask),
+        Command::Comment(args) => outward::post::comment(args),
         Command::Pr { action } => run_pr(action),
         Command::Review { task, action } => review::command::run(task.as_deref(), action),
         Command::Rebase { task, stack } => {

@@ -11,8 +11,10 @@
 //! every operation here is refused by name.
 
 mod api;
+pub mod post;
 pub mod pr;
 pub mod push;
+mod read;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -34,6 +36,10 @@ pub enum Operation {
     Push,
     /// Opens a pull request.
     OpenPr,
+    /// Comments on an issue or a pull request.
+    Comment,
+    /// Creates an issue for an agent.
+    NewIssue,
 }
 
 impl fmt::Display for Operation {
@@ -41,6 +47,8 @@ impl fmt::Display for Operation {
         f.write_str(match self {
             Self::Push => "kitchn push",
             Self::OpenPr => "kitchn pr open",
+            Self::Comment => "kitchn comment",
+            Self::NewIssue => "kitchn issue new from an agent",
         })
     }
 }
@@ -202,9 +210,16 @@ impl<'a> Outward<'a> {
         for a in writes.unsettled(&change)? {
             let n = a.question;
             let same = a.change.effect.same_write(&change.effect);
-            let found = self.find(&a.change).with_context(|| {
-                format!("the write Q{n} approved may have been made, and kitchn cannot tell; nothing was sent again")
-            })?;
+            let found = match self.find(&a) {
+                Ok(found) => found,
+                // Another write, still unknown: it does not hold this one up.
+                Err(_) if !same => continue,
+                Err(e) => {
+                    return Err(e.context(format!(
+                        "the write Q{n} approved may have been made, and kitchn cannot tell; nothing was sent again"
+                    )));
+                }
+            };
             let at = now_utc();
             if let Some(page) = found {
                 let said = format!("{} is there already: {page}", a.change.effect.named());
@@ -243,7 +258,7 @@ impl<'a> Outward<'a> {
 
     /// Makes the write of the claimed `a` and records what came of it.
     fn finish(&self, writes: &Approvals<'_>, a: Approval) -> Result<Ran> {
-        let sent = self.send(&a.change);
+        let sent = self.send(&a);
         let (n, what, at) = (a.question, a.change.effect.named(), now_utc());
         let unrecorded = || format!("Q{n}'s record does not say what came of it");
         match sent {
@@ -278,11 +293,24 @@ impl<'a> Outward<'a> {
         }
     }
 
-    /// Where the write of `change`, begun earlier, is; `None` when the code
-    /// host does not have it.
-    fn find(&self, change: &Change) -> Result<Option<String>> {
-        match &change.effect {
-            Effect::Push { to } => push::served(self, change, to),
+    /// The change `effect` of the project's sous-chef's.
+    fn of_sous(&self, effect: Effect) -> Result<Change> {
+        Ok(Change {
+            house: crate::approval::house_of(self.home),
+            project: self.project.clone(),
+            account: self.account.clone(),
+            repo: self.slug.clone(),
+            task: crate::sous::task_id(&self.project)?,
+            run: String::new(),
+            effect,
+        })
+    }
+
+    /// Where the write of `a`, begun earlier, is; `None` when the code host
+    /// does not have it.
+    fn find(&self, a: &Approval) -> Result<Option<String>> {
+        match &a.change.effect {
+            Effect::Push { to } => push::served(self, &a.change, to),
             Effect::OpenPr {
                 to,
                 base,
@@ -295,10 +323,13 @@ impl<'a> Outward<'a> {
                 // one is not there, and its record ends.
                 pr::Open::None | pr::Open::Other { .. } => Ok(None),
             },
+            Effect::Comment { number, .. } => post::find_comment(self, a, *number),
+            Effect::CreateIssue { .. } => post::find_issue(self, a),
         }
     }
 
-    /// Where what `change` would make is already, if it is.
+    /// Where what `change` would make is already, if it is. The same text
+    /// may be meant twice: its approval says whether it is.
     fn already(&self, change: &Change) -> Result<Option<String>> {
         match &change.effect {
             Effect::Push { to } => push::served(self, change, to),
@@ -312,13 +343,14 @@ impl<'a> Outward<'a> {
                 let request = pr::request(to, base, title, body, *draft);
                 pr::already(self, change, to, &request)
             }
+            Effect::Comment { .. } | Effect::CreateIssue { .. } => Ok(None),
         }
     }
 
-    /// Makes the write.
-    fn send(&self, change: &Change) -> Sent {
-        match &change.effect {
-            Effect::Push { to } => push::send(self, change, to),
+    /// Makes the write of `a`.
+    fn send(&self, a: &Approval) -> Sent {
+        match &a.change.effect {
+            Effect::Push { to } => push::send(self, &a.change, to),
             Effect::OpenPr {
                 to,
                 base,
@@ -327,8 +359,14 @@ impl<'a> Outward<'a> {
                 draft,
             } => {
                 let request = pr::request(to, base, title, body, *draft);
-                pr::send(self, change, to, &request)
+                pr::send(self, &a.change, to, &request)
             }
+            Effect::Comment { number, body } => post::send_comment(self, a, *number, body),
+            Effect::CreateIssue {
+                title,
+                body,
+                labels,
+            } => post::send_issue(self, a, (title, body), labels),
         }
     }
 }
@@ -337,7 +375,12 @@ impl<'a> Outward<'a> {
 mod tests {
     use super::*;
 
-    const OPERATIONS: &[Operation] = &[Operation::Push, Operation::OpenPr];
+    const OPERATIONS: &[Operation] = &[
+        Operation::Push,
+        Operation::OpenPr,
+        Operation::Comment,
+        Operation::NewIssue,
+    ];
 
     #[test]
     fn a_code_host_without_named_accounts_refuses_each_operation_by_name() {

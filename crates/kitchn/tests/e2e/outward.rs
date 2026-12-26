@@ -405,3 +405,178 @@ fn a_pull_request_that_never_arrived_needs_a_new_yes_that_says_so() {
     s.k.kitchn(&args).ok("the new approval");
     assert_eq!(s.k.gh_writes().len(), 1);
 }
+
+/// A kitchen on GitHub with an issue #7, its sous-chef, and a text file.
+fn desk() -> (Kitchen, String, String) {
+    let k = Kitchen::on_github();
+    k.gh_issues(&json!([{"number": 7, "title": "Euro \u{1b}[31mprices", "state": "OPEN"}]));
+    std::fs::write(k.fakes().join("labels.json"), r#"["bug", "ui"]"#)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    k.start();
+    let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let text = k.root().join("text.md");
+    std::fs::write(&text, "It ships on Monday.\n").unwrap_or_else(|e| unreachable!("{e}"));
+    (k, sous, text.display().to_string())
+}
+
+#[test]
+fn a_comment_goes_out_once_word_for_word_after_the_owners_own_yes() {
+    let (k, sous, text) = desk();
+    let dir = k.repo.display().to_string();
+    let args = ["comment", "7", "-C", &dir, "--body-file", &text];
+    let ask = [&args[..], &["--ask"]].concat();
+    let sous = |args: &[&str]| k.kitchn_under(&sous, &[], &[], args);
+    has(&sous(&args).stderr, "with --ask first");
+    sous(&ask).ok("the sous-chef asks");
+    let q = k.questions("shop-sous").remove(0);
+    assert_eq!(q["options"], json!(["post it", "don't"]));
+    let said = q["text"].as_str().unwrap_or_default();
+    has(said, "Comment on issue #7 in acme/shop as shop-bot?");
+    has(said, "The comment:\n\nIt ships on Monday.");
+    has(said, "kitchn adds a hidden line that names this question");
+    assert!(!said.contains('\u{1b}'), "{said}");
+    let relayed = sous(&["answer", "--relayed", "--q", "1", "shop-sous", "post it"]);
+    has(&relayed.stderr, "is never relayed");
+    k.kitchn(&[
+        "answer",
+        "--by",
+        "owner",
+        "--q",
+        "1",
+        "shop-sous",
+        "post it",
+    ])
+    .ok("the owner's answer");
+    // Another text is another comment.
+    std::fs::write(&text, "It ships on Friday.\n").unwrap_or_else(|e| unreachable!("{e}"));
+    has(&sous(&args).stderr, "another text on #7");
+    assert_eq!(k.gh_writes().len(), 0);
+    std::fs::write(&text, "It ships on Monday.\n").unwrap_or_else(|e| unreachable!("{e}"));
+    // Another account's login posts nothing, and uses nothing up.
+    let hosts = k.account_dir(ACCOUNT).join("hosts.yml");
+    std::fs::write(&hosts, "someone").unwrap_or_else(|e| unreachable!("{e}"));
+    has(&sous(&args).stderr, "signed in as someone");
+    assert_eq!(k.gh_writes().len(), 0);
+    std::fs::write(&hosts, ACCOUNT).unwrap_or_else(|e| unreachable!("{e}"));
+    sous(&args).ok("the approved comment");
+    has(&sous(&args).stderr, "was used already");
+    let writes = k.gh_writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["input"]["body"],
+        "It ships on Monday.\n\n<!-- kitchn-write shop-sous-q1 -->"
+    );
+}
+
+#[test]
+fn a_comment_whose_answer_was_lost_is_found_by_its_marker() {
+    let (k, _, text) = desk();
+    let dir = k.repo.display().to_string();
+    let args = ["comment", "7", "-C", &dir, "--body-file", &text];
+    k.kitchn(&[&args[..], &["--ask"]].concat())
+        .ok("the owner asks");
+    k.kitchn(&[
+        "answer",
+        "--by",
+        "owner",
+        "--q",
+        "1",
+        "shop-sous",
+        "post it",
+    ])
+    .ok("the owner's answer");
+    k.hand("gh-lose", "");
+    has(&k.kitchn(&args).stderr, "unknown whether");
+    std::fs::remove_file(k.fakes().join("gh-lose")).unwrap_or_else(|e| unreachable!("{e}"));
+    // Reviews in the fixtures are by "owner": give the comment its account.
+    let said = k.fakes().join("reviews.json");
+    let text = std::fs::read_to_string(&said).unwrap_or_else(|e| unreachable!("{e}"));
+    std::fs::write(
+        &said,
+        text.replace(r#""login": "owner""#, r#""login": "shop-bot""#),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    has(
+        &k.kitchn(&args).ok("the same command").stdout,
+        "is there already",
+    );
+    assert_eq!(k.gh_writes().len(), 1);
+}
+
+#[test]
+fn a_cook_that_names_a_drafters_task_gets_none_of_its_approval() {
+    let s = Shop::new();
+    let tasks = s.k.kr_home().join("tasks");
+    let mut drafter = crate::harness::read_json(&tasks.join(&s.id).join("meta.json"));
+    let block = drafter["block"].as_str().unwrap_or_default().to_owned();
+    drafter["id"] = json!("shop-issue-yen");
+    drafter["role"] = json!("drafter");
+    drafter["block"] = json!(null);
+    drafter["window"] = json!(null);
+    let dir = tasks.join("shop-issue-yen");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+    std::fs::write(dir.join("meta.json"), drafter.to_string())
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let repo = s.k.repo.display().to_string();
+    for more in [&["--ask"][..], &[]] {
+        let args = [
+            &["issue", "new", "-C", &repo, "--title", "Show yen"][..],
+            more,
+        ]
+        .concat();
+        let run = s.k.kitchn_from_pane("shop-issue-yen", &block, &args);
+        assert_ne!(run.code, Some(0), "{}", run.stdout);
+        has(&run.stderr, "only shop-issue-yen itself, from its own tab");
+    }
+    assert_eq!(s.k.gh_writes().len(), 0);
+}
+
+#[test]
+fn a_sous_chefs_issue_waits_for_a_yes_and_the_owners_own_does_not() {
+    let (k, sous, text) = desk();
+    let dir = k.repo.display().to_string();
+    let sous = |args: &[&str]| k.kitchn_under(&sous, &[], &[], args);
+    let args = [
+        "issue",
+        "new",
+        "-C",
+        &dir,
+        "--title",
+        "Show yen",
+        "--body-file",
+        &text,
+        "--label",
+        "ui",
+    ];
+    let ask = [&args[..], &["--ask"]].concat();
+    has(&sous(&args).stderr, "with --ask first");
+    let unknown = [&ask[..], &["--label", "yen"]].concat();
+    has(&sous(&unknown).stderr, "has no label \"yen\"");
+    sous(&ask).ok("the sous-chef asks");
+    has(
+        &k.questions("shop-sous").remove(0)["text"].to_string(),
+        "Title: Show yen\\nLabels: ui",
+    );
+    let text = k.questions("shop-sous").remove(0)["text"].to_string();
+    has(&text, "adds a hidden line");
+    k.kitchn(&[
+        "answer",
+        "--by",
+        "owner",
+        "--q",
+        "1",
+        "shop-sous",
+        "create it",
+    ])
+    .ok("the owner's answer");
+    let run = sous(&args).ok("the approved issue");
+    assert_eq!(
+        run.stdout,
+        "1001\thttps://github.com/acme/shop/issues/1001\n"
+    );
+    has(&sous(&args).stderr, "was used already");
+    assert_eq!(k.gh_writes().len(), 1);
+    // The owner's own command is the approval.
+    k.kitchn(&args).ok("the owner's issue");
+    assert_eq!(k.gh_writes().len(), 2);
+}

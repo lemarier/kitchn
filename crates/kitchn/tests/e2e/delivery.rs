@@ -149,6 +149,44 @@ fn an_answer_and_an_order_reach_a_cook_whose_prompt_is_shaded() {
 }
 
 #[test]
+fn a_cook_whose_answer_is_not_typed_yet_is_not_said_working() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "do": [
+        asks_cents(),
+        {"status": "idle"},
+        {"screen": CARD},
+        {"await": "card-closed"}
+    ]}]));
+    let (id, block, _) = k.cook(TASK);
+    shows(&k, &block, "What's new in Claude Code");
+    k.kitchn_as("shop-sous", &["answer", &id, "5000"])
+        .ok("kitchn answer");
+
+    let status = || k.kitchn(&["status"]).ok("kitchn status").stdout;
+    let waits = status();
+    assert!(
+        waits.contains("WAITING\n") && !waits.contains("WORKING\n"),
+        "{waits}"
+    );
+    assert!(
+        waits.contains("waiting to deliver: the pane shows a dialog"),
+        "{waits}"
+    );
+
+    k.let_go("card-closed");
+    wait_for("the answer typed once the card closed", || {
+        sweep(&k);
+        typed(&k, &block).contains("(Q1): 5000\n").then_some(())
+    });
+    let works = status();
+    assert!(
+        works.contains("WORKING\n") && !works.contains("waiting to deliver"),
+        "{works}"
+    );
+}
+
+#[test]
 fn settling_waits_for_a_flush_that_names_the_kitchen_in_its_environment_only() {
     let k = Kitchen::new();
     k.start();

@@ -161,12 +161,30 @@ pub fn any_waits(home: &Home, id: &TaskId) -> Result<bool> {
 /// # Errors
 /// When the queue cannot be read.
 pub fn answer_waits(home: &Home, id: &TaskId, n: u32) -> Result<Option<Waits>> {
+    waits_where(home, id, |answers| answers == Some(n))
+}
+
+/// Why an answer to any of `id`'s questions still waits; `None` when none
+/// does.
+///
+/// # Errors
+/// When the queue cannot be read.
+pub fn any_answer_waits(home: &Home, id: &TaskId) -> Result<Option<Waits>> {
+    waits_where(home, id, |answers| answers.is_some())
+}
+
+/// Why a line for `id` whose answered question is as `wanted` still waits.
+fn waits_where(
+    home: &Home,
+    id: &TaskId,
+    wanted: impl Fn(Option<u32>) -> bool,
+) -> Result<Option<Waits>> {
     let lines = waiting(home, id)?;
     // The first line's reason holds back every line behind it.
     let busy = lines.first().and_then(|first| first.busy);
     Ok(lines
         .iter()
-        .any(|w| w.line.answers == Some(n))
+        .any(|w| wanted(w.line.answers))
         .then_some(busy.into()))
 }
 

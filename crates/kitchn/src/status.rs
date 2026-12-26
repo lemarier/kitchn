@@ -445,7 +445,7 @@ struct Row {
     ready: Option<crate::ready::ReadyFor>,
     /// Whether it waits, finished, on what its report says blocks it.
     blocked: bool,
-    /// Where a planner whose turn ended stands.
+    /// Where it stands by [`crate::planner::stand`], when that says.
     stand: Option<Stand>,
 }
 
@@ -475,9 +475,10 @@ fn count(lane: Lane, n: usize) -> String {
     }
 }
 
-/// Where a task stands: what a planner waits for, the job of its own it
-/// waits for, that its report says it is blocked, what its finished branch
-/// is ready for, its pull request in review, else its state.
+/// Where a task stands: what a planner waits for, why an unfinished cook's
+/// answer is not typed yet, the job of its own it waits for, that its report
+/// says it is blocked, what its finished branch is ready for, its pull
+/// request in review, else its state.
 fn stands(r: &Row) -> String {
     if let Some(stand) = &r.stand {
         return stand.to_string();

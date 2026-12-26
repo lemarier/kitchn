@@ -1457,6 +1457,7 @@ impl App {
                         self.inbox
                             .typing(self.inbox.shown(&s.questions, &s.answered))
                     }),
+                    begun: q.is_some_and(|q| self.inbox.begun(q)),
                     terminal: q.is_some_and(|q| self.block_of(&q.task).is_some()),
                     scrolls: q.is_some() && self.inbox.scrolls(),
                 }
@@ -5046,6 +5047,114 @@ mod tests {
             (app.view, app.new_cook.as_deref()),
             (View::Tasks, Some("["))
         );
+        crate::util::freeze_clock(None);
+    }
+
+    /// The board on Questions, with no question offering options. With
+    /// `loaded` false, the questions are still being read.
+    fn board_on_free_questions(loaded: bool) -> App {
+        let (_house, mut app) = demo_board(false);
+        let mut snap = app
+            .snap
+            .take()
+            .unwrap_or_else(|| unreachable!("a demo board has its snapshot"));
+        for q in &mut snap.questions {
+            q.options.clear();
+        }
+        if loaded {
+            app.take(snap);
+        }
+        app.switch(View::Questions);
+        app
+    }
+
+    /// The own-answer row of a question without options, from its caret.
+    fn own_answer(app: &App) -> String {
+        screen(app, 120, 36)
+            .iter()
+            .find_map(|l| {
+                l.split_once("❯ 1. ")
+                    .map(|(_, row)| row.trim_end().to_owned())
+            })
+            .unwrap_or_else(|| unreachable!("the own-answer row is drawn"))
+    }
+
+    #[test]
+    fn brackets_on_questions_do_the_same_before_and_after_they_are_read() {
+        // Keys that do nothing on an answer not begun leave it so.
+        for idle in [None, Some(KeyCode::Down), Some(KeyCode::Backspace)] {
+            for (code, view) in [
+                (KeyCode::Char('['), View::Issues),
+                (KeyCode::Char(']'), View::Todo),
+            ] {
+                for loaded in [false, true] {
+                    let mut app = board_on_free_questions(loaded);
+                    if let Some(idle) = idle {
+                        press(&mut app, idle);
+                    }
+                    press(&mut app, code);
+                    assert_eq!(app.view, view, "{idle:?} {code:?}, loaded: {loaded}");
+                }
+            }
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn any_letter_begins_an_answer_and_is_typed_in_full() {
+        for answer in ["approve", "quarterly", "ok", "use it"] {
+            let mut app = board_on_free_questions(true);
+            for c in answer.chars() {
+                assert_eq!(press(&mut app, KeyCode::Char(c)), Step::Continue);
+                assert!(app.message.is_empty(), "{answer}: {}", app.message);
+            }
+            assert_eq!(
+                (app.view, app.overlay, app.inbox.history),
+                (View::Questions, Overlay::Shut, false),
+                "{answer}"
+            );
+            assert_eq!(own_answer(&app), answer);
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn passing_through_questions_changes_no_draft() {
+        let mut app = board_on_free_questions(true);
+        let before = own_answer(&app);
+        for code in [KeyCode::Char('['), KeyCode::Char(']')] {
+            for _ in 0..14 {
+                press(&mut app, code);
+            }
+        }
+        assert_eq!(app.view, View::Questions);
+        assert_eq!(own_answer(&app), before);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn an_answer_begun_takes_the_brackets() {
+        let mut app = board_on_free_questions(true);
+        for c in "x [y]".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(
+            (app.view, own_answer(&app)),
+            (View::Questions, "x [y]".into())
+        );
+        // A draft already there is an answer begun, on the next visit too.
+        app.switch(View::Tasks);
+        app.switch(View::Questions);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(own_answer(&app), "x [y]]");
+        // So does a tap on its row.
+        let mut app = board_on_free_questions(true);
+        screen(&app, 120, 36);
+        let (x, y) = option_at(&app, 0).unwrap_or_else(|| unreachable!("the row is drawn"));
+        assert_eq!(app.mouse(click(x, y)), None);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Questions);
+        assert_eq!(own_answer(&app), "[");
         crate::util::freeze_clock(None);
     }
 

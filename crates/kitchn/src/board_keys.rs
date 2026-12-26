@@ -176,8 +176,11 @@ pub enum Mode {
         send: bool,
         /// How many options the question offers.
         options: usize,
-        /// The own-answer row is selected: every key types into it.
+        /// The own-answer row is selected: every key types into it, `[` and
+        /// `]` only once the answer is begun.
         typing: bool,
+        /// A row was picked, or a draft is there.
+        begun: bool,
         /// Its asker has a terminal to open.
         terminal: bool,
         /// Its card is longer than its pane and scrolls.
@@ -307,7 +310,9 @@ impl Mode {
     /// key goes to it, and the tabs, which take taps, change views. Setup
     /// opens on a field that may be text, once its settings are read: that
     /// field takes `[`, `]` and `u` only once the owner has begun editing,
-    /// so these keys never depend on how fast the settings were read.
+    /// so these keys never depend on how fast the settings were read. A
+    /// question without options likewise takes `[` and `]` only once its
+    /// answer is begun; any other key begins it.
     #[must_use]
     pub const fn views_by_letter(self) -> bool {
         match self {
@@ -319,13 +324,14 @@ impl Mode {
             | Self::Todo { .. }
             | Self::System
             | Self::More => true,
-            // Typing goes into the selected question's answer.
+            // Typing goes into the selected question's answer, once begun.
             Self::Questions {
                 history,
                 shown,
                 typing,
+                begun,
                 ..
-            } => history || shown == 0 || !typing,
+            } => history || shown == 0 || !(typing && begun),
             // The open picker takes typing too (a model's name).
             Self::Setup {
                 ready,
@@ -344,10 +350,21 @@ impl Mode {
 
 impl Mode {
     /// Whether `u` opens the System view here: wherever no text input
-    /// takes keys, and it is not already open.
+    /// takes keys, and it is not already open. On a question's own-answer
+    /// row it is a letter of the answer, begun or not.
     #[must_use]
     pub const fn opens_system(self) -> bool {
-        !matches!(self, Self::System | Self::Brief { .. }) && self.views_by_letter()
+        !matches!(
+            self,
+            Self::System
+                | Self::Brief { .. }
+                | Self::Questions {
+                    history: false,
+                    shown: 1..,
+                    typing: true,
+                    ..
+                }
+        ) && self.views_by_letter()
     }
 }
 
@@ -627,6 +644,7 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
             send,
             options,
             typing: false,
+            begun: _,
             terminal,
             scrolls,
         } => vec![
@@ -649,6 +667,7 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
             send,
             options,
             typing: true,
+            begun: _,
             terminal,
             scrolls,
         } => vec![
@@ -875,6 +894,7 @@ mod tests {
             options: if options { 2 } else { 0 },
             // A question without options opens on your own answer.
             typing: !options,
+            begun: true,
             terminal: true,
             scrolls: false,
         }
@@ -1081,6 +1101,7 @@ mod tests {
             send: true,
             options: 2,
             typing: true,
+            begun: true,
             terminal: true,
             scrolls: false,
         };
@@ -1090,7 +1111,23 @@ mod tests {
         );
         // The confirm box: Enter sends, Esc goes back, nothing else.
         assert_eq!(line(Mode::ConfirmAnswer), "⏎ send   esc back   ⌃c quit");
-        // One free-text question, nothing typed: Enter and ↑↓ do nothing.
+        // One free-text question, its answer not begun: the brackets still
+        // change views, and `u` is a letter of the answer.
+        let shown = Mode::Questions {
+            history: false,
+            shown: 1,
+            send: false,
+            options: 0,
+            typing: true,
+            begun: false,
+            terminal: true,
+            scrolls: false,
+        };
+        assert_eq!(
+            line(shown),
+            "⌃a answered   ⌃o its tab   [ ] views   ⌃c quit"
+        );
+        // Begun but blank: Enter and ↑↓ do nothing.
         assert_eq!(
             line(questions(false, 1, false, false)),
             "⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"

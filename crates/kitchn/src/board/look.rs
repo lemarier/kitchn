@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, Borders};
 use super::{TaskRow, Waiting};
 use crate::board_detail::Stage;
 
-pub(crate) use crate::palette::{ACCENT, ASK, BAD, BUSY, GOOD};
+pub(crate) use crate::palette::{ACCENT, ASK, BAD, BUSY, GOOD, WARN};
 
 /// Below this many columns the detail goes under the list.
 pub(crate) const NARROW: u16 = 100;
@@ -47,7 +47,7 @@ impl Lane {
             Self::NeedsYou => ASK,
             Self::Working => BUSY,
             Self::Settled => GOOD,
-            Self::Waiting | Self::Parked | Self::Paused => crate::palette::WARN,
+            Self::Waiting | Self::Parked | Self::Paused => WARN,
         }
     }
 }
@@ -102,16 +102,12 @@ fn aside_or_unread(r: &TaskRow) -> Option<(&'static str, ratatui::style::Color, 
     use kitchn_core::TaskState;
     match r.aside {
         Some(crate::lane::Aside::Parked) => {
-            return Some((
-                "‖",
-                crate::palette::WARN,
-                "parked: kitchn unpark brings it back".into(),
-            ));
+            return Some(("‖", WARN, "parked: kitchn unpark brings it back".into()));
         }
         Some(crate::lane::Aside::Paused) => {
             return Some((
                 "‖",
-                crate::palette::WARN,
+                WARN,
                 r.paused
                     .clone()
                     .unwrap_or_else(|| "paused: kitchn resume brings it back".into()),
@@ -131,7 +127,7 @@ fn aside_or_unread(r: &TaskRow) -> Option<(&'static str, ratatui::style::Color, 
         super::StateRead::Reading => Some(("…", crate::palette::TEXT, "reading its state…".into())),
         super::StateRead::NoAnswer => Some((
             "…",
-            crate::palette::WARN,
+            WARN,
             "Rex has not answered: shown as last settled".into(),
         )),
     }
@@ -159,7 +155,7 @@ fn ready_place(r: &TaskRow, lane: Lane) -> Option<(&'static str, Color, String)>
 pub(super) const fn stand_mark(stand: &crate::planner::Stand) -> (&'static str, Color) {
     match stand {
         crate::planner::Stand::Working => ("●", BUSY),
-        crate::planner::Stand::Waiting(_) => ("○", crate::palette::WARN),
+        crate::planner::Stand::Waiting(_) => ("○", WARN),
     }
 }
 
@@ -255,11 +251,9 @@ pub(crate) fn place(r: &TaskRow) -> Place {
             it("◎", GOOD, r.stage.clone())
         }
         (TaskState::Done, Some(Stage::ToInspect), _) => {
-            it("○", crate::palette::WARN, "done: inspection next".into())
+            it("○", WARN, "done: inspection next".into())
         }
-        (TaskState::Done, Some(Stage::Revise), _) => {
-            it("○", crate::palette::WARN, "revise: fix round next".into())
-        }
+        (TaskState::Done, Some(Stage::Revise), _) => it("○", WARN, "revise: fix round next".into()),
         (
             TaskState::Done,
             Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed | Stage::Done)

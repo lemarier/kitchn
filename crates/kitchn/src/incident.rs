@@ -838,7 +838,8 @@ fn supersede(home: &Home, held: &HouseLock, id: &TaskId) -> Result<Option<TaskId
 }
 
 /// How long the watcher's look waits for the house lock before leaving a
-/// failure to its next look (a dishwash may hold it for its whole pass).
+/// failure to its next look (moving or deleting a worktree under it can take
+/// longer).
 const FOLLOW_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a failure of `meta` still waits on kitchn: no open incident, or

@@ -353,12 +353,21 @@ fn cargo_target(
     }
 }
 
-/// Fills `a` with what `--trim` would do in the checkout at `at`.
-fn judge_builds(cargo_bin: &Path, at: &Path, a: &mut Assessed) -> std::result::Result<(), Stay> {
+/// Fills `a` with what `--trim` would do in the checkout at `at`; `sizes` are
+/// those of an earlier judgment, instead of measuring again.
+fn judge_builds(
+    cargo_bin: &Path,
+    at: &Path,
+    sizes: Option<&Assessed>,
+    a: &mut Assessed,
+) -> std::result::Result<(), Stay> {
     let root = std::fs::canonicalize(at)
         .map_err(|e| Stay::Outside(format!("resolving {}: {e}", at.display())))?;
     let (dirs, node) = candidates(at)?;
-    a.rebuildable = Some(build_size(at, &dirs, &node));
+    a.rebuildable = match sizes {
+        Some(known) => known.rebuildable,
+        None => Some(build_size(at, &dirs, &node)),
+    };
     for dir in dirs {
         if let Some(target) = cargo_target(cargo_bin, at, &root, &dir)? {
             if a.targets.contains(&target) {
@@ -421,7 +430,7 @@ impl Build {
 /// tracked lockfile. An error says why the checkout is left alone.
 pub fn build_output(cargo_bin: &Path, at: &Path) -> std::result::Result<Build, Stay> {
     let mut assessed = Assessed::default();
-    judge_builds(cargo_bin, at, &mut assessed)?;
+    judge_builds(cargo_bin, at, None, &mut assessed)?;
     Ok(Build {
         bytes: assessed.rebuildable.unwrap_or(0),
         assessed,
@@ -440,8 +449,13 @@ pub fn trim_build(cargo_bin: &Path, at: &Path, build: &Build) -> std::result::Re
 }
 
 /// What a preview plans for one target; `None` when it has no build
-/// output.
-fn plan_target(home: &Home, cargo_bin: &Path, target: &Target) -> Option<Row> {
+/// output. `sizes` as for [`judge_builds`].
+fn plan_target(
+    home: &Home,
+    cargo_bin: &Path,
+    target: &Target,
+    sizes: Option<&Assessed>,
+) -> Option<Row> {
     let mut row = Row::new(
         &target.name(),
         &target.path(),
@@ -449,7 +463,7 @@ fn plan_target(home: &Home, cargo_bin: &Path, target: &Target) -> Option<Row> {
         Subject::Target(target.clone()),
     );
     let mut a = Assessed::default();
-    let judged = place(home, target).and_then(|at| judge_builds(cargo_bin, &at, &mut a));
+    let judged = place(home, target).and_then(|at| judge_builds(cargo_bin, &at, sizes, &mut a));
     row.outcome = match judged {
         Err(why) => Outcome::Kept(why),
         Ok(()) if a.cargo.is_empty() && a.node.is_empty() => return None,
@@ -475,8 +489,22 @@ fn run_target(home: &Home, cargo_bin: &Path, row: &Row) -> Outcome {
         return row.outcome.clone();
     };
     // Judged again right before its own commands, not only with the batch.
-    if plan_target(home, cargo_bin, target).map(|r| r.fingerprint()) != Some(row.fingerprint()) {
-        return Outcome::Kept(Stay::Check(Keep::Changed("the worktree")));
+    let same = |sizes| {
+        plan_target(home, cargo_bin, target, sizes).map(|r| r.fingerprint())
+            == Some(row.fingerprint())
+    };
+    let changed = || Outcome::Kept(Stay::Check(Keep::Changed("the worktree")));
+    // Measured with no lock, which answers wait for: that can take long.
+    if !same(None) {
+        return changed();
+    }
+    // Under it, no agent starts in the worktree before the cleaning ends.
+    let _house = match home.lock() {
+        Ok(held) => held,
+        Err(e) => return Outcome::Kept(Stay::Check(Keep::Unknown(e.to_string()))),
+    };
+    if !same(Some(&row.assessed)) {
+        return changed();
     }
     clean_out(cargo_bin, &row.path, &row.assessed)
 }
@@ -518,7 +546,6 @@ pub(in crate::dishwash) fn trim_in(
     confirm: Option<&str>,
     only: &[String],
 ) -> Result<(Vec<Row>, String)> {
-    let _lock = confirm.map(|_| home.lock()).transpose()?;
     let (targets, unreadable) = trimmable(home)?;
     if let Some(unknown) = only
         .iter()
@@ -534,7 +561,7 @@ pub(in crate::dishwash) fn trim_in(
         targets
             .iter()
             .filter(|t| only.is_empty() || only.iter().any(|n| t.named(n)))
-            .filter_map(|t| plan_target(home, cargo_bin, t)),
+            .filter_map(|t| plan_target(home, cargo_bin, t, None)),
     );
     let planned = token(&rows)?;
     if let Some(given) = confirm {

@@ -392,7 +392,8 @@ fn takes_no_order(meta: &TaskMeta) -> Option<String> {
 
 /// [`run_tell`] in `home`. Under the task's line lock, so neither tidy nor a
 /// dishwash closes its pane under the order, and looked at under the house
-/// lock, so a dishwash pass under way ends first; an earlier `kitchn done` no longer stands once the worker has new work.
+/// lock, so a release under way ends first; an earlier `kitchn done` no
+/// longer stands once the worker has new work.
 fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<Given> {
     let text = unsigned(&one_line(text)).to_owned();
     if text.is_empty() {
